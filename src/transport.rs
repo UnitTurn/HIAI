@@ -99,7 +99,7 @@ fn exhausted_child_budget_spawns_nothing() {
 
 // A Codex notification targets the UUID on the command line. Neither the
 // sender's session nor a parent AgentAPI connection is part of its authority.
-fn isolate_codex(cmd: &mut Command) {
+pub(crate) fn isolate_codex(cmd: &mut Command) {
     crate::providers::clear_origin(cmd);
     cmd.env_remove("ANTIGRAVITY_LS_ADDRESS")
         .env_remove("ANTIGRAVITY_CSRF_TOKEN")
@@ -248,6 +248,9 @@ pub fn hint(root: &Path, peer: Peer, ids: &[String]) -> Result<String> {
     let base = cli(root, peer)?;
     let cmd = if ids.len() == 1 {
         format!("read {}", ids[0])
+    } else if peer.host == Host::Codex {
+        ensure!(ids.len() <= 50, "批量通知超出上限");
+        format!("inbox --only '{}'", ids.join(","))
     } else {
         "inbox".to_string()
     };
@@ -283,7 +286,45 @@ pub fn dispatch(
     no_push: bool,
 ) -> Result<(&'static str, Option<String>)> {
     let to: Peer = m.to.parse()?;
-    match db.plan(m, to, no_push)? {
+    let mut plan = db.plan(m, to, no_push)?;
+    if let Route::Active(turn) = plan {
+        use crate::codex_steer::Outcome;
+        let mut reservation = Ok(false);
+        let outcome = crate::codex_steer::steer(
+            &db.root,
+            to,
+            &turn.id,
+            std::slice::from_ref(&m.id),
+            Duration::from_millis(1800),
+            || {
+                reservation = db.reserve_steer(to, &turn, &m.id);
+                matches!(reservation, Ok(true))
+            },
+        );
+        if reservation? {
+            if !db.finish_steer(&m.id, outcome)? {
+                return Ok((
+                    "delivery_unknown",
+                    Some("原通知已由其他回执处理，不会重新投递".into()),
+                ));
+            }
+            match outcome {
+                Outcome::Accepted => return Ok(("codex_steered", None)),
+                Outcome::Uncertain => {
+                    return Ok((
+                        "delivery_unknown",
+                        Some("当前轮通知回执不确定，已保留收件记录，不会自动重投".to_owned()),
+                    ));
+                }
+                Outcome::Unavailable => {}
+            }
+        }
+        // The hook may have won the race while the proxy was preparing.
+        // Re-plan exactly once. Never retry a steer or enqueue an active turn.
+        plan = db.plan(m, to, no_push)?;
+    }
+    match plan {
+        Route::Active(_) => Ok(("hook_pending", None)),
         Route::Local(s) => {
             if matches!(s, "hook_signal" | "peer_signal" | "reply_signal") {
                 events::wake(&db.root, to)?;

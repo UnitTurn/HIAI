@@ -5,7 +5,8 @@ function routeText(route){
   return ({
     hook_signal:'已通知原会话，等待回复',peer_signal:'已通知原会话，等待回复',
     hook_notice:'已通知原会话，等待回复',codex_queued:'已进入 Codex 队列，等待回复',
-    agentapi_accepted:'AGY 已接收通知，等待回复',hook_pending:'已存入收件箱，等待原会话的下一轮',
+    steering:'正在通知当前轮次',codex_steered:'已提交至当前轮次，等待签收',
+    agentapi_accepted:'AGY 已接收通知，等待回复',hook_pending:'已保存，等待原会话在安全点接收',
     stored_offline:'会话离线，已保存消息',push_failed:'已保存消息，原会话通知失败',
     delivery_unknown:'已保存消息，通知状态未知，请勿重复发送',read:'已签收'
   })[route]||'已存入原会话收件箱'

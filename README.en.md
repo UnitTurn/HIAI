@@ -52,6 +52,8 @@ Review the roles and providers in the preview. The included [development](templa
 
 For automatic registration, keep the executable in a trusted, stable location. Preview `hiai install --global --dry-run` before installing the global hooks with `hiai install --global`. Review and trust the hooks in the relevant client, then run `hiai init` in each project you want to enable. Use `hiai doctor` to check routing. Host support and the state of the session determine when a notification can be processed.
 
+As of 0.7.8, a Codex turn stays registered when its one-shot hook exits. HIAI can steer the exact running turn through a compatible local Codex proxy. If the proxy is unavailable, the next hook can deliver the notice at a safe point, including before the turn ends. A lost acknowledgement leaves the delivery marked `delivery_unknown` for manual inspection. HIAI does not automatically resend an uncertain notice.
+
 Run `hiai board --port 17472 --fps 60 --no-open` for a separate read-only view. Its display uses anonymous endpoints. Repeated conversations bring roles closer, and each message's influence decays by 10% per hour. Both the workbench and board use loopback links containing credentials. Keep those links private.
 
 ## Project notes

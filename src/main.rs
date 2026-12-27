@@ -3,6 +3,8 @@ mod agy_origin;
 mod agy_projects;
 mod cli;
 mod codex_sidebar;
+mod codex_steer;
+mod codex_turn;
 mod delivery;
 mod desktop;
 mod desktop_project;

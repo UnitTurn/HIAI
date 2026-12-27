@@ -16,16 +16,16 @@ struct Hook {
     hook_event_name: String,
     #[serde(alias = "conversationId")]
     session_id: String,
-    #[serde(default)]
+    #[serde(default, alias = "turnId")]
     turn_id: Option<String>,
+    #[serde(default)]
+    source: Option<Value>,
     #[serde(default, alias = "transcriptPath")]
     transcript_path: Option<String>,
     #[serde(default)]
     agent_id: Option<String>,
     #[serde(default, rename = "rootConversationId")]
     root: Option<String>,
-    #[serde(default)]
-    stop_hook_active: bool,
 }
 
 fn empty() -> Value {
@@ -105,7 +105,13 @@ pub fn run(
         // Only one long wait per thread, independent of the number of tool calls.
         let events = events::Events::subscribe(&db.root, peer)?;
         let lease = events::Lease::acquire(&db.root, peer)?;
-        if !db.arm_hook(peer, h.turn_id.as_deref(), &lease, seconds)? {
+        if !db.arm_hook(
+            peer,
+            h.turn_id.as_deref(),
+            &lease,
+            seconds,
+            global.is_some(),
+        )? {
             return Ok(empty());
         }
         let ids = events
@@ -132,18 +138,40 @@ pub fn run(
         _ => return Ok(empty()),
     };
     let first = db.state(peer)?.is_none();
-    db.register(peer, lifecycle, "hook")?;
-    if lifecycle == "idle" || lifecycle == "ended" {
-        db.close_turn(peer, h.turn_id.as_deref())?;
-        events::wake(&db.root, peer)?;
-    }
-    if matches!(event, "SessionEnd" | "Interrupt")
-        || (event == "Stop" && (host != Host::Codex || h.stop_hook_active))
-        || managed(db, peer)?
-    {
-        return Ok(empty());
-    }
-    let ids = db.claim(peer, None, true)?.unwrap_or_default();
+    let ids = if host == Host::Codex {
+        let Some(ids) = crate::codex_turn::boundary(
+            db,
+            peer,
+            event,
+            h.turn_id.as_deref(),
+            global.is_some(),
+            h.source.as_ref().and_then(Value::as_str),
+        )?
+        else {
+            return Ok(empty());
+        };
+        if matches!(
+            event,
+            "Stop" | "SessionEnd" | "Interrupt" | "UserPromptSubmit" | "SessionStart"
+        ) {
+            events::wake(&db.root, peer)?;
+        }
+        if matches!(event, "SessionEnd" | "Interrupt") {
+            return Ok(empty());
+        }
+        ids
+    } else {
+        db.register(peer, lifecycle, "hook")?;
+        if lifecycle == "idle" || lifecycle == "ended" {
+            db.close_turn(peer, h.turn_id.as_deref())?;
+            events::wake(&db.root, peer)?;
+            return Ok(empty());
+        }
+        if managed(db, peer)? {
+            return Ok(empty());
+        }
+        db.claim(peer, None, true)?.unwrap_or_default()
+    };
     let mut body = if !ids.is_empty() {
         transport::hint(&db.root, peer, &ids)?
     } else if event == "SessionStart" || (first && event != "Stop") {

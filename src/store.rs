@@ -57,7 +57,7 @@ pub struct Outgoing<'a> {
 const SELECT: &str =
     "SELECT m.id,m.sender,m.dest,m.body,m.parent,m.created,m.route,m.notice_at,m.read_at,
  (SELECT r.id FROM messages r WHERE r.parent=m.id) FROM messages m";
-const AVAILABLE: &str = "NOT EXISTS(SELECT 1 FROM receivers w JOIN messages p ON w.role=p.id
+pub(crate) const AVAILABLE: &str = "NOT EXISTS(SELECT 1 FROM receivers w JOIN messages p ON w.role=p.id
     WHERE w.address=m.dest AND (p.id=m.parent OR (m.parent IS NULL AND p.sender=m.dest AND p.dest=m.sender AND p.seq<m.seq)))";
 
 #[test]
@@ -98,7 +98,7 @@ fn reserve_before_native_push_and_release_after_failure() {
 
 /// The database serializes receiver admission, dispatch routing and last-chance drain.
 /// A dead process cannot suppress a new notification until its old timeout expires.
-fn reap(tx: &Connection, root: &Path, peer: Peer) -> Result<()> {
+pub(crate) fn reap(tx: &Connection, root: &Path, peer: Peer) -> Result<()> {
     let addr = peer.to_string();
     let rows = tx
         .prepare("SELECT nonce,expires FROM receivers WHERE address=?")?
@@ -111,7 +111,9 @@ fn reap(tx: &Connection, root: &Path, peer: Peer) -> Result<()> {
             tx.execute("DELETE FROM receivers WHERE nonce=?", [&token])?;
         }
     }
-    tx.execute("UPDATE messages SET notice_at=NULL,route='delivery_unknown' WHERE dest=? AND route='pushing' AND notice_at<?",
+    // After a crash the native host may already have accepted the notice.
+    // Preserve its reservation: an unknown outcome is not permission to retry.
+    tx.execute("UPDATE messages SET route='delivery_unknown' WHERE dest=? AND route IN ('pushing','steering') AND notice_at<?",
           params![addr,now()-60_000])?;
     Ok(())
 }
@@ -120,6 +122,7 @@ fn reap(tx: &Connection, root: &Path, peer: Peer) -> Result<()> {
 pub enum Route {
     Local(&'static str),
     Native,
+    Active(crate::codex_turn::Turn),
 }
 
 fn decode(r: &Row<'_>) -> rusqlite::Result<Message> {
@@ -205,7 +208,15 @@ impl Store {
     }
 
     pub fn register(&self, peer: Peer, life: &str, source: &str) -> Result<()> {
-        self.conn.execute("INSERT INTO peers(address,host,lifecycle,touched,source) VALUES (?1,?2,?3,?4,?5)
+        Self::register_in(&self.conn, peer, life, source)
+    }
+    pub(crate) fn register_in(
+        conn: &Connection,
+        peer: Peer,
+        life: &str,
+        source: &str,
+    ) -> Result<()> {
+        conn.execute("INSERT INTO peers(address,host,lifecycle,touched,source) VALUES (?1,?2,?3,?4,?5)
           ON CONFLICT(address) DO UPDATE SET touched=excluded.touched,
           lifecycle=CASE WHEN excluded.lifecycle='present' AND peers.lifecycle NOT IN ('ended','known')
                          THEN peers.lifecycle ELSE excluded.lifecycle END,
@@ -418,6 +429,35 @@ impl Store {
             .query_map([me.to_string()], decode)?
             .collect::<rusqlite::Result<_>>()?)
     }
+    /// Select and acknowledge together, including for an ordinary inbox.
+    /// Return the previous read flags so only new receipts emit team events.
+    pub fn accept_inbox(&self, me: Peer, all: bool, only: &[Uuid]) -> Result<Vec<Message>> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let rows = if only.is_empty() {
+            self.inbox(me, all)?
+        } else {
+            self.noticed(me, only)?
+        };
+        for row in rows.iter().filter(|m| m.read_ms.is_none()) {
+            self.mark_read(me, &row.id)?;
+        }
+        tx.commit()?;
+        Ok(rows)
+    }
+    fn noticed(&self, me: Peer, ids: &[Uuid]) -> Result<Vec<Message>> {
+        ensure!((1..=50).contains(&ids.len()), "单批通知限 1 至 50 条");
+        let keys = ids.iter().map(Uuid::to_string).collect::<Vec<_>>();
+        let mut st = self.conn.prepare(&format!(
+            "{SELECT} WHERE m.dest=?1 AND m.read_at IS NULL AND m.notice_at IS NOT NULL
+             AND m.id IN (SELECT value FROM json_each(?2)) ORDER BY m.seq"
+        ))?;
+        Ok(st
+            .query_map(
+                params![me.to_string(), serde_json::to_string(&keys)?],
+                decode,
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
     pub fn finish_push(&self, id: &str, route: &str) -> Result<()> {
         self.conn.execute("UPDATE messages SET route=?1,notice_at=CASE WHEN ?1='push_failed' THEN NULL ELSE notice_at END WHERE id=?2 AND route='pushing'",params![route,id])?;
         Ok(())
@@ -428,15 +468,29 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         reap(&tx, &self.root, to)?;
-        let (seen, claimed): (bool, bool) = tx.query_row(
-            "SELECT read_at IS NOT NULL, notice_at IS NOT NULL FROM messages WHERE id=?",
-            [&m.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+        let (seen, claimed, previous, available): (bool, bool, String, bool) = tx.query_row(
+            &format!(
+                "SELECT read_at IS NOT NULL, notice_at IS NOT NULL, route, {AVAILABLE}
+                FROM messages m WHERE id=? AND dest=?"
+            ),
+            params![m.id, to.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-        let waiting:bool=tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM receivers w JOIN messages p ON w.role=p.id
-             WHERE w.address=?1 AND p.dest=?2 AND (p.id=?3 OR (?3 IS NULL AND p.seq<(SELECT seq FROM messages WHERE id=?4))))",
-            params![m.to,m.sender,m.reply_to,m.id],|r|r.get(0))?;
+        if claimed {
+            // A concurrent hook or a previous native submission owns this
+            // notice. Never rewrite its receipt on a late preflight return.
+            tx.commit()?;
+            return Ok(Route::Local(match previous.as_str() {
+                "delivery_unknown" => "delivery_unknown",
+                "steering" => "steering",
+                "pushing" => "pushing",
+                "codex_steered" => "codex_steered",
+                "codex_queued" => "codex_queued",
+                "agentapi_accepted" => "agentapi_accepted",
+                _ if seen => "read",
+                _ => "hook_notice",
+            }));
+        }
         let hook: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM receivers WHERE address=? AND role='hook')",
             [&m.to],
@@ -447,11 +501,10 @@ impl Store {
             [&m.to],
             |r| r.get(0),
         )?;
+        let mut current = None;
         let route = if seen {
             "read"
-        } else if claimed {
-            "hook_notice"
-        } else if waiting {
+        } else if !available {
             if m.reply_to.is_some() {
                 "reply_signal"
             } else {
@@ -467,13 +520,23 @@ impl Store {
             "operator_inbox"
         } else if to.host == Host::AgyCli {
             "hook_pending"
+        } else if to.host == Host::Codex
+            && state == "active"
+            && let Some(turn) = crate::codex_turn::current(&tx, to)?
+        {
+            // A hook may consume this row during the read-only host probe.
+            // The last pre-write check will then refuse the native steer.
+            current = Some(turn);
+            "hook_pending"
         } else {
             "pushing"
         };
         // Native and hook deliveries compete for the same atomically reserved notice.
         tx.execute("UPDATE messages SET route=?1, notice_at=CASE WHEN ?1='pushing' THEN ?2 ELSE notice_at END WHERE id=?3",params![route,now(),m.id])?;
         tx.commit()?;
-        Ok(if route == "pushing" {
+        Ok(if let Some(turn) = current {
+            Route::Active(turn)
+        } else if route == "pushing" {
             Route::Native
         } else {
             Route::Local(route)
@@ -505,6 +568,7 @@ impl Store {
         turn: Option<&str>,
         lease: &Lease,
         seconds: u64,
+        global: bool,
     ) -> Result<bool> {
         let tx = self
             .conn
@@ -519,11 +583,15 @@ impl Store {
         if closed {
             return Ok(false);
         }
-        tx.execute("INSERT OR IGNORE INTO peers(address,host,lifecycle,touched,source) VALUES(?1,?2,'active',?3,'hook')",params![addr,peer.host.as_str(),now()])?;
+        if !crate::codex_turn::arm(&tx, peer, turn, global)? {
+            return Ok(false);
+        }
         reap(&tx, &self.root, peer)?;
+        // Leave a short grace period for the last OS timeout callback.
+        // A dead owner is still detected immediately by its lease file.
         let n = tx.execute(
             "INSERT OR IGNORE INTO receivers(address,role,nonce,expires) VALUES(?,'hook',?,?)",
-            params![addr, lease.nonce, now() + seconds as i64 * 1000],
+            params![addr, lease.nonce, now() + seconds as i64 * 1000 + 1000],
         )?;
         tx.commit()?;
         Ok(n == 1)
@@ -582,6 +650,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let addr = me.to_string();
+        reap(&tx, &self.root, me)?;
         if let Some(lease) = watch {
             let owns: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM receivers WHERE address=? AND nonce=?)",
@@ -589,22 +658,11 @@ impl Store {
                 |r| r.get(0),
             )?;
             if !owns {
+                tx.commit()?;
                 return Ok(Some(vec![]));
             }
         }
-        reap(&tx, &self.root, me)?;
-        let ids: Vec<String> = {
-            let mut stmt=tx.prepare(&format!("SELECT id FROM messages m WHERE m.dest=?1 AND m.read_at IS NULL AND m.notice_at IS NULL AND {AVAILABLE} ORDER BY m.seq LIMIT 16"))?;
-            stmt.query_map([addr], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?
-        };
-        let ts = now();
-        for id in &ids {
-            tx.execute(
-                "UPDATE messages SET notice_at=? WHERE id=?",
-                params![ts, id],
-            )?;
-        }
+        let ids = Self::take_pending(&tx, me)?;
         if let Some(lease) = watch
             && (!ids.is_empty() || last)
         {
@@ -612,5 +670,23 @@ impl Store {
         }
         tx.commit()?;
         Ok((!ids.is_empty() || last).then_some(ids))
+    }
+    /// Called only under an IMMEDIATE transaction, shared by foreground and
+    /// asynchronous hooks. A batch must fit one inbox invocation.
+    pub(crate) fn take_pending(tx: &rusqlite::Transaction<'_>, me: Peer) -> Result<Vec<String>> {
+        let mut stmt=tx.prepare(&format!("SELECT id FROM messages m WHERE m.dest=?1 AND m.read_at IS NULL AND m.notice_at IS NULL AND {AVAILABLE} ORDER BY m.seq LIMIT ?2"))?;
+        let ids = stmt
+            .query_map(
+                params![me.to_string(), if me.host == Host::Codex { 50 } else { 16 }],
+                |r| r.get::<_, String>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let ts = now();
+        for id in &ids {
+            tx.execute("UPDATE messages SET notice_at=?,route=CASE
+                WHEN route IN ('hook_pending','stored','push_failed') THEN 'hook_notice' ELSE route END
+                WHERE id=? AND notice_at IS NULL", params![ts,id])?;
+        }
+        Ok(ids)
     }
 }

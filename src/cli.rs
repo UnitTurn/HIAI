@@ -169,6 +169,9 @@ pub enum Action {
         peek: bool,
         #[arg(long)]
         all: bool,
+        /// 仅签收本批通知中仍未读的消息，ID 之间用英文逗号分隔。
+        #[arg(long, value_delimiter=',', conflicts_with_all=["peek","all"])]
+        only: Vec<Uuid>,
     },
     /// 原生宿主回调，无需手动执行。
     #[command(hide = true)]
@@ -357,6 +360,12 @@ fn view(db: &Store, who: Peer, row: &Message, read: bool) -> Result<Value> {
     if read && row.read_ms.is_none() {
         db.mark_read(who, &row.id)?;
     }
+    received_view(db, who, row, read)
+}
+
+// Publish native-role events only after the acknowledgement has committed.
+fn received_view(db: &Store, who: Peer, row: &Message, read: bool) -> Result<Value> {
+    ensure!(row.to == who.to_string(), "只能读取本人的收件箱");
     let fresh = db.get(who, &row.id)?;
     let mut v = serde_json::to_value(&fresh)?;
     if let Some(member) = crate::native_roles::active_member(db, who)? {
@@ -750,11 +759,16 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
             )
         }
         Action::Read { id } => view(&db, who()?, &db.get(who()?, &id.to_string())?, true),
-        Action::Inbox { peek, all } => {
-            let rows = db.inbox(who()?, all)?;
+        Action::Inbox { peek, all, only } => {
+            let me = who()?;
+            let rows = if peek {
+                db.inbox(me, all)?
+            } else {
+                db.accept_inbox(me, all, &only)?
+            };
             let msgs = rows
                 .iter()
-                .map(|m| view(&db, who()?, m, !peek))
+                .map(|m| received_view(&db, me, m, !peek))
                 .collect::<Result<Vec<_>>>()?;
             Ok(json!({"messages":msgs}))
         }

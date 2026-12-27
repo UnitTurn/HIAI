@@ -49,6 +49,8 @@ fn route(s: &str) -> &'static str {
         "pushing",
         "agentapi_accepted",
         "codex_queued",
+        "steering",
+        "codex_steered",
         "push_failed",
         "delivery_unknown",
         "team_queued",
