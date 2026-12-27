@@ -1,0 +1,61 @@
+# HIAI
+
+[中文](README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](LICENSE)
+
+HIAI is a local Rust workbench for Codex and Antigravity. Assign project roles to existing conversations, create desktop sessions, or bring up a team of managed text agents. Send a question to `@review` and track whether it was delivered, read, and answered.
+
+![Two example teams in HIAI. Hovering over a cloud reveals its members.](docs/images/hiai-gravity.png)
+
+*The screenshots use simulated teams. The current interface is in Chinese.*
+
+## Run on Windows
+
+The primary target is Windows x64. Install Git, Rust 1.89 or newer, the MSVC C++ build tools and the Windows SDK. Install and sign in to each AI client you plan to use. To build and open the local workbench, run the following in PowerShell.
+
+```powershell
+git clone https://github.com/UnitTurn/HIAI.git
+Set-Location HIAI
+cargo build --release --locked
+$hiai = (Resolve-Path .\target\release\hiai.exe).Path
+& $hiai ui --all
+```
+
+Choose **新建项目** to create a project or **接入已有项目** to add an existing folder. Hover over a team to reveal its members. Click a member to open the conversation. Keep the terminal running while you use the page. Press `Ctrl+C` to stop it.
+
+## Try a team
+
+Stop the workbench in the same terminal, or set `$hiai` to the absolute path of the executable in a new terminal. Replace the sample path with an existing project directory. Skip `team init` if the project already contains a trusted `team.toml`.
+
+```powershell
+Set-Location C:\work\example
+& $hiai team init
+& $hiai team up --dry-run
+```
+
+Review the roles and providers in the preview. The included [development](templates/default-team.toml) and [writing](templates/writing-team.toml) templates use Chinese instructions that you can edit. Starting a team and sending requests may use model credits.
+
+```powershell
+& $hiai team up
+& $hiai team status
+& $hiai ask '@review' 'Given a queue with offline delivery, propose two tests for reconnects.'
+```
+
+![A sample team conversation in the local workbench](docs/images/hiai-team.png)
+
+## Session modes
+
+| Mode | How it works |
+| --- | --- |
+| `existing` | Register a native session in the project, then bind it to a role. The host keeps its history and permission settings. |
+| `desktop` | Verify the local folder and desktop project before creating a conversation in that project. |
+| `managed` | Let HIAI maintain a dedicated text session. Managed agents answer from supplied material and conversation context. |
+
+For automatic registration, keep the executable in a trusted, stable location. Preview `hiai install --global --dry-run` before installing the global hooks with `hiai install --global`. Review and trust the hooks in the relevant client, then run `hiai init` in each project you want to enable. Use `hiai doctor` to check routing. Host support and the state of the session determine when a notification can be processed.
+
+Run `hiai board --port 17472 --fps 60 --no-open` for a separate read-only view. Its display uses anonymous endpoints. Repeated conversations bring roles closer, and each message's influence decays by 10% per hour. Both the workbench and board use loopback links containing credentials. Keep those links private.
+
+## Project notes
+
+The [workbench guide](docs/workbench.md), [team guide](docs/teams.md), [hook setup](docs/global-hooks.md) and [message semantics](docs/messaging.md) are in Chinese. HIAI takes inspiration from [HCOM](https://github.com/aannoo/hcom) and runs independently.
+
+HIAI is **source-available under [MITNC-1.0](LICENSE)**. Section 2 excludes Anthropic, PBC and the other parties defined there. This custom license does not meet the OSI Open Source Definition. Third-party dependencies retain their respective licenses.

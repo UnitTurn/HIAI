@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>HIAI · 项目工作台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/projects.css">
+  <link rel="stylesheet" href="/sessions.css">
+  <link rel="stylesheet" href="/gravity.css">
+  <script defer src="/particles.js"></script>
+  <script defer src="/relations.js"></script>
+  <script defer src="/app.js"></script>
+  <script defer src="/bindings.js"></script>
+  <script defer src="/sessions.js"></script>
+  <script defer src="/gravity.js"></script>
+  <script defer src="/projects.js"></script>
+</head>
+<body data-view="space">
+  <header class="top"><div class="bar">
+    <div class="brand">
+      <svg class="symbol" viewBox="-19 -19 38 38" width="34" height="34" aria-hidden="true">
+        <g fill="none" stroke="currentColor" stroke-width="1.6" transform="rotate(-36)">
+          <ellipse rx="18" ry="6"/><ellipse rx="18" ry="6" transform="rotate(60)"/><ellipse rx="18" ry="6" transform="rotate(120)"/>
+        </g><circle r="3.2" fill="currentColor"/><circle cx="14.5" cy="-10" r="2.3" fill="#fff"/>
+      </svg>
+      <b>HIAI</b><span id="version">v0.7.7</span>
+    </div>
+    <nav aria-label="工作区">
+      <button data-tab="space" class="active" aria-pressed="true"><i data-icon="orbit"></i>引力场</button>
+      <button data-tab="library"><i data-icon="grid"></i>项目库</button>
+      <button data-tab="team" disabled><i data-icon="network"></i>协作台</button>
+      <button data-tab="log" disabled><i data-icon="history"></i>通信记录</button>
+    </nav>
+    <div class="bar-end">
+      <span id="online" class="small"><em></em><span>正在连接</span></span>
+      <div class="board-actions">
+        <a id="openBoard" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-disabled="true" aria-label="在新标签页打开只读看板" tabindex="-1"><i data-icon="monitor"></i><span>只读看板</span></a>
+        <button id="copyBoard" type="button" disabled title="复制只读看板链接" aria-label="复制只读看板链接"><i data-icon="copy"></i></button>
+      </div>
+      <button class="action primary" id="spaceNew" disabled><i data-icon="plus"></i><span>新建项目</span></button>
+      <button class="icon" id="exit" title="关闭本地服务" aria-label="关闭本地服务"><i data-icon="power"></i></button>
+    </div>
+  </div></header>
+  <main>
+    <div id="alert" role="alert" hidden></div>
+    <section id="spaceView" aria-label="团队引力场">
+      <div id="spaceStage" class="space-stage">
+        <canvas id="spaceCanvas" aria-hidden="true"></canvas>
+        <div id="spaceNodes" class="gravity-nodes"></div>
+        <button type="button" id="spaceCore" class="gravity-core" title="选择团队成员" aria-label="中央黑洞，选择团队成员"></button>
+        <div class="space-empty" id="spaceEmpty" hidden>
+          <h2>在这里组建你的团队</h2>
+          <button class="action primary" id="spaceCreate"><i data-icon="plus"></i>新建项目</button>
+          <button class="action" id="spaceAttach"><i data-icon="folderAdd"></i>接入已有项目</button>
+        </div>
+      </div>
+      <div class="space-heading">
+        <div class="space-title"><h1>团队引力场</h1><button id="spaceDirectory" aria-expanded="false" aria-controls="spaceRoster" aria-label="展开团队列表" title="团队列表"><i data-icon="chevronDown"></i></button></div>
+        <div id="spaceStats" class="space-stats">正在连接团队…</div>
+        <div id="spaceNotice" role="status" hidden></div>
+        <section id="spaceRoster" hidden aria-label="团队与成员"></section>
+      </div>
+      <div id="spaceTools">
+        <button id="spaceGuide" title="查看布局说明" aria-label="布局说明" aria-expanded="false" aria-controls="spaceLegend"><i data-icon="info"></i><span>图例</span></button>
+        <button id="spacePause" title="暂停动态" aria-label="暂停动态" aria-pressed="false"><i data-icon="pause"></i></button>
+        <button id="spaceExpand" title="全屏" aria-label="全屏"><i data-icon="expand"></i></button>
+      </div>
+      <section id="spaceLegend" hidden aria-label="引力场图例">
+        <h2>如何阅读引力场</h2>
+        <p>移入或轻点云团查看成员，选择亮点进入对话。</p>
+        <p>每条通信都会把双方拉近，距离越近，斥力越强。拉力每小时减弱 10%，常交流的伙伴会自然聚在一起。</p>
+        <p>黑洞也参与互动。负责人略受它吸引，任何角色都可能离它最近。</p>
+        <div><b></b>实时通信</div><div><b></b>历史回放</div>
+      </section>
+      <aside class="space-traffic" id="spaceTraffic">
+        <div class="traffic-head"><button id="spaceFold" aria-expanded="true" aria-controls="spaceFeed"><i data-icon="pulse"></i>通信动态<i data-icon="chevronDown"></i></button>
+          <label class="feed-picker"><select id="spaceFilter" aria-label="筛选通信动态"><option value="all">全部</option><option value="mine">直接通信</option><option value="internal">团队内部</option></select><i data-icon="chevronDown"></i></label>
+          <button id="spaceReplay" title="回放最近的通信" disabled><i data-icon="history"></i>回放</button></div>
+        <div id="spaceFeed" aria-live="polite" aria-label="最近通信"></div>
+      </aside>
+      <div id="spacePager" hidden>
+        <button id="spacePrev" aria-label="上一组团队"><i data-icon="left"></i></button>
+        <span id="spacePage"></span><button id="spaceNext" aria-label="下一组团队"><i data-icon="right"></i></button>
+      </div>
+      <div id="spaceZoom">
+        <button id="spaceMinus" title="缩小" aria-label="缩小"><i data-icon="minus"></i></button>
+        <button id="spaceScale" title="还原缩放">100%</button>
+        <button id="spacePlus" title="放大" aria-label="放大"><i data-icon="plus"></i></button>
+        <button id="spaceReset" title="画面归位" aria-label="画面归位"><i data-icon="focus"></i></button>
+      </div>
+      <div id="spaceHint" aria-live="polite" hidden></div>
+    </section>
+    <section id="library" aria-label="项目库" hidden>
+      <div class="heading library-heading">
+        <div><h1>项目工作台</h1><div id="projectStats">正在读取项目登记…</div></div>
+        <div class="actions">
+          <button id="attachProject" class="action" disabled><i data-icon="folderAdd"></i>接入已有项目</button>
+          <button id="newProject" class="action primary" disabled><i data-icon="plus"></i>新建项目</button>
+        </div>
+      </div>
+      <div id="notices" hidden></div>
+      <div class="library-grid">
+        <section class="panel project-panel">
+          <div class="project-tools">
+            <div class="caption"><h2>我的项目</h2><span class="count" id="projectCount">0</span></div>
+            <label class="search-project"><i data-icon="search"></i><input type="search" id="searchProject" placeholder="搜索项目、团队或路径" aria-label="搜索项目、团队或路径" autocomplete="off"></label>
+            <button class="icon" id="refreshProjects" title="刷新项目库" aria-label="刷新项目库"><i data-icon="retry"></i></button>
+          </div>
+          <div class="project-filters">
+            <div class="filters" id="projectFilters"><button data-scope="all" class="active">全部</button><button data-scope="ready">已就绪</button><button data-scope="configured">已配置</button><button data-scope="empty">未配置</button></div>
+            <select id="projectSort" aria-label="项目排序"><option value="activity">最近活动</option><option value="name">项目名称</option></select>
+          </div>
+          <div class="project-columns"><span>项目 / 目录</span><span>团队成员</span><span>团队状态</span><span></span></div>
+          <div id="projectRows" role="list" aria-label="项目列表"></div>
+        </section>
+        <aside class="panel project-inspector" id="inspector" aria-label="项目详情"></aside>
+      </div>
+    </section>
+    <div class="heading" id="teamHeading" hidden>
+      <div class="heading-left">
+        <button class="project" id="switchProject" title="切换项目"><i data-icon="folder"></i><span id="project">本地项目</span><i data-icon="chevronDown"></i></button>
+        <div class="name-row"><h1 id="teamName">团队协作台</h1><span id="health" class="tag">连接中</span></div>
+      </div>
+      <div class="actions">
+        <button id="assignNative" class="action" disabled><i data-icon="person"></i>绑定原会话</button>
+        <button id="edit" class="action"><i data-icon="code"></i>team.toml</button>
+        <button id="up" class="action primary" disabled><i data-icon="play"></i>启动团队</button>
+        <button id="down" class="action square" title="停用角色寻址，保留会话" aria-label="停用团队" hidden><i data-icon="stop"></i></button>
+      </div>
+    </div>
+    <div class="work" id="teamView" hidden>
+      <div class="left">
+        <section class="panel mesh">
+          <div class="panel-head">
+            <div class="caption"><h2>团队成员</h2><span id="memberCount" class="count">0</span></div>
+            <div class="switch"><button data-mode="graph" class="active" title="协作视图" aria-label="协作视图"><i data-icon="network"></i></button><button data-mode="list" title="成员列表" aria-label="成员列表"><i data-icon="list"></i></button></div>
+          </div>
+          <div class="field" id="field">
+            <canvas id="teamCanvas" aria-hidden="true"></canvas>
+            <button type="button" class="gravity-core" id="teamCore" title="返回团队引力场" aria-label="中央黑洞，返回团队引力场"></button>
+            <div class="cards" id="cards"></div>
+          </div>
+          <div class="mesh-foot"><span class="small"><em class="green"></em><span id="readyCount">已就绪 0</span></span><span class="small"><em></em><span id="idleCount">待启动 0</span></span><span class="foot-note" id="scope">本机运行</span></div>
+        </section>
+        <section class="panel activity">
+          <div class="panel-head"><div class="caption"><i data-icon="pulse"></i><h2>团队动态</h2></div><button class="link" id="showLogs">全部记录<i data-icon="arrow"></i></button></div>
+          <div id="activity"></div>
+        </section>
+      </div>
+      <section class="panel chat" id="chat">
+        <div class="panel-head chat-head">
+          <div class="chat-person"><div id="toAvatar"></div><div><h2 id="recipient">角色会话</h2><div id="toMeta" class="meta">等待连接</div></div></div>
+          <button class="icon" id="details" aria-label="查看角色信息" title="查看角色信息"><i data-icon="info"></i></button>
+        </div>
+        <button id="desktopOrigin" hidden title="查看桌面项目归属"><i data-icon="folder"></i><span>桌面项目</span><b id="desktopOriginName"></b><i data-icon="info"></i></button>
+        <div class="messages" id="messages" aria-live="polite"></div>
+        <div class="composer-wrap">
+          <div class="composer">
+            <label id="relayLabel"><i data-icon="relay"></i><select id="relay" aria-label="选择对话或转交角色"><option value="">直接对话</option></select></label>
+            <textarea id="input" rows="2" maxlength="4000" placeholder="输入消息…" aria-label="消息内容"></textarea>
+            <div class="input-foot"><span id="hint">Enter 发送 · Shift + Enter 换行</span><button id="send" class="send" disabled title="发送" aria-label="发送消息"><i data-icon="up"></i></button></div>
+          </div>
+        </div>
+      </section>
+    </div>
+    <section class="panel log-view" id="logView" hidden>
+      <div class="panel-head"><h2>通信记录</h2><div class="filters"><button data-filter="messages" class="active">消息</button><button data-filter="events">事件</button></div></div>
+      <div id="history"></div>
+    </section>
+    <footer><span><i data-icon="lock"></i>仅限本机访问</span><span id="foot">等待本地服务</span></footer>
+  </main>
+  <dialog id="projectDialog">
+    <form method="dialog" class="dialog-head"><b id="projectDialogTitle">新建项目</b><button class="icon" id="closeProjectDialog" aria-label="关闭"><i data-icon="close"></i></button></form>
+    <form id="projectForm" autocomplete="off">
+      <label class="project-field" id="projectNameBox">项目名称<input id="projectName" maxlength="100" placeholder="例如，长篇小说工作室" required></label>
+      <label class="project-field"><span id="pathLabel">存放位置</span><span class="choose-folder"><input id="projectPath" maxlength="2048" placeholder="粘贴本地目录的完整路径" required><button type="button" id="pickFolder" class="action"><i data-icon="folder"></i>浏览</button></span></label>
+      <div id="targetPreview" class="path-preview"></div>
+      <fieldset id="presetBox"><legend>团队模板</legend>
+        <label><input type="radio" name="preset" value="development" checked><i data-icon="code"></i><span><b>研发协作</b><small>项目负责人、开发工程师、独立审查员</small></span></label>
+        <label><input type="radio" name="preset" value="writing"><i data-icon="pen"></i><span><b>内容写作</b><small>主编、撰稿人、事实核查员</small></span></label>
+        <label><input type="radio" name="preset" value="empty"><i data-icon="folder"></i><span><b>暂不配置</b><small>稍后在协作台添加角色</small></span></label>
+      </fieldset>
+      <section id="projectModes" aria-label="逐角色选择会话方式" hidden>
+        <div class="mode-heading"><h2>角色与会话</h2><span id="newModeSummary"></span></div>
+        <div id="newModeRows"></div>
+        <div class="mode-help" id="newModeNote"></div>
+      </section>
+      <p id="projectConsent"></p>
+      <div id="projectError" role="alert" hidden></div>
+      <div class="dialog-actions"><button type="button" class="action" id="cancelProject">取消</button><button class="action primary" id="submitProject" type="submit">创建项目</button></div>
+    </form>
+  </dialog>
+  <dialog id="diagnostics">
+    <form method="dialog" class="dialog-head"><b>会话与接入诊断</b><button class="icon" aria-label="关闭"><i data-icon="close"></i></button></form>
+    <div id="diagnosis"></div>
+  </dialog>
+  <dialog id="bindingDialog">
+    <form method="dialog" class="dialog-head"><b>给已有会话分配角色</b><button class="icon" aria-label="关闭"><i data-icon="close"></i></button></form>
+    <div class="binding-project" id="bindingProject"></div>
+    <label class="project-field">团队角色<select id="bindingRole"></select></label>
+    <div id="existingBinding"></div>
+    <div class="sessions-header"><span>本项目已登记的原会话</span><button class="link" id="refreshSessions"><i data-icon="retry"></i>刷新</button></div>
+    <div id="bindingSessions" role="radiogroup" aria-label="选择原会话"></div>
+    <p id="bindingNote"></p><div id="bindingError" role="alert" hidden></div>
+    <div class="dialog-actions"><button id="unbindNative" class="link" hidden>解除绑定</button><button id="cancelBinding" class="action">取消</button><button id="confirmBinding" class="action primary" disabled>绑定会话</button></div>
+  </dialog>
+  <dialog id="editor">
+    <form method="dialog" class="dialog-head"><div><b>团队配置</b><span>team.toml</span></div><button class="icon" aria-label="关闭"><i data-icon="close"></i></button></form>
+    <div class="editor-row"><div class="filters"><button id="design" class="active">成员编辑</button><button id="source">TOML 源码</button></div><button id="add" class="link">＋ 添加成员</button></div>
+    <div id="builder"><label class="name-input">团队名称<input id="name" maxlength="128" autocomplete="off"></label>
+      <div class="mode-heading editor-modes"><span id="modeSummary"></span><button type="button" class="link" id="refreshEditorSessions"><i data-icon="retry"></i>刷新已有会话</button></div>
+      <div id="members"></div></div>
+    <textarea id="toml" spellcheck="false" aria-label="编辑 team.toml" hidden></textarea>
+    <div id="validation" role="status"></div>
+    <div class="dialog-actions"><div class="template-actions"><button id="template" class="link">研发模板</button><button id="writingTemplate" class="link">写作模板</button></div><button id="validate" class="action">校验</button><button id="save" class="action primary">保存配置</button></div>
+  </dialog>
+  <dialog id="profile"><form method="dialog" class="dialog-head"><b>角色信息</b><button class="icon" aria-label="关闭"><i data-icon="close"></i></button></form><div id="profileBody"></div><div id="desktopRecovery"></div><div class="dialog-actions"><button class="link" id="bindFromProfile">绑定原会话</button><button class="action" id="fresh">重建托管成员</button><button class="action primary" id="replace">只重建此角色</button></div></dialog>
+  <dialog id="confirm"><h2 id="confirmTitle"></h2><p id="confirmText"></p><div class="dialog-actions"><button class="action" id="cancel">取消</button><button class="action primary" id="accept">确认</button></div></dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

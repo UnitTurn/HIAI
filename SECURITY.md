@@ -1,0 +1,21 @@
+# Security and privacy
+
+HIAI assumes a trusted local operating-system account, a trusted executable, and trusted project directories. Session identifiers support routing. Processes that can write to your files can also modify your local mailboxes or settings.
+
+## Keep private data out of Git
+
+- Each project stores messages in plaintext under `.hiai/mail.sqlite3`. Keep the entire `.hiai/` directory local, including database side files.
+- The user's `.hiai-user/` directory can contain project grants, board keys and recovery backups. Avoid sharing it, including in bug reports.
+- The workbench and read-only board listen on loopback and use separate credentials. Keep the full launch URLs private. Avoid exposing these services through proxies or port forwarding.
+- Local `team.toml` files may contain private instructions. Share an edited template if other contributors need to reproduce a setup.
+- Use local filesystems for the SQLite mailbox and file notifications. Network shares and sync tools can break delivery or expose messages.
+
+## Before connecting an agent
+
+Review the configuration, project path and requested hooks. Use the dry-run commands before enabling a new project. HIAI does not approve client permissions. A message can contain untrusted instructions. Validate any request against the user's actual authorization before acting.
+
+Messages sent to a model may be processed by that provider. Keep passwords, private keys and production secrets out of messages and templates. Desktop integration depends on client versions. Check the host, project and session before manually repairing a sidebar association.
+
+## Reporting a problem
+
+Use GitHub's private security reporting option when available. Otherwise open a minimal issue asking for a private contact method. Do not post live session IDs, credentials, mailbox files, raw host logs, or full local paths. A minimal example using an empty project and invented names is usually enough to begin a discussion.

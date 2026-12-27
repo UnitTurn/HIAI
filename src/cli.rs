@@ -1,0 +1,790 @@
+use crate::{
+    events,
+    global::Profile,
+    hook,
+    identity::{self, Host, Peer},
+    setup,
+    store::{Message, Outgoing, Store},
+    transport,
+};
+use anyhow::{Context, Result, ensure};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use serde_json::{Value, json};
+use std::{
+    env,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+#[derive(Parser)]
+#[command(
+    name = "hiai",
+    version,
+    about = "HIAI · 在项目内连接 Codex 与 Antigravity 原会话"
+)]
+pub struct Cli {
+    /// 指定项目根目录，默认查找当前目录及父目录中的 .hiai 或 .git。
+    #[arg(long, global = true)]
+    project: Option<PathBuf>,
+    /// 本项目的完整会话地址。有宿主标识时必须与已核实的原会话一致。
+    #[arg(long = "as", global = true)]
+    as_peer: Option<Peer>,
+    #[command(subcommand)]
+    pub cmd: Action,
+}
+impl Cli {
+    pub fn check_scope(&self) -> clap::error::Result<()> {
+        if self.project.is_some()
+            && matches!(
+                self.cmd,
+                Action::Projects | Action::Ui { all: true, .. } | Action::Board { .. }
+            )
+        {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "查看所有项目时不能同时指定 --project。",
+            ));
+        }
+        // A parent argument preceding its subcommand is propagated by clap
+        // after the subcommand's own conflict validation.
+        if self.project.is_some()
+            && matches!(
+                self.cmd,
+                Action::Install { global: true, .. }
+                    | Action::Uninstall { global: true, .. }
+                    | Action::Hook { global: true, .. }
+            )
+        {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "用户级 --global 不能绑定 --project，请只使用一个作用域。",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Args)]
+pub struct Text {
+    /// 消息正文。用 - 从标准输入读取。
+    pub(crate) text: String,
+    /// 同一发送方使用相同键重试不会创建或唤醒第二次。
+    #[arg(long)]
+    pub(crate) key: Option<String>,
+    /// 仍通知本机等待者，禁止调用外部宿主。
+    #[arg(long)]
+    pub(crate) no_push: bool,
+}
+
+#[derive(Subcommand)]
+pub enum Action {
+    /// 打开本机多项目工作台。用 --all 直接进入引力场。
+    Ui {
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        #[arg(long)]
+        no_open: bool,
+        #[arg(long, conflicts_with = "project")]
+        all: bool,
+    },
+    /// 打开独立只读看板，仅展示已登记团队的匿名通信。不启动管理端。
+    Board {
+        /// 非零端口会为当前用户保留本机只读链接，便于网页壁纸重复使用。
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// 指定可见时点云与消息的目标帧率（1 至 120）。默认跟随壁纸设置或自动省电。
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=120))]
+        fps: Option<u8>,
+        /// 只在终端打印只读链接，不自动打开浏览器。
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// 列出本机已登记的项目与团队摘要，不打开会话。
+    Projects,
+    #[command(hide = true)]
+    Deliver { id: Uuid },
+    /// 从 team.toml 创建和管理独立的角色会话。
+    Team {
+        #[command(subcommand)]
+        command: TeamCmd,
+    },
+    /// 初始化收件箱、登记当前会话；已安装全局钩子时，仅授权此项目。
+    Init,
+    /// 只读显示项目接入情况和预期路由，不登记当前会话。
+    Doctor,
+    /// 从全局路由移除此项目，保留消息和项目级钩子。
+    Detach,
+    /// 安装项目钩子，或用 --global 选择用户级安装。
+    Install {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+    },
+    /// 移除本工具安装的钩子，保留本地收件箱。
+    Uninstall {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+    },
+    /// 自动识别并显示当前会话地址。
+    Whoami,
+    /// 显示本项目的会话和未读数。
+    Peers,
+    /// 发送消息。目标为 codex、agy、agy-cli 或完整地址。
+    Send {
+        to: String,
+        #[command(flatten)]
+        msg: Text,
+    },
+    /// 自动等待对应原会话的回复，不用手动启动监听。
+    Ask {
+        to: String,
+        #[command(flatten)]
+        msg: Text,
+        #[arg(long, default_value_t=150, value_parser=clap::value_parser!(u64).range(1..=3600))]
+        timeout: u64,
+    },
+    /// 只向原消息的发送方回传。
+    Reply {
+        id: Uuid,
+        /// 回答对方的反问后，继续等原请求，不会重复发送它。
+        #[arg(long)]
+        resume: Option<Uuid>,
+        #[arg(long, default_value_t=150, value_parser=clap::value_parser!(u64).range(1..=3600))]
+        timeout: u64,
+        #[command(flatten)]
+        msg: Text,
+    },
+    /// 获取指定投递的当前状态，不会标为已读。
+    Status { id: Uuid },
+    /// 查看收到的消息并签收。
+    Read { id: Uuid },
+    /// 默认签收最早的 50 条未读消息。
+    Inbox {
+        #[arg(long)]
+        peek: bool,
+        #[arg(long)]
+        all: bool,
+    },
+    /// 原生宿主回调，无需手动执行。
+    #[command(hide = true)]
+    Hook {
+        host: Host,
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+        #[arg(long)]
+        watch: bool,
+        #[arg(long,default_value_t=600,value_parser=clap::value_parser!(u64).range(1..=600))]
+        seconds: u64,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum TeamCmd {
+    /// 只应用 team.toml 的职责变更。沿用原会话，不换人、不重新握手。
+    Duties,
+    /// 核对 Codex 桌面会话的后台和侧栏归属，默认只读。
+    Sidebar {
+        role: String,
+        /// 仅在桌面完全退出时，备份并补齐缺少的侧栏登记。
+        #[arg(long)]
+        sync: bool,
+        /// 仅用于恢复部分缺失的旧登记。指定原 codex-sidebar-*.json 文件名。
+        #[arg(long, requires = "sync")]
+        receipt: Option<String>,
+    },
+    /// 把本项目已登记的原会话绑定给指定角色。不填地址时使用当前原会话。
+    Bind { role: String, address: Option<Peer> },
+    /// 解除原会话绑定。如有可用的原托管角色则恢复。
+    Unbind { role: String },
+    /// 指定第一个成员拟写内容，原文交由第二位成员处理。
+    Relay {
+        from: String,
+        to: String,
+        task: String,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long,default_value_t=150,value_parser=clap::value_parser!(u64).range(5..=1800))]
+        timeout: u64,
+    },
+    /// 创建一份可编辑的 team.toml，不覆盖已有文件。
+    Init,
+    /// 校验角色和配置，不启动任何模型。
+    Check,
+    /// 逐个创建、分配职责并握手，全部通过后发布名单。
+    Up {
+        #[arg(long)]
+        dry_run: bool,
+        /// 复用已知会话，重新核验握手。
+        #[arg(long, conflicts_with = "fresh")]
+        verify: bool,
+        /// 为托管角色新开会话，保留原会话绑定与旧记录。
+        #[arg(long)]
+        fresh: bool,
+        /// 只重建指定角色的会话，不影响其他成员。
+        #[arg(long,conflicts_with_all=["fresh","verify"])]
+        replace: Option<String>,
+        #[arg(long,default_value_t=150,value_parser=clap::value_parser!(u64).range(5..=1800))]
+        timeout: u64,
+    },
+    /// 查看当前角色身份和最后的握手结果。
+    Status,
+    /// 停用团队寻址，保留消息历史和已有会话。
+    Down,
+}
+
+fn team_cmd(root: &Path, cmd: TeamCmd) -> Result<Value> {
+    use crate::{team, team_registry};
+    match cmd {
+        TeamCmd::Duties => {
+            let actual = root.canonicalize().context("找不到团队目录")?;
+            ensure!(
+                crate::routing::from_dir(&actual).as_deref() == Some(actual.as_path()),
+                "不能为未初始化的目录或其他项目更新职责"
+            );
+            team::apply_duties(&Store::open_registered(&actual)?)
+        }
+        TeamCmd::Sidebar {
+            role,
+            sync,
+            receipt,
+        } => {
+            let db = Store::inspect(root)?;
+            crate::desktop::sidebar_command(&db, &role, sync, receipt.as_deref())
+        }
+        TeamCmd::Bind { role, address } => {
+            let peer = address
+                .or(identity::detect(None)?)
+                .context("请指定本项目已登记的原会话地址，或在原会话中运行")?;
+            crate::native_roles::change(&mut Store::open(root)?, &role, Some(peer), None)
+        }
+        TeamCmd::Unbind { role } => {
+            crate::native_roles::change(&mut Store::open(root)?, &role, None, None)
+        }
+        TeamCmd::Relay {
+            from,
+            to,
+            task,
+            key,
+            timeout,
+        } => {
+            let mut db = Store::open(root)?;
+            let who = if let Some(p) = identity::detect(None)? {
+                db.register(p, "present", "cli")?;
+                p
+            } else {
+                team::operator_id(&db)?.context("未启动团队")?
+            };
+            crate::delivery::relay(
+                &mut db,
+                who,
+                &from,
+                &to,
+                &task,
+                Duration::from_secs(timeout),
+                key.as_deref(),
+            )
+        }
+        TeamCmd::Init => {
+            let spec = team::write_config(root, None, team::SAMPLE)?;
+            Ok(json!({"created":root.join("team.toml"),"team":spec}))
+        }
+        TeamCmd::Check | TeamCmd::Up { dry_run: true, .. } => {
+            let spec = team_registry::load(root)?;
+            Ok(json!({"valid":true,"name":spec.name,"members":spec.members,"dry_run":true}))
+        }
+        TeamCmd::Up {
+            verify,
+            fresh,
+            replace,
+            timeout,
+            ..
+        } => {
+            let raw = team::config(root)?.context("未找到 team.toml，请运行 hiai team init")?;
+            team_registry::parse(&raw)?;
+            let db = Store::open(root)?;
+            team::start(
+                &db,
+                Some(&raw),
+                Duration::from_secs(timeout),
+                verify,
+                fresh,
+                replace.as_deref(),
+            )
+        }
+        TeamCmd::Down => team::stop(&Store::open(root)?),
+        TeamCmd::Status => {
+            if root.join(".hiai/mail.sqlite3").exists() {
+                team::status(&Store::inspect(root)?)
+            } else if let Some(file) = team::config(root)? {
+                let spec = team_registry::parse(&file)?;
+                Ok(json!({"state":"draft","name":spec.name,"members":spec.members}))
+            } else {
+                Ok(json!({"state":"empty","members":[]}))
+            }
+        }
+    }
+}
+
+fn project(dir: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = dir {
+        return Ok(p.to_owned());
+    }
+    let here = env::current_dir()?;
+    Ok(here
+        .ancestors()
+        .find(|p| {
+            p.join(".hiai").symlink_metadata().is_ok()
+                || p.join(".git").symlink_metadata().is_ok()
+                || p.join("team.toml").symlink_metadata().is_ok()
+        })
+        .map(Path::to_path_buf)
+        .unwrap_or(here))
+}
+fn stdin(max: usize) -> Result<Vec<u8>> {
+    let mut bytes = vec![];
+    io::stdin().take(1 + max as u64).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= max, "输入超过长度限制");
+    Ok(bytes)
+}
+
+fn view(db: &Store, who: Peer, row: &Message, read: bool) -> Result<Value> {
+    ensure!(row.to == who.to_string(), "只能读取本人的收件箱");
+    if read && row.read_ms.is_none() {
+        db.mark_read(who, &row.id)?;
+    }
+    let fresh = db.get(who, &row.id)?;
+    let mut v = serde_json::to_value(&fresh)?;
+    if let Some(member) = crate::native_roles::active_member(db, who)? {
+        v["recipient_role"] = json!(member);
+        if read && row.read_ms.is_none() {
+            let _ = crate::team::emit(db, "received", Some(&member.role), "原会话已签收");
+        }
+    }
+    if fresh.reply_id.is_none() {
+        v["reply_command"] = json!(format!(
+            "{} reply {} -",
+            transport::cli(&db.root, who)?,
+            row.id
+        ));
+    }
+    if read {
+        v["acknowledged"] = json!(true);
+    }
+    Ok(v)
+}
+
+pub(crate) fn send(
+    db: &mut Store,
+    who: Peer,
+    to: Peer,
+    m: Text,
+    parent: Option<String>,
+    seconds: u64,
+    resume: Option<Uuid>,
+) -> Result<Value> {
+    let _admission = if crate::delivery::relay_receipt(db, to, parent.as_deref())? {
+        None
+    } else {
+        crate::delivery::admit(db, to, m.no_push)?
+    };
+    let body = if m.text == "-" {
+        String::from_utf8(stdin(16384)?)?
+    } else {
+        m.text
+    };
+    let wait = Duration::from_secs(seconds);
+    // Open the OS subscription before publishing the request. An early reply is already durable.
+    let events = if seconds > 0 {
+        Some(events::Events::subscribe(&db.root, who)?)
+    } else {
+        None
+    };
+    let started = Instant::now();
+    let resume = resume.map(|id| db.get(who, &id.to_string())).transpose()?;
+    if let Some(prev) = &resume {
+        ensure!(
+            prev.sender == who.to_string() && prev.to == to.to_string() && parent.is_some(),
+            "原请求与当前同伴不匹配"
+        );
+    }
+    let lease = if seconds > 0 {
+        Some(events::Lease::acquire(&db.root, who)?)
+    } else {
+        None
+    };
+    let (row, fresh) = db.record(Outgoing {
+        from: who,
+        to,
+        body: &body,
+        parent: parent.as_deref(),
+        request_key: m.key.as_deref(),
+        wait,
+        lease: lease.as_ref(),
+        resume: resume.as_ref().map(|p| p.id.as_str()),
+    })?;
+    let request = resume.as_ref().unwrap_or(&row);
+    let (route, error) = if fresh {
+        crate::delivery::dispatch(db, &row, m.no_push, wait)?
+    } else {
+        (row.route.as_str(), None)
+    };
+    let mut result =
+        json!({"id":row.id,"to":row.to,"sender":row.sender,"route":route,"duplicate":!fresh});
+    if let Some(err) = error {
+        result["warning"] = json!(err)
+    }
+    if let Some(events) = events {
+        let lease = lease.as_ref().context("等待租约初始化失败")?;
+        let fail_fast = matches!(route, "push_failed" | "stored_offline" | "team_failed");
+        eprintln!("HIAI waiting {} via {route}", request.id);
+        let received = events.wait(if fail_fast { started } else { started + wait }, |last| {
+            db.receive(who, request, lease, last)
+        });
+        if received.is_err() {
+            db.release(lease)?
+        }
+        let response = received?;
+        result["request_id"] = json!(request.id);
+        result["elapsed_ms"] = json!(started.elapsed().as_millis());
+        if let Some(reply) = response {
+            if reply.reply_to.as_deref() == Some(request.id.as_str()) {
+                result["reply"] = view(db, who, &reply, true)?;
+                result["state"] = json!("replied");
+            } else {
+                result["incoming"] = view(db, who, &reply, true)?;
+                result["state"] = json!("incoming");
+                result["continue_command"] = json!(format!(
+                    "{} reply {} --resume {} -",
+                    transport::cli(&db.root, who)?,
+                    reply.id,
+                    request.id
+                ));
+            }
+        } else {
+            result["state"] = json!(if fail_fast { "not_awake" } else { "timeout" });
+            result["recovery"] =
+                json!("消息已保留。用 status 查询回执或 inbox 收取迟到回复，不要盲目重发。");
+        }
+    }
+    Ok(result)
+}
+
+fn role_gate(db: &Store, target: &str) -> Result<Option<std::fs::File>> {
+    if !target.contains(':') && Host::parse(target).is_err() && crate::team::present(&db.conn)? {
+        return Ok(Some(crate::team::gate(&db.root, false)?));
+    }
+    Ok(None)
+}
+
+/// There is no override for an ambiguous sender. Only a verified desktop
+/// invocation can consume its own mail using the exact command from a notice.
+/// In particular, never look at message contents or the sender to pick a peer.
+fn mixed_mailbox(cli: &Cli, agy: Peer, readonly: bool, verify: fn() -> bool) -> Result<Store> {
+    let root = cli.project.as_deref().context(identity::MIXED)?;
+    ensure!(
+        matches!(
+            cli.cmd,
+            Action::Read { .. } | Action::Inbox { all: false, .. } | Action::Reply { .. }
+        ) && cli.as_peer == Some(agy)
+            && identity::primary_desktop(agy),
+        "{}",
+        identity::MIXED
+    );
+    let root =
+        crate::routing::local_root(root).context("双宿主收信需要通知中的本地项目绝对路径")?;
+    ensure!(
+        crate::routing::from_dir(&root).as_deref() == Some(root.as_path()),
+        "双宿主收信仅限当前原会话已登记的项目"
+    );
+    let db = if readonly {
+        Store::inspect(&root)?
+    } else {
+        Store::open_registered(&root)?
+    };
+    ensure!(
+        db.active_agy_hook(agy)? && !crate::team::managed(&db, agy)?,
+        "未确认本项目的 AGY 原会话处于当前调用中。请由原会话触发新一轮接收钩子后重试"
+    );
+    ensure!(
+        verify(),
+        "无法确认命令由 AGY 桌面服务发起，拒绝在双宿主环境中选取身份"
+    );
+    Ok(db)
+}
+
+pub fn run(cli: Cli) -> Result<Value> {
+    run_checked(cli, crate::agy_origin::desktop_tool)
+}
+
+fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
+    if env::var_os("HIAI_MANAGED_SESSION").is_some() && !matches!(cli.cmd, Action::Hook { .. }) {
+        anyhow::bail!("托管进程只能通过当前宿主回答，不能作为操作员启动 HIAI");
+    }
+    if matches!(cli.cmd, Action::Projects) {
+        return Ok(crate::projects::Library::new(None)?.catalog()?.0);
+    }
+    if let Action::Board { port, no_open, fps } = cli.cmd {
+        let key = if port == 0 {
+            None
+        } else {
+            Some(Profile::discover()?.board_key(port)?)
+        };
+        return crate::web::serve_board(port, !no_open, key, fps);
+    }
+    if let Action::Ui { port, no_open, all } = cli.cmd {
+        let root = if all {
+            None
+        } else {
+            let path = project(cli.project.as_deref())?;
+            (cli.project.is_some()
+                || path.join(".hiai").exists()
+                || path.join("team.toml").exists())
+            .then_some(path)
+        };
+        return crate::web::serve(root.as_deref(), port, !no_open);
+    }
+    if std::env::var_os("HIAI_MANAGED_SESSION").is_some() && matches!(cli.cmd, Action::Hook { .. })
+    {
+        return Ok(json!({}));
+    }
+    if let Action::Team { command } = cli.cmd {
+        let root = if cli.project.is_none() && matches!(command, TeamCmd::Init) {
+            env::current_dir()?
+        } else {
+            project(cli.project.as_deref())?
+        };
+        return team_cmd(&root, command);
+    }
+    // A global callback must not use the hook process's cwd or create a database
+    // on missing input. Only the explicit init command can grant a project.
+    match &cli.cmd {
+        Action::Install {
+            global: true,
+            dry_run,
+        }
+        | Action::Uninstall {
+            global: true,
+            dry_run,
+        } => {
+            return Profile::discover()?
+                .install(matches!(cli.cmd, Action::Uninstall { .. }), *dry_run);
+        }
+        Action::Hook {
+            global: true,
+            host,
+            watch,
+            seconds,
+        } => {
+            let payload = stdin(16 * 1024 * 1024)?;
+            let profile = Profile::discover()?;
+            let Some(mut db) = profile.mailbox(*host, &payload)? else {
+                return Ok(json!({}));
+            };
+            return hook::run(&mut db, *host, &payload, *watch, *seconds, Some(&profile));
+        }
+        _ => {}
+    }
+    let root = if cli.project.is_none()
+        && matches!(
+            cli.cmd,
+            Action::Init | Action::Install { .. } | Action::Uninstall { .. } | Action::Detach
+        ) {
+        // An install from a nested workspace must never edit a parent's hooks.
+        env::current_dir()?
+    } else {
+        project(cli.project.as_deref())?
+    };
+    if let Action::Install { dry_run, .. } | Action::Uninstall { dry_run, .. } = &cli.cmd {
+        if !dry_run && matches!(cli.cmd, Action::Install { .. }) {
+            Store::open(&root)?;
+        }
+        return setup::apply(
+            &root.canonicalize()?,
+            matches!(cli.cmd, Action::Uninstall { .. }),
+            *dry_run,
+        );
+    }
+    let root = match cli.cmd {
+        Action::Doctor => return Ok(Profile::discover()?.doctor(&root.canonicalize()?)),
+        Action::Detach => return Profile::discover()?.detach(&root),
+        Action::Init => Profile::discover()?.preflight(&root)?,
+        _ => root,
+    };
+    let readonly = matches!(
+        cli.cmd,
+        Action::Peers | Action::Status { .. } | Action::Inbox { peek: true, .. }
+    );
+    if matches!(cli.cmd, Action::Peers) && !root.join(".hiai/mail.sqlite3").exists() {
+        ensure!(root.is_dir(), "项目路径无效");
+        return Ok(json!({"peers":[],"initialized":false}));
+    }
+    // Hooks authenticate from their payload. A delivery worker never adopts a
+    // sender from its parent. Both must still run in a mixed environment.
+    let origin = if matches!(cli.cmd, Action::Hook { .. } | Action::Deliver { .. }) {
+        identity::Origin::None
+    } else {
+        identity::origin()?
+    };
+    let mut db = if let identity::Origin::Mixed { agy } = origin {
+        mixed_mailbox(&cli, agy, readonly, verify)?
+    } else if readonly {
+        Store::inspect(&root)?
+    } else {
+        Store::open(&root)?
+    };
+    if let Action::Hook {
+        host,
+        watch,
+        seconds,
+        ..
+    } = cli.cmd
+    {
+        return hook::run(
+            &mut db,
+            host,
+            &stdin(16 * 1024 * 1024)?,
+            watch,
+            seconds,
+            None,
+        );
+    }
+    if let Action::Deliver { id } = cli.cmd {
+        crate::delivery::run(&mut db, &id.to_string(), Duration::from_secs(180))?;
+        return Ok(json!({"state":"done"}));
+    }
+    let native = match origin {
+        identity::Origin::None => None,
+        identity::Origin::Native(peer) => Some(peer),
+        identity::Origin::Mixed { agy } => Some(agy),
+    };
+    if let (Some(peer), Some(requested)) = (native, cli.as_peer) {
+        ensure!(peer == requested, "会话身份与宿主不符");
+    }
+    let identity = match native.or(cli.as_peer) {
+        Some(peer) => Some(peer),
+        None => crate::team::operator_id(&db)?,
+    };
+    if native.is_none()
+        && let Some(peer) = cli.as_peer
+    {
+        ensure!(
+            db.state(peer)?.is_some(),
+            "未登记的地址不能通过 --as 添加到此项目"
+        );
+        ensure!(
+            !crate::team::managed(&db, peer)? && peer.host != Host::Operator,
+            "不能通过 --as 代替团队角色发言"
+        );
+        if matches!(cli.cmd, Action::Send { .. } | Action::Ask { .. }) {
+            ensure!(
+                !crate::native_roles::pins(&db.conn)?
+                    .iter()
+                    .any(|p| p.peer == peer),
+                "请在绑定的原会话中发送，不能通过 --as 冒充原会话角色"
+            );
+        }
+    }
+    let enrolled = matches!(cli.cmd, Action::Init) && Profile::discover()?.enroll(&db.root)?;
+    // A dual-host receipt must not register, revive or extend its own proof.
+    if !readonly
+        && !matches!(origin, identity::Origin::Mixed { .. })
+        && let Some(p) = identity
+    {
+        db.register(p, "present", "cli")?
+    }
+    let who = || {
+        identity
+            .context("找不到宿主会话。请从原会话执行，或使用已知的 --as codex:<UUID> / agy:<UUID>")
+    };
+    match cli.cmd {
+        Action::Init => Ok(
+            json!({"project":db.root,"identity":identity.map(|p|p.to_string()),"version":env!("CARGO_PKG_VERSION"),
+                "global_enabled":enrolled}),
+        ),
+        Action::Whoami => {
+            let me = who()?;
+            let member = crate::native_roles::active_member(&db, me)?;
+            Ok(json!({"address":me.to_string(),"project":db.root,
+                "role":member.as_ref().map(|m|m.role.as_str()),"title":member.as_ref().map(|m|m.title.as_str()),
+                "instructions":member.as_ref().map(|m|m.instructions.as_str())}))
+        }
+        Action::Peers => Ok(json!({"peers":db.sessions()?})),
+        Action::Send { to, msg } => {
+            let _gate = role_gate(&db, &to)?;
+            let dest = db.resolve(&to, who()?)?;
+            send(&mut db, who()?, dest, msg, None, 0, None)
+        }
+        Action::Ask { to, msg, timeout } => {
+            let _gate = role_gate(&db, &to)?;
+            let dest = db.resolve(&to, who()?)?;
+            send(&mut db, who()?, dest, msg, None, timeout, None)
+        }
+        Action::Reply {
+            id,
+            msg,
+            resume,
+            timeout,
+        } => {
+            let row = db.get(who()?, &id.to_string())?;
+            ensure!(row.to == who()?.to_string(), "只能回复发给本人的消息");
+            send(
+                &mut db,
+                who()?,
+                row.sender.parse()?,
+                msg,
+                Some(row.id),
+                if resume.is_some() { timeout } else { 0 },
+                resume,
+            )
+        }
+        Action::Status { id } => {
+            let m = db.get(who()?, &id.to_string())?;
+            Ok(
+                json!({"id":m.id,"to":m.to,"sender":m.sender,"route":m.route,"noticed_ms":m.noticed_ms,
+                "read_ms":m.read_ms,"reply_id":m.reply_id}),
+            )
+        }
+        Action::Read { id } => view(&db, who()?, &db.get(who()?, &id.to_string())?, true),
+        Action::Inbox { peek, all } => {
+            let rows = db.inbox(who()?, all)?;
+            let msgs = rows
+                .iter()
+                .map(|m| view(&db, who()?, m, !peek))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(json!({"messages":msgs}))
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(all(test, windows))]
+#[path = "receipt_tests.rs"]
+mod receipt_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn board_fps_is_optional_and_bounded() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(args).map(|cli| match cli.cmd {
+                Action::Board { fps, .. } => fps,
+                _ => unreachable!(),
+            })
+        };
+        assert_eq!(parse(&["hiai", "board"]).unwrap(), None);
+        for n in [1u8, 60, 120] {
+            let value = n.to_string();
+            assert_eq!(parse(&["hiai", "board", "--fps", &value]).unwrap(), Some(n));
+        }
+        for s in ["0", "121", "-1", "1.5", "abc"] {
+            assert!(parse(&["hiai", "board", "--fps", s]).is_err());
+        }
+    }
+}

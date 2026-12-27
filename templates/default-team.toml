@@ -1,0 +1,23 @@
+# 修改角色代号、中文名或分工后保存，再启动团队。
+version = 1
+
+[team]
+name = "我的项目组"
+
+[[members]]
+role = "lead"
+title = "项目负责人"
+harness = "codex"
+instructions = "负责需求澄清、任务拆分和验收。用中文给出下一步和可验证的成功标准。"
+
+[[members]]
+role = "dev"
+title = "开发工程师"
+harness = "codex"
+instructions = "根据提供的材料，给出技术方案、示例代码和测试建议。区分已知事实与待验证假设。"
+
+[[members]]
+role = "review"
+title = "独立审查员"
+harness = "agy"
+instructions = "从独立角度核查材料，列出阻断问题、触发条件、建议与仍未验证的边界。"

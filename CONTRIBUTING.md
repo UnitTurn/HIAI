@@ -1,0 +1,42 @@
+# Contributing to HIAI
+
+The tested development target is Windows x64. The workbench is embedded in the Rust executable. Rebuild the binary after editing `ui/` when testing the packaged application. The JavaScript-only layout tests read the source files directly.
+
+## Local checks
+
+Use a recent stable Rust toolchain with the MSVC target, the C++ build tools and a Windows SDK. Run these commands from the repository root.
+
+```powershell
+cargo fmt --check
+cargo test --locked
+cargo build --release --locked
+.\target\release\hiai.exe --version
+```
+
+For changes to interaction, layout, the board, or animation, install Node.js 22.13 or newer. The fast checks use only Node's built-in modules.
+
+```powershell
+node --test tests/relations.test.cjs tests/role-motion.test.cjs tests/board-fps.test.cjs
+```
+
+For integration tests, install Chrome or Edge. The following commands keep browser test dependencies out of the source tree.
+
+```powershell
+npm install --prefix .local/uiqa --no-save --package-lock=false playwright-core
+$env:NODE_PATH = (Resolve-Path .local/uiqa/node_modules).Path
+$env:HIAI_QA_BIN = (Resolve-Path target/release/hiai.exe).Path
+node tests/ui/gravity.cjs --case=proximity
+node tests/ui/board.cjs
+```
+
+Set `HIAI_QA_CHROME` to the browser executable if it is in a nonstandard location. Run `node tests/ui/gravity.cjs` without a case selector for all workbench scenarios.
+
+The integration fixtures use temporary projects and synthetic identities. The default test suite does not need a paid model account. Tests requiring a live desktop are explicitly opt-in. Avoid running live handshakes against someone else's sessions.
+
+## Sending a change
+
+- Include a minimal reproduction with invented role names and messages. Identify the affected view or host.
+- Keep project boundaries, message ownership and read-only board isolation intact. Include a regression test when changing routing, persistence or permissions.
+- Describe what you actually ran and what remains untested. For visual changes, use a synthetic project and crop out browser chrome, personal paths and unrelated applications.
+- Check the staged diff for machine-specific configuration and private data. See [Security and privacy](SECURITY.md).
+- Submit only material you have the right to contribute under the [project license](LICENSE). Preserve third-party notices.
