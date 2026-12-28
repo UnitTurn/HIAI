@@ -1,5 +1,6 @@
 use crate::events::Lease;
 use crate::identity::{Host, Peer};
+use crate::intent::{self, Kind};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
@@ -28,6 +29,7 @@ pub struct Session {
     pub touched_ms: i64,
     pub source: String,
     pub unread: i64,
+    pub silent_unread: i64,
 }
 #[derive(Debug, Serialize)]
 pub struct Message {
@@ -41,6 +43,8 @@ pub struct Message {
     pub noticed_ms: Option<i64>,
     pub read_ms: Option<i64>,
     pub reply_id: Option<String>,
+    pub kind: Kind,
+    pub silent: bool,
 }
 
 pub struct Outgoing<'a> {
@@ -54,10 +58,20 @@ pub struct Outgoing<'a> {
     pub resume: Option<&'a str>,
 }
 
-const SELECT: &str =
-    "SELECT m.id,m.sender,m.dest,m.body,m.parent,m.created,m.route,m.notice_at,m.read_at,
- (SELECT r.id FROM messages r WHERE r.parent=m.id) FROM messages m";
-pub(crate) const AVAILABLE: &str = "NOT EXISTS(SELECT 1 FROM receivers w JOIN messages p ON w.role=p.id
+// A read-only v2 mailbox may not have received any classified messages yet.
+fn selection(conn: &Connection) -> rusqlite::Result<String> {
+    let tail = if intent::installed(conn)? {
+        "k.kind,k.silent FROM messages m LEFT JOIN hiai_message_kinds k ON k.message_id=m.id"
+    } else {
+        "NULL,NULL FROM messages m"
+    };
+    Ok(format!(
+        "SELECT m.id,m.sender,m.dest,m.body,m.parent,m.created,m.route,m.notice_at,m.read_at,
+         (SELECT r.id FROM messages r WHERE r.parent=m.id),{tail}"
+    ))
+}
+
+pub(crate) const AVAILABLE: &str = "m.route<>'silent' AND NOT EXISTS(SELECT 1 FROM receivers w JOIN messages p ON w.role=p.id
     WHERE w.address=m.dest AND (p.id=m.parent OR (m.parent IS NULL AND p.sender=m.dest AND p.dest=m.sender AND p.seq<m.seq)))";
 
 #[test]
@@ -127,17 +141,25 @@ pub enum Route {
 }
 
 fn decode(r: &Row<'_>) -> rusqlite::Result<Message> {
+    let reply_to: Option<String> = r.get(4)?;
+    let route: String = r.get(6)?;
+    let silent = route == "silent" || r.get::<_, Option<bool>>(11)?.unwrap_or(false);
+    let kind = r
+        .get::<_, Option<Kind>>(10)?
+        .unwrap_or_else(|| Kind::legacy(reply_to.as_deref()));
     Ok(Message {
         id: r.get(0)?,
         sender: r.get(1)?,
         to: r.get(2)?,
         body: r.get(3)?,
-        reply_to: r.get(4)?,
+        reply_to,
         created_ms: r.get(5)?,
-        route: r.get(6)?,
-        noticed_ms: r.get(7)?,
+        route,
+        noticed_ms: if silent { None } else { r.get(7)? },
         read_ms: r.get(8)?,
         reply_id: r.get(9)?,
+        kind,
+        silent,
     })
 }
 
@@ -203,6 +225,7 @@ impl Store {
         if v < 2 {
             conn.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;")?;
             conn.execute_batch(include_str!("schema.sql"))?;
+            intent::ensure_schema(&conn)?;
             conn.execute_batch("COMMIT")?;
         }
         Ok(Self { root, conn })
@@ -226,8 +249,12 @@ impl Store {
         Ok(())
     }
     pub fn sessions(&self) -> Result<Vec<Session>> {
-        let mut st=self.conn.prepare("SELECT address,lifecycle,touched,source,
-         (SELECT COUNT(*) FROM messages WHERE dest=address AND read_at IS NULL) FROM peers ORDER BY touched DESC,address")?;
+        let mut st = self.conn.prepare(
+            "SELECT address,lifecycle,touched,source,
+         (SELECT COUNT(*) FROM messages WHERE dest=address AND read_at IS NULL AND route<>'silent'),
+         (SELECT COUNT(*) FROM messages WHERE dest=address AND read_at IS NULL AND route='silent')
+         FROM peers ORDER BY touched DESC,address",
+        )?;
         Ok(st
             .query_map([], |r| {
                 Ok(Session {
@@ -236,6 +263,7 @@ impl Store {
                     touched_ms: r.get(2)?,
                     source: r.get(3)?,
                     unread: r.get(4)?,
+                    silent_unread: r.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -324,30 +352,74 @@ impl Store {
 
     /// Store before sending. A repeated key never causes a second native wake.
     pub fn record(&mut self, d: Outgoing<'_>) -> Result<(Message, bool)> {
-        self.record_inner(d, false)
+        let kind = Kind::legacy(d.parent);
+        self.record_inner(d, false, kind, false)
     }
 
     /// A verified sender's initial registration and the first message share
     /// one commit. Avoid serializing every concurrent send on an extra fsync.
     pub(crate) fn record_cli(&mut self, d: Outgoing<'_>) -> Result<(Message, bool)> {
-        let touch = d.parent.is_none() && d.from.host != Host::Operator;
-        self.record_inner(d, touch)
+        let kind = Kind::legacy(d.parent);
+        self.record_inner(d, true, kind, false)
     }
 
-    fn record_inner(&mut self, d: Outgoing<'_>, touch: bool) -> Result<(Message, bool)> {
+    pub(crate) fn record_classified(
+        &mut self,
+        d: Outgoing<'_>,
+        kind: Kind,
+        silent: bool,
+    ) -> Result<(Message, bool)> {
+        if !silent && kind == Kind::legacy(d.parent) {
+            return self.record_cli(d);
+        }
+        self.record_inner(d, true, kind, silent)
+    }
+
+    // Resolve the effective recipient under the message's own write transaction.
+    // Never attribute an old message to whoever owns this address later.
+    fn recipient_role(&self, to: Peer) -> Result<Option<String>> {
+        if to.host == Host::Operator || !crate::team::present(&self.conn)? {
+            return Ok(None);
+        }
+        if let Some(binding) = crate::team_registry::by_peer(&self.conn, to)? {
+            if !binding.active {
+                return Ok(None);
+            }
+            let (spec, _) = crate::team::require_active(self)?;
+            return Ok(spec
+                .members
+                .contains(&binding.member)
+                .then_some(binding.member.role));
+        }
+        Ok(crate::native_roles::active_member(self, to)?.map(|m| m.role))
+    }
+
+    fn record_inner(
+        &mut self,
+        d: Outgoing<'_>,
+        cli: bool,
+        kind: Kind,
+        silent: bool,
+    ) -> Result<(Message, bool)> {
         ensure!(
             !d.body.trim().is_empty() && d.body.len() <= 16 * 1024 && !d.body.contains('\0'),
             "消息须为 1 到 16384 字节的非空文本"
         );
         ensure!(d.from != d.to, "不允许给自己发消息");
+        ensure!(
+            !silent
+                || (d.parent.is_none()
+                    && d.wait.is_zero()
+                    && d.lease.is_none()
+                    && d.resume.is_none()),
+            "静默消息不能作为回复或等待请求"
+        );
         if let Some(k) = d.request_key {
             ensure!(!k.is_empty() && k.len() <= 128, "无效去重键");
         }
         let src = d.from.to_string();
         let dst = d.to.to_string();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let ts = now();
         if let Some(parent) = d.parent {
             ensure!(tx.execute("UPDATE messages SET read_at=coalesce(read_at,?1) WHERE id=?2 AND sender=?3 AND dest=?4",
@@ -355,7 +427,11 @@ impl Store {
         }
         let existing = tx
             .query_row(
-                &format!("{SELECT} WHERE (m.sender=?1 AND m.request_key=?2) OR m.parent=?3"),
+                &format!(
+                    "{} WHERE (m.sender=?1 AND m.request_key=?2) OR m.parent=?3
+                          ORDER BY (m.request_key=?2) DESC LIMIT 1",
+                    selection(&tx)?
+                ),
                 params![src, d.request_key, d.parent],
                 decode,
             )
@@ -365,22 +441,33 @@ impl Store {
                 msg.to == dst
                     && msg.body == d.body
                     && msg.reply_to.as_deref() == d.parent
-                    && msg.sender == src,
-                "该去重键或原消息已有不同内容的投递，拒绝覆盖"
+                    && msg.sender == src
+                    && msg.kind == kind
+                    && msg.silent == silent,
+                "该去重键或原消息已有不同内容、类型或通知方式的投递，拒绝覆盖"
             );
             (msg, false)
         } else {
-            if touch {
+            if cli && d.parent.is_none() && d.from.host != Host::Operator {
                 Self::register_in(&tx, d.from, "present", "cli")?;
             }
             let id = Uuid::new_v4().to_string();
+            // Reserve the notice at insertion, before a foreground or old
+            // background hook can see the row. Zero is not a delivered notice.
             tx.execute(
-                "INSERT INTO messages(id,sender,dest,body,parent,request_key,created)
-                    VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                params![id, src, dst, d.body, d.parent, d.request_key, ts],
+                "INSERT INTO messages(id,sender,dest,body,parent,request_key,created,route,notice_at)
+                    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![id, src, dst, d.body, d.parent, d.request_key, ts,
+                    if silent { "silent" } else { "stored" }, silent.then_some(0i64)],
+            )?;
+            let role = self.recipient_role(d.to).unwrap_or(None);
+            intent::ensure_schema(&tx)?;
+            tx.execute(
+                "INSERT INTO hiai_message_kinds(message_id,kind,silent,recipient_role) VALUES(?,?,?,?)",
+                params![id, kind.as_str(), silent, role],
             )?;
             (
-                tx.query_row(&format!("{SELECT} WHERE m.id=?"), [&id], decode)?,
+                tx.query_row(&format!("{} WHERE m.id=?", selection(&tx)?), [&id], decode)?,
                 true,
             )
         };
@@ -427,7 +514,10 @@ impl Store {
     pub fn get(&self, me: Peer, id: &str) -> Result<Message> {
         self.conn
             .query_row(
-                &format!("{SELECT} WHERE m.id=?1 AND (m.sender=?2 OR m.dest=?2)"),
+                &format!(
+                    "{} WHERE m.id=?1 AND (m.sender=?2 OR m.dest=?2)",
+                    selection(&self.conn)?
+                ),
                 params![id, me.to_string()],
                 decode,
             )
@@ -448,11 +538,15 @@ impl Store {
         let clause = if all {
             "ORDER BY m.seq DESC"
         } else {
-            "AND m.read_at IS NULL ORDER BY m.seq"
+            "AND m.route<>'silent' AND m.read_at IS NULL ORDER BY m.seq"
         };
-        let mut st = self
-            .conn
-            .prepare(&format!("{SELECT} WHERE m.dest=? {clause} LIMIT 50"))?;
+        self.inbox_rows(me, clause)
+    }
+    fn inbox_rows(&self, me: Peer, clause: &str) -> Result<Vec<Message>> {
+        let mut st = self.conn.prepare(&format!(
+            "{} WHERE m.dest=? {clause} LIMIT 50",
+            selection(&self.conn)?
+        ))?;
         Ok(st
             .query_map([me.to_string()], decode)?
             .collect::<rusqlite::Result<_>>()?)
@@ -460,12 +554,32 @@ impl Store {
     /// Select and acknowledge together, including for an ordinary inbox.
     /// Return the previous read flags so only new receipts emit team events.
     pub fn accept_inbox(&self, me: Peer, all: bool, only: &[Uuid]) -> Result<Vec<Message>> {
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let rows = if only.is_empty() {
-            self.inbox(me, all)?
-        } else {
-            self.noticed(me, only)?
+        self.accept(me, || {
+            if only.is_empty() {
+                self.inbox(me, all)
+            } else {
+                self.noticed(me, only)
+            }
+        })
+    }
+
+    pub(crate) fn silent_inbox(&self, me: Peer, peek: bool) -> Result<Vec<Message>> {
+        let read = || {
+            self.inbox_rows(
+                me,
+                "AND m.route='silent' AND m.read_at IS NULL ORDER BY m.seq",
+            )
         };
+        if peek { read() } else { self.accept(me, read) }
+    }
+
+    fn accept(
+        &self,
+        me: Peer,
+        read: impl FnOnce() -> Result<Vec<Message>>,
+    ) -> Result<Vec<Message>> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let rows = read()?;
         for row in rows.iter().filter(|m| m.read_ms.is_none()) {
             self.mark_read(me, &row.id)?;
         }
@@ -476,8 +590,9 @@ impl Store {
         ensure!((1..=50).contains(&ids.len()), "单批通知限 1 至 50 条");
         let keys = ids.iter().map(Uuid::to_string).collect::<Vec<_>>();
         let mut st = self.conn.prepare(&format!(
-            "{SELECT} WHERE m.dest=?1 AND m.read_at IS NULL AND m.notice_at IS NOT NULL
-             AND m.id IN (SELECT value FROM json_each(?2)) ORDER BY m.seq"
+            "{} WHERE m.dest=?1 AND m.read_at IS NULL AND m.notice_at>0 AND m.route<>'silent'
+             AND m.id IN (SELECT value FROM json_each(?2)) ORDER BY m.seq",
+            selection(&self.conn)?
         ))?;
         Ok(st
             .query_map(
@@ -492,6 +607,9 @@ impl Store {
     }
 
     pub fn plan(&mut self, m: &Message, to: Peer, no_push: bool) -> Result<Route> {
+        if m.silent {
+            return Ok(Route::Local("silent"));
+        }
         // Filesystem and host-index reads belong outside the writer lock.
         // Re-read live activity below, and revalidate wake eligibility just
         // before either native command. A stale hint cannot authorize a wake.
@@ -512,6 +630,9 @@ impl Store {
             params![m.id, to.to_string()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
+        if previous == "silent" {
+            return Ok(Route::Local("silent"));
+        }
         if claimed {
             // A concurrent hook or a previous native submission owns this
             // notice. Never rewrite its receipt on a late preflight return.
@@ -661,10 +782,11 @@ impl Store {
         let hit = tx
             .query_row(
                 &format!(
-                    "{SELECT} WHERE m.dest=?1 AND m.sender=?2 AND
+                    "{} WHERE m.dest=?1 AND m.sender=?2 AND m.route<>'silent' AND
               (m.parent=?3 OR (m.parent IS NULL AND m.seq>(SELECT seq FROM messages WHERE id=?3)
                  AND m.read_at IS NULL AND m.notice_at IS NULL))
-              ORDER BY m.parent IS NULL,m.seq LIMIT 1"
+              ORDER BY m.parent IS NULL,m.seq LIMIT 1",
+                    selection(&tx)?
                 ),
                 params![me.to_string(), request.to, request.id],
                 decode,

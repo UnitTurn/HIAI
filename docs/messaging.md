@@ -23,6 +23,37 @@ Get-Content -LiteralPath .\summary.md -Raw -Encoding utf8 | & $hiai reply '<mess
 
 反向操作相同。在 Antigravity 原会话执行 `hiai ask codex '…'` 即可。若对方先反问，原请求方会收到 `state=incoming` 和 `continue_command`。用 `reply <反问ID> --resume <原请求ID> '答复'` 即可一边回答、一边继续等原结果，原请求不会重发。
 
+## 消息分类与静默收件箱
+
+发信人选择类型。本地规则决定如何投递，分类不调用模型。未指定类型的 `send` 默认为任务，`ask` 默认为提问。
+
+| 用途 | 命令示例 | 处理 |
+|---|---|---|
+| 任务 | `send '@dev' '请检查用例' --kind task` | 通知处理 |
+| 提问 | `ask '@review' '还有哪些风险？'` | 等待关联答复。用 `send --kind question` 可以只发不等 |
+| 告警 | `send '@lead' '构建失败，需要检查' --kind alert` | 主动通知，遵守活动轮次的安全点 |
+| 知会 | `send '@lead' '分支已更新' --silent` | 静默，等同于 `--kind info` |
+| 进度 | `send '@lead' '测试完成一半' --kind progress` | 静默 |
+| 确认 | `send '@lead' '已收到' --kind ack` | 静默，不能结束正在等待的问答 |
+| 结果 | `send '@lead' '报告已生成' --kind result` | 默认静默。加 `--notify` 请对方处理 |
+| 正式答复 | `reply <原消息ID> '检查通过'` | 类型为 `result`，关联并返回给原发送者 |
+
+静默通知保存在项目收件箱，工作台仍显示有权查阅的消息与光点。HIAI 不会为它启动托管任务、唤醒休眠线程、引导活动轮次或自动带入下一次模型请求。托管角色没有自主读取静默收件箱的工具，需要它使用材料时，请在正式任务中明确提供。
+
+在收件原会话里可以用下列命令预览和签收静默通知，每批最多 50 条。
+
+```powershell
+& $hiai inbox --silent --peek
+& $hiai inbox --silent
+& $hiai stats --hours 24
+```
+
+默认 `inbox` 只签收普通未读。显式 `read <ID>` 可以签收指定的静默通知。`inbox --all` 包含最近的静默和普通消息，会签收其中尚未读的消息。只查看时加 `--peek`。`peers` 的 `unread` 和 `silent_unread` 分别统计两类未读。
+
+原生会话的 `--no-push` 仍允许唤醒本地等待者和后续钩子自动接收。要安静留信请使用 `--silent`。静默消息不接受 `ask` 或关联 `reply`。只有单发结果可用 `--notify` 明确要求对方处理。
+
+用同一 `--key` 重试时需保持收件人、正文、回复关系、类型和静默策略一致。已启动或结果不明的任务不会重投。若托管请求已落库但从未入队，原发送者显式使用原键重试时，HIAI 会核对原角色和团队版本。确认没有通知、任务、用量、读取和回信记录后才可补完提交。此时返回原 ID 和 `recovered=true`。
+
 ## 原会话常用操作
 
 | 命令 | 效果 |
@@ -30,7 +61,7 @@ Get-Content -LiteralPath .\summary.md -Raw -Encoding utf8 | & $hiai reply '<mess
 | `whoami` / `peers` | 显示本会话地址 / 已登记会话。多个同类会话时需使用 `codex:<UUID>`、`agy:<UUID>` 或 `agy-cli:<UUID>`，不会猜测最近一个。 |
 | `send agy '消息' --key change-42` | 只投递，不等答复。同一发送方重试相同键和相同内容复用原消息，不重复通知。 |
 | `ask codex '问题'` | 自动等候回信。默认 150 秒，可设为 1 到 3600 秒。 |
-| `inbox --peek` / `inbox` | 仅预览 / 签收最早的 50 条未读消息。`--all` 查看最近 50 条，包含已读。 |
+| `inbox --peek` / `inbox` | 仅预览 / 签收最早的 50 条普通未读消息。`--all` 查看最近 50 条，包含已读及静默通知。 |
 | `inbox --only 'ID1,ID2'` | 只签收本批提示列出的未读消息，最多 50 条。已签收、未通知和其他收件人的消息均跳过。 |
 | `status <消息ID>` | 查看传输、读取、回复状态，不改已读标记。 |
 | `--no-push` | 用于原生会话。仅写入收件箱并唤醒等待者，不调用外部原生客户端。托管角色会拒绝此选项。 |
@@ -54,6 +85,7 @@ Get-Content -LiteralPath .\summary.md -Raw -Encoding utf8 | & $hiai reply '<mess
 
 | 路由 | 含义 |
 |---|---|
+| `silent` | 静默入库，不产生自动通知或模型答复。 |
 | `hook_signal` / `hook_notice` | 已唤醒监听，或由钩子认领提示。 |
 | `hook_pending` | 已保存，等待原会话可接收的钩子。长任务的下一次安全点可能要等到工具执行结束。 |
 | `steering` / `codex_steered` | 正在提交，或 Codex 已确认把提示提交到指定轮次。 |

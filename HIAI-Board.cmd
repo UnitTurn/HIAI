@@ -2,7 +2,7 @@
 setlocal DisableDelayedExpansion
 cd /d "%~dp0" || exit /b 1
 set "HIAI_BIN=%~dp0hiai.exe"
-if not exist "%HIAI_BIN%" set "HIAI_BIN=%~dp0dist\HIAI-0.7.9\hiai.exe"
+if not exist "%HIAI_BIN%" set "HIAI_BIN=%~dp0dist\HIAI-0.8.0\hiai.exe"
 if not exist "%HIAI_BIN%" set "HIAI_BIN=%~dp0target\release\hiai.exe"
 if not exist "%HIAI_BIN%" (
   echo HIAI executable not found. Extract the full package first.

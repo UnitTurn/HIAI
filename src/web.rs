@@ -195,10 +195,19 @@ fn state(db: &Store) -> Result<Value> {
         } else {
             ""
         };
+        let (intent_fields, intent_join) = if crate::intent::installed(&db.conn)? {
+            (
+                "i.kind,coalesce(i.silent,0)",
+                "LEFT JOIN hiai_message_kinds i ON i.message_id=m.id",
+            )
+        } else {
+            ("NULL,0", "")
+        };
         let sql=format!(
            "WITH participants AS (SELECT address,role,0 AS after_seq FROM hiai_team_bindings WHERE active=1 {native})
-            SELECT m.id,m.created,coalesce(a.role,'operator'),coalesce(b.role,'operator'),m.body,m.route,m.parent,j.error,m.read_at
+            SELECT m.id,m.created,coalesce(a.role,'operator'),coalesce(b.role,'operator'),m.body,m.route,m.parent,j.error,m.read_at,{intent_fields}
               FROM messages m
+              {intent_join}
               LEFT JOIN messages parent ON parent.id=m.parent
               LEFT JOIN participants a ON a.address=m.sender AND coalesce(parent.seq,m.seq)>a.after_seq
               LEFT JOIN participants b ON b.address=m.dest AND coalesce(parent.seq,m.seq)>b.after_seq
@@ -213,7 +222,8 @@ fn state(db: &Store) -> Result<Value> {
            "id":r.get::<_,String>(0)?,"time":r.get::<_,i64>(1)?,"from":r.get::<_,String>(2)?,
            "to":r.get::<_,String>(3)?,"body":r.get::<_,String>(4)?,"route":r.get::<_,String>(5)?,
            "parent":r.get::<_,Option<String>>(6)?,"error":r.get::<_,Option<String>>(7)?,
-           "read_at":r.get::<_,Option<i64>>(8)?
+           "read_at":r.get::<_,Option<i64>>(8)?,"kind":r.get::<_,Option<crate::intent::Kind>>(9)?,
+           "silent":r.get::<_,bool>(10)?
         })))?.collect::<rusqlite::Result<Vec<_>>>()?;
         messages.reverse();
         // A changed manifest must not relabel a former member's conversation.
@@ -289,6 +299,12 @@ enum Action {
         body: String,
         revision: String,
         key: String,
+        #[serde(default)]
+        kind: Option<crate::intent::Kind>,
+        #[serde(default)]
+        silent: bool,
+        #[serde(default)]
+        notify: bool,
     },
     Relay {
         role: String,
@@ -403,6 +419,9 @@ fn execute(root: &Path, action: Action) -> Result<Value> {
             body,
             revision,
             key,
+            kind,
+            silent,
+            notify,
         } => {
             let _guard = team::gate(root, false)?;
             let dest = check_send(&db, &role, &revision, &body)?;
@@ -412,22 +431,28 @@ fn execute(root: &Path, action: Action) -> Result<Value> {
                 text: body,
                 key: Some(key),
                 no_push: false,
+                kind,
+                silent,
+                notify,
             };
             let native = !team::managed(&db, dest)?;
-            let wait = if native { 0 } else { timeout.as_secs() };
+            let (_, quiet) = msg.policy(false)?;
+            let wait = if native || quiet {
+                0
+            } else {
+                timeout.as_secs()
+            };
             let value = cli::send(&mut db, who, dest, msg, None, wait, None)?;
-            if native {
-                return Ok(
-                    json!({"id":value["id"],"native":true,"duplicate":value["duplicate"],
-                        "route":value["route"],"warning":value["warning"]}),
-                );
-            }
             ensure!(
-                value["state"] == "replied",
+                native || quiet || value["state"] == "replied",
                 "{}",
                 value["warning"].as_str().unwrap_or("未收到回复")
             );
-            Ok(json!({"id":value["id"]}))
+            Ok(
+                json!({"id":value["id"],"native":native,"duplicate":value["duplicate"],
+                "route":value["route"],"warning":value["warning"],
+                "kind":value["kind"],"silent":value["silent"]}),
+            )
         }
         Action::Relay {
             role,
@@ -536,6 +561,21 @@ async fn snapshot(State(p): State<Panel>, headers: HeaderMap) -> Response {
     .unwrap_or_else(|_| Err(anyhow::anyhow!("无法获取团队状态")));
     response(res)
 }
+async fn stats(State(p): State<Panel>, headers: HeaderMap) -> Response {
+    let res = tokio::task::spawn_blocking(move || {
+        let id = project_id(&headers)?;
+        let root = p.library.resolve(id)?;
+        let db = Store::inspect(&root)?;
+        let mut v = crate::stats::report(&db, None)?;
+        ensure!(p.library.resolve(id)? == root, "项目授权已变化");
+        v["project_id"] = json!(id);
+        Ok(v)
+    })
+    .await
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("无法读取通信统计")));
+    response(res)
+}
+
 async fn perform(
     State(p): State<Panel>,
     headers: HeaderMap,
@@ -614,6 +654,24 @@ fn site(panel: Panel) -> Router {
                 (
                     [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
                     include_str!("../ui/app.js"),
+                )
+            }),
+        )
+        .route(
+            "/comms.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../ui/comms.js"),
+                )
+            }),
+        )
+        .route(
+            "/comms.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../ui/comms.css"),
                 )
             }),
         )
@@ -711,6 +769,7 @@ fn site(panel: Panel) -> Router {
         .route("/api/project", post(manage))
         .route("/api/details", get(details))
         .route("/api/state", get(snapshot))
+        .route("/api/stats", get(stats))
         .route("/api/traffic", get(traffic::snapshot))
         .route(
             "/api/board-link",

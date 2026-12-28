@@ -38,6 +38,7 @@ struct Edge {
 fn route(s: &str) -> &'static str {
     const ROUTES: &[&str] = &[
         "stored",
+        "silent",
         "stored_offline",
         "read",
         "hook_notice",

@@ -1,5 +1,5 @@
 'use strict';
-// node tests/ui/gravity.cjs [--shots] [--case=focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
+// node tests/ui/gravity.cjs [--shots] [--case=focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|kinds|stats|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
 // Real HTML, CSS, JS and SSE. Only the API is a deterministic in-memory fixture.
 // No HIAI process, user profile, persistent browser, credentials or model required.
 const assert = require('node:assert/strict');
@@ -37,7 +37,7 @@ function fixture(scenario) {
   const initial=scenario==='initial';
   const started=Date.now(), secret=crypto.randomBytes(24).toString('hex');
   const projects=[], states=new Map(), streams=new Set(), actions=[], requests=[], faults=[];
-  const catalog={initial:initial?a:null,global_installed:true,version:'0.7.0-qa',picker:false,projects,
+  const catalog={initial:initial?a:null,global_installed:true,version:'0.8.0-qa',picker:false,projects,
     presets:{development:{members:fixtureMembers},writing:{members:[['editor','主编','codex'],['writer','撰稿人','agy-cli']].map(member)}}};
   function insert(id,name,state,input){
     const members=input.map(m=>({...m,phase:state==='ready'?'ready':'idle'}));
@@ -67,16 +67,37 @@ function fixture(scenario) {
     for(const p of ['sleeping','offline','ready'])counts[p]=team.members.filter(m=>m.phase===p).length;
     Object.assign(team,counts);Object.assign(projects.find(p=>p.id===a),counts)
   }
-  if(scenario==='wake'){
+  if(scenario==='wake'||scenario==='kinds'){
     nativePhase('lead','sleeping','ended');
     nativePhase('dev','ready','idle')
+  }
+  if(scenario==='stats'){
+    const metrics={messages:10,silent:3,requests:4,completed:3,failed:1,pending:1,unknown:2,preflight_failed:2,
+      model_calls:7,reported_calls:2,input_tokens:12650,output_tokens:1730,reported_tokens:1,cached_tokens:920,
+      reasoning_tokens:null,native_notifications:5,wakes:1,reported_cached:1,reported_reasoning:0,
+      by_purpose:{message:2,handshake:1,desktop:1}};
+    const unreported={...metrics,messages:6,silent:3,requests:2,completed:2,failed:0,unknown:2,
+      model_calls:null,reported_calls:0,input_tokens:null,output_tokens:null,reported_tokens:0,cached_tokens:null,
+      reported_cached:0,by_purpose:{message:0,handshake:1,desktop:1}};
+    const counts={task:4,question:1,alert:1,info:1,progress:1,ack:1,result:1};
+    states.get(a).stats={version:1,project_id:a,since_ms:started,totals:metrics,by_kind:counts,roles:[
+      {role:'lead',title:'项目负责人',...unreported},
+      {role:'review',title:'独立审查员',...metrics,messages:4,silent:0,requests:2,completed:1,pending:0,unknown:0,
+        native_notifications:0,wakes:0,preflight_failed:0,by_purpose:{message:2,handshake:0,desktop:0}}
+    ]};
+    states.get(b).stats={version:1,project_id:b,since_ms:started,totals:{...unreported,messages:6},roles:[],
+      by_kind:{...counts,task:0}};
+    states.get(c).stats={version:1,project_id:c,since_ms:null,totals:{},roles:[],by_kind:{}};
+    states.get(d).stats={version:1,project_id:d,since_ms:started,totals:{messages:1,silent:1,requests:0,model_calls:0},roles:[],
+      by_kind:{task:0,question:0,alert:0,info:1,progress:0,ack:0,result:0}}
   }
   function append(id,from,to,body,opts={}){
     const s=states.get(id), seq=(s.traffic.at(-1)?.seq||100)+1, ts=opts.ts||Date.now();
     const route=opts.route||'answered';
     const mid=id+'-m'+seq;
     s.traffic.push({seq,ts,from,to,route,reply:!!opts.parent});
-    s.snap.messages.push({id:mid,time:ts,from,to,body,route,parent:opts.parent||null,error:null,read_at:null});
+    s.snap.messages.push({id:mid,time:ts,from,to,body,route,parent:opts.parent||null,error:null,read_at:null,
+      kind:opts.kind,silent:opts.silent});
     return {seq,mid};
   }
   const old=append(a,'operator','lead','历史问题',{ts:started-70000});
@@ -86,9 +107,9 @@ function fixture(scenario) {
   if(scenario==='empty'){projects.length=0;states.clear()}
   if(['mobilePair','focus','touch','proximity'].includes(scenario)){projects.splice(2);for(const key of [c,d,e])states.delete(key)}
   let deferred,unblock;
-  function hold(id){
+  function hold(id,route='/api/state'){
     const waiting=new Promise(resolve=>{unblock=resolve});
-    deferred={id,waiting};
+    deferred={id,waiting,route};
     return unblock
   }
   const notify=()=>{for(const stream of streams)stream.write('data: update\n\n')};
@@ -131,14 +152,15 @@ function fixture(scenario) {
       return json({id})
     }
     if(!s || s.snap.team.state==='unavailable')return json({error:'测试项目不可访问'},400);
-    if(route==='/api/state'){
-      if(deferred?.id===project){const wait=deferred.waiting;deferred=null;await wait}
-      return json(s.snap)
+    if(route==='/api/state'||route==='/api/stats'){
+      if(deferred?.id===project&&deferred.route===route){const wait=deferred.waiting;deferred=null;await wait}
+      if(route==='/api/state')return json(s.snap);
+      assert.equal(req.method,'GET');assert.ok(s.stats,'unexpected stats request');return json(s.stats)
     }
     if(route==='/api/details'){
       const sessions=s.snap.team.members.filter(m=>m.mode==='native').map(m=>({
         role:m.role,host:m.native_host,address:m.address,lifecycle:m.lifecycle,
-        eligible:m.phase==='ready',sleeping:m.phase==='sleeping',touched_ms:started,unread:0
+        eligible:m.phase==='ready',sleeping:m.phase==='sleeping',touched_ms:started,unread:0,silent_unread:m.role==='lead'?2:0
       }));
       return json({id:project,sessions,doctor:{project:s.snap.project,project_authorized:true,initialized:true,codex_route:'global',agy_route:'global'}})
     }
@@ -158,13 +180,16 @@ function fixture(scenario) {
       assert.ok(payload.key&&payload.body);
       if(submitted.has(payload.key))return json({...submitted.get(payload.key),duplicate:true});
       const native=s.snap.team.members.find(m=>m.role===(payload.to||payload.role))?.mode==='native';
-      const m=append(project,'operator',payload.role,payload.body,native?{route:'waking'}:{});
+      const kind=payload.kind||'task';
+      assert.ok(['task','question','alert','result','info','progress','ack'].includes(kind));
+      assert.ok(!('notify' in payload)||kind==='result'&&payload.notify===true,'only results can request an active notification');
+      if(payload.action==='relay')assert.ok(!('kind'in payload||'notify'in payload));
+      const silent=['info','progress','ack','result'].includes(kind)&&!payload.notify;
+      const routeName=silent?'silent':native?'waking':'team_replied';
+      const m=append(project,'operator',payload.role,payload.body,{kind,silent,route:routeName});
       if(payload.action==='relay')append(project,payload.role,payload.to,'角色转交确认',native?{route:'wake_pending'}:{});
-      if(native){
-        const result={id:m.mid,native:true,...(payload.to?{state:'forwarded',route:'wake_pending'}:{route:'waking'})};
-        submitted.set(payload.key,result);return json(result)
-      }
-      return json({id:m.mid})
+      const result={id:m.mid,native,kind,silent,route:routeName,...(payload.to&&native?{state:'forwarded',route:'wake_pending'}:{})};
+      submitted.set(payload.key,result);return json(result)
     }
     throw Error('Unknown API path '+route)
   }
@@ -585,6 +610,8 @@ async function checkWake(page,f){
   assert.match(await page.locator('#inspector').innerText(),/已就绪 2 · 休眠 1 · 离线 0/);
   await click(page,'#inspector [data-cmd=details]');
   await textIs('.diag-peer b','休眠');
+  assert.match(await page.locator('.diag-peer').first().innerText(),/0 未读 · 2 静默未读/);
+  assert.doesNotMatch(await page.locator('.diag-peer').last().innerText(),/静默未读/);
   await page.keyboard.press('Escape');
   await click(page,'[data-open="'+a+'"]');
   await visible(page,'#teamView');
@@ -671,7 +698,142 @@ async function checkWake(page,f){
   assert.equal(f.actions.length,3);
 }
 
+async function checkKinds(page,f){
+  const box=page.locator('#input'),kind=page.locator('#messageKind'),notify=page.locator('#notifyResult');
+  const relay=page.locator('#relay'),send=page.locator('#send'),s=f.states.get(a);
+  const latest=()=>f.actions.at(-1).payload;
+  const sent=()=>page.waitForFunction(()=>!document.querySelector('#input').value&&!document.querySelector('#relay').disabled);
+  const loseResponse=()=>page.evaluate(()=>{
+    const original=window.fetch;
+    window.fetch=async(...args)=>{
+      const response=await original(...args);
+      if(args[0]==='/api/action'){window.fetch=original;throw Error('测试未收到回执')}
+      return response
+    }
+  });
+  await openSpace(page);await enterTeam(page,a,'lead');
+  assert.equal(await kind.inputValue(),'task');
+  await kind.selectOption('info');
+  assert.ok(await send.locator('span').isVisible());
+  assert.match(await page.locator('#hint').innerText(),/不唤醒/);
+  await box.fill('键盘静默知会');
+  await box.press('Shift+Enter');assert.equal(f.actions.length,0);
+  await box.press('Enter');await sent();
+  assert.equal(latest().kind,'info');assert.ok(!('notify' in latest()));
+  const receipt=s.snap.messages.at(-1),seq=s.traffic.at(-1).seq;
+  assert.equal(receipt.route,'silent');
+  await trafficAfter(f,page,a);await observed(page,a,seq);
+  assert.equal((await status(page)).events.length,1,'silent message must produce exactly one light');
+  const last=page.locator('#messages .bubble').last();
+  assert.match(await last.innerText(),/知会 · 静默/);
+  assert.doesNotMatch(await last.innerText(),/等待|已签收|已回复|唤醒/);
+  assert.equal(await page.locator('#messages .busy').count(),0);
+  await trafficAfter(f,page,a,()=>{receipt.read_at=Date.now()});
+  assert.match(await last.innerText(),/已签收/);
+  assert.match(await last.innerText(),/静默/);
+  assert.equal((await status(page)).events.length,1);
+  await kind.selectOption('result');
+  assert.ok(!await notify.isChecked());
+  await box.fill('小结');
+  await loseResponse();await send.click();await visible(page,'#alert');
+  const first=latest();assert.equal(first.kind,'result');assert.ok(!('notify' in first));
+  await send.click();await sent();assert.equal(latest().key,first.key);
+  assert.equal(s.snap.messages.filter(m=>m.body==='小结').length,1);
+  await box.fill('改为主动通知');await loseResponse();await send.click();await visible(page,'#alert');
+  const passive=latest();
+  await notify.check();assert.match(await page.locator('#hint').innerText(),/尝试唤醒/);
+  await click(page,'#cards [data-idx="1"]');assert.equal(await kind.inputValue(),'task');
+  await click(page,'#cards [data-idx="0"]');
+  assert.equal(await kind.inputValue(),'result');assert.ok(await notify.isChecked());
+  assert.equal(await box.inputValue(),'改为主动通知');
+  await send.click();await sent();
+  assert.notEqual(latest().key,passive.key);assert.equal(latest().notify,true);
+  assert.ok(!await notify.isChecked(),'active result notification must be explicit for every send');
+  await click(page,'#cards [data-idx="2"]');
+  for(const [id,body] of Object.entries({question:'数据什么时候更新？',alert:'请检查当前连接。',task:'请复核本轮数据。',ack:'收到，已记录。',progress:'第一轮复核已完成。'})){
+    await kind.selectOption(id);await box.fill(body);await send.click();await sent();
+    assert.equal(latest().kind,id);assert.ok(!('notify' in latest()));
+    const silent=['progress','ack'].includes(id);
+    assert.equal(s.snap.messages.at(-1).silent,silent);
+    if(silent)assert.match(await last.innerText(),/已静默存入收件箱/)
+  }
+  await kind.selectOption('result');await box.fill('复核结果已整理，详见项目记录。');
+  await capture(page,'classified');
+  await page.setViewportSize({width:360,height:818});await overflow(page,'mobile classified');
+  await capture(page,'mobile-classified');
+  await kind.selectOption('progress');await relay.selectOption('lead');
+  assert.ok(await kind.isHidden()&&await page.locator('#relayNotice').isVisible());
+  await box.fill('转交仍为主动');await send.click();await sent();
+  assert.equal(latest().action,'relay');assert.ok(!('kind' in latest()||'notify' in latest()));
+  assert.equal(await kind.inputValue(),'progress');
+  await click(page,nav('log'));await overflow(page,'mobile message log');
+  assert.match(await page.locator('#history').innerText(),/知会 · 静默/);
+  await click(page,nav('team'));
+  await trafficAfter(f,page,a,()=>f.nativePhase('lead','offline','ended'));
+  await click(page,'#cards [data-idx="0"]');
+  assert.ok(await kind.isDisabled()&&await send.isDisabled()&&await box.isDisabled());
+  assert.equal(f.requests.filter(r=>r.route==='/api/stats').length,0);
+}
+
+async function checkStats(page,f){
+  const dialog=page.locator('#commsStats'),picker=page.locator('#statsProject');
+  const waitMetric=(key,value)=>page.waitForFunction(([key,value])=>
+    document.querySelector('#statsReport [data-stat="'+key+'"] b')?.textContent===value,[key,value]);
+  const report=page.locator('#statsReport');
+  const inspect=async()=>{
+    const text=await dialog.textContent();
+    assert.doesNotMatch(text,/夹具职责|历史问题|另一个项目的内容|测试敏感内容|00000000-|Q:\\测试/);
+    assert.ok(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'statistics overflow');
+  };
+  await openSpace(page);await enterTeam(page,a,'dev');
+  assert.equal(f.requests.filter(r=>r.route==='/api/stats').length,0);
+  f.states.get(a).stats.roles[0].body='测试敏感内容';
+  await page.locator('#teamStats').focus();await page.keyboard.press('Enter');
+  await waitMetric('messages','10');await inspect();
+  assert.equal(await picker.inputValue(),a);
+  await waitMetric('silent','3');await waitMetric('requests','4');await waitMetric('model_calls','7');
+  assert.match(await report.innerText(),/部分上报/);await waitMetric('reasoning_tokens','未知');
+  assert.match(await report.locator('.purpose-counts').first().textContent(),/握手 1/);
+  assert.match(await report.locator('.request-status').first().textContent(),/未确认提交 2/);
+  assert.equal(await report.locator('[data-stat="cached_tokens"] small').first().innerText(),'上报 1/4');
+  assert.equal(await report.locator('.kind-mix span').count(),7);
+  const leadStats=page.locator('#commsStats [data-role="lead"]');
+  assert.match(await leadStats.locator('summary').innerText(),/未知/);
+  await leadStats.locator('summary').focus();await page.keyboard.press('Enter');
+  await visible(page,'#commsStats [data-role="lead"] .usage-detail');
+  assert.equal(await leadStats.locator('[data-stat="input_tokens"] b').textContent(),'未知');
+  await capture(page,'usage');
+  Object.assign(f.states.get(a).stats.totals,{requests:5,completed:4,pending:0,unknown:3});f.notify();
+  await waitMetric('requests','5');
+  assert.ok(await leadStats.evaluate(el=>el.open&&el.contains(document.activeElement)),'lost focused role on SSE');
+  const resume=f.hold(a,'/api/stats');
+  const pending=page.waitForRequest(req=>req.url().endsWith('/api/stats')&&req.headers()['x-hiai-project']===a);
+  await click(page,'#statsRefresh');await pending;
+  await picker.selectOption(b);await waitMetric('messages','6');await waitMetric('model_calls','未知');
+  const stale=page.waitForResponse(r=>r.url().endsWith('/api/stats')&&r.request().headers()['x-hiai-project']===a);
+  resume();await (await stale).finished();await frames(page);
+  assert.equal(await picker.inputValue(),b);
+  assert.equal(await report.locator('[data-stat="messages"] b').textContent(),'6');
+  assert.equal(await leadStats.count(),0,'cross-project stale response revealed roles');
+  await picker.selectOption(c);await page.locator('#statsFeedback').filter({hasText:'尚未采集'}).waitFor();
+  assert.equal(await report.textContent(),'');
+  await picker.selectOption(d);await waitMetric('silent','1');await waitMetric('model_calls','0');
+  await waitMetric('input_tokens','未知');
+  await picker.selectOption(a);await waitMetric('messages','10');
+  await page.setViewportSize({width:360,height:812});await frames(page);await inspect();
+  await capture(page,'mobile-usage');
+  await page.keyboard.press('Escape');await hidden(page,'#commsStats');
+  assert.equal(await page.locator('#recipient').innerText(),'开发工程师');
+  await click(page,nav('log'));await click(page,'#logStats');await waitMetric('messages','10');
+  await click(page,'#statsClose');await click(page,nav('library'));await click(page,byId(b));
+  await click(page,'#inspector [data-cmd=stats]');await waitMetric('messages','6');
+  assert.equal(await picker.inputValue(),b);await inspect();await click(page,'#statsClose');
+  assert.equal(f.actions.length,0,'stats must be read-only');
+}
+
 const cases={
+  async kinds(page,f){await checkKinds(page,f)},
+  async stats(page,f){await checkStats(page,f)},
   async wake(page,f){await checkWake(page,f)},
   labels:(page,f)=>labelTargets(page,f,false),
   touchLabels:(page,f)=>labelTargets(page,f,true),

@@ -3,6 +3,7 @@ use crate::{
     global::Profile,
     hook,
     identity::{self, Host, Peer},
+    intent::Kind,
     setup,
     store::{Message, Outgoing, Store},
     transport,
@@ -66,7 +67,7 @@ impl Cli {
     }
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct Text {
     /// 消息正文。用 - 从标准输入读取。
     pub(crate) text: String,
@@ -76,6 +77,43 @@ pub struct Text {
     /// 仍通知本机等待者，禁止调用外部宿主。
     #[arg(long)]
     pub(crate) no_push: bool,
+    /// 任务、问题和告警会通知。信息、回执、进度和单发结果默认静默。
+    #[arg(long, alias = "type", alias = "intent", value_enum)]
+    pub(crate) kind: Option<Kind>,
+    /// 仅存入静默收件箱。单独使用时等价于 --kind info。
+    #[arg(long, conflicts_with = "notify")]
+    pub(crate) silent: bool,
+    /// 仅用于 send --kind result，要求收件人主动处理结果。
+    #[arg(long, conflicts_with = "no_push")]
+    pub(crate) notify: bool,
+}
+
+impl Text {
+    /// A receipt or progress report cannot satisfy an outstanding question.
+    /// Only a correlated, explicit reply has that effect.
+    pub(crate) fn policy(&self, reply: bool) -> Result<(Kind, bool)> {
+        if reply {
+            ensure!(
+                !self.silent && !self.notify && self.kind.is_none_or(|k| k == Kind::Result),
+                "reply 是正式答复。仅报告进展或确认请使用 send --kind progress 或 ack"
+            );
+            return Ok((Kind::Result, false));
+        }
+        let kind = self
+            .kind
+            .unwrap_or(if self.silent { Kind::Info } else { Kind::Task });
+        ensure!(
+            !self.notify || (kind == Kind::Result && !self.silent && !self.no_push),
+            "只有单独发送的 result 可以指定 --notify"
+        );
+        let passive = matches!(kind, Kind::Info | Kind::Progress | Kind::Ack)
+            || (kind == Kind::Result && !self.notify);
+        ensure!(
+            !self.silent || passive,
+            "任务、问题和告警需要通知。静默消息请使用 info、progress、ack 或 result"
+        );
+        Ok((kind, passive))
+    }
 }
 
 #[derive(Subcommand)]
@@ -103,6 +141,12 @@ pub enum Action {
     },
     /// 列出本机已登记的项目与团队摘要，不打开会话。
     Projects,
+    /// 只读查看当前项目自 0.8 起记录的分类、宿主调用和已报告模型用量。
+    Stats {
+        /// 仅统计最近 N 小时。
+        #[arg(long,value_parser=clap::value_parser!(u64).range(1..=87600))]
+        hours: Option<u64>,
+    },
     #[command(hide = true)]
     Deliver { id: Uuid },
     #[command(hide = true)]
@@ -171,6 +215,9 @@ pub enum Action {
         peek: bool,
         #[arg(long)]
         all: bool,
+        /// 仅读取本人静默通知。可加 --peek 保留未读状态。
+        #[arg(long,conflicts_with_all=["all","only"])]
+        silent: bool,
         /// 仅签收本批通知中仍未读的消息，ID 之间用英文逗号分隔。
         #[arg(long, value_delimiter=',', conflicts_with_all=["peek","all"])]
         only: Vec<Uuid>,
@@ -376,7 +423,7 @@ fn received_view(db: &Store, who: Peer, row: &Message, read: bool) -> Result<Val
             let _ = crate::team::emit(db, "received", Some(&member.role), "原会话已签收");
         }
     }
-    if fresh.reply_id.is_none() {
+    if fresh.reply_id.is_none() && !fresh.silent {
         v["reply_command"] = json!(format!(
             "{} reply {} -",
             transport::cli(&db.root, who)?,
@@ -398,7 +445,22 @@ pub(crate) fn send(
     seconds: u64,
     resume: Option<Uuid>,
 ) -> Result<Value> {
-    let _admission = if crate::delivery::relay_receipt(db, to, parent.as_deref())? {
+    let (kind, silent) = m.policy(parent.is_some())?;
+    ensure!(
+        !silent || (seconds == 0 && resume.is_none()),
+        "静默通知不能等待答复，请使用 send"
+    );
+    let _silent_gate = if silent && crate::team::present(&db.conn)? {
+        Some(crate::team::gate(&db.root, false)?)
+    } else {
+        None
+    };
+    let _admission = if silent {
+        // Never call a provider for a notice, even if a managed role is
+        // busy. A retired, hidden or stale managed binding remains invalid.
+        crate::team::checked(db, to)?;
+        None
+    } else if crate::delivery::relay_receipt(db, to, parent.as_deref())? {
         None
     } else {
         crate::delivery::admit(db, to, m.no_push)?
@@ -432,26 +494,41 @@ pub(crate) fn send(
     // Host callbacks have separate, shorter budgets on their own connection.
     db.conn.busy_timeout(Duration::from_secs(10))?;
     let (row, fresh) = db
-        .record_cli(Outgoing {
-            from: who,
-            to,
-            body: &body,
-            parent: parent.as_deref(),
-            request_key: m.key.as_deref(),
-            wait,
-            lease: lease.as_ref(),
-            resume: resume.as_ref().map(|p| p.id.as_str()),
-        })
+        .record_classified(
+            Outgoing {
+                from: who,
+                to,
+                body: &body,
+                parent: parent.as_deref(),
+                request_key: m.key.as_deref(),
+                wait,
+                lease: lease.as_ref(),
+                resume: resume.as_ref().map(|p| p.id.as_str()),
+            },
+            kind,
+            silent,
+        )
         .context("消息入库失败")?;
     let request = resume.as_ref().unwrap_or(&row);
-    let (route, error) = if fresh {
-        crate::delivery::dispatch(db, &row, m.no_push, wait)
-            .with_context(|| format!("消息 {} 已入库，投递结果未确认，请先查询状态", row.id))?
+    let recovered = !fresh
+        && !silent
+        && m.key.is_some()
+        && !m.no_push
+        && parent.is_none()
+        && crate::delivery::unsubmitted(db, &row, to)?;
+    let (route, error) = if fresh || recovered {
+        let outcome = crate::delivery::dispatch(db, &row, m.no_push, wait);
+        if outcome.is_err()
+            && let Some(l) = lease.as_ref()
+        {
+            let _ = db.release(l);
+        }
+        outcome.with_context(|| format!("消息 {} 已入库，投递结果未确认，请先查询状态", row.id))?
     } else {
         (row.route.as_str(), None)
     };
-    let mut result =
-        json!({"id":row.id,"to":row.to,"sender":row.sender,"route":route,"duplicate":!fresh});
+    let mut result = json!({"id":row.id,"to":row.to,"sender":row.sender,"route":route,"duplicate":!fresh,
+        "kind":row.kind,"silent":row.silent,"recovered":recovered});
     if let Some(err) = error {
         result["warning"] = json!(err)
     }
@@ -635,6 +712,10 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
         Action::Init => Profile::discover()?.preflight(&root)?,
         _ => root,
     };
+    if let Action::Stats { hours } = cli.cmd {
+        let db = Store::inspect(&root)?;
+        return crate::stats::report(&db, hours);
+    }
     if let Action::WakeReceiver { id } = cli.cmd {
         ensure!(
             cli.as_peer.is_none() && cli.project.is_some(),
@@ -755,7 +836,21 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
             let dest = db.resolve(&to, who()?)?;
             send(&mut db, who()?, dest, msg, None, 0, None)
         }
-        Action::Ask { to, msg, timeout } => {
+        Action::Ask {
+            to,
+            mut msg,
+            timeout,
+        } => {
+            ensure!(
+                !msg.silent
+                    && !msg.notify
+                    && matches!(
+                        msg.kind,
+                        None | Some(Kind::Question | Kind::Task | Kind::Alert)
+                    ),
+                "ask 只接受 question、task 或 alert。静默通知请使用 send"
+            );
+            msg.kind.get_or_insert(Kind::Question);
             let _gate = role_gate(&db, &to)?;
             let dest = db.resolve(&to, who()?)?;
             send(&mut db, who()?, dest, msg, None, timeout, None)
@@ -768,6 +863,7 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
         } => {
             let row = db.get(who()?, &id.to_string())?;
             ensure!(row.to == who()?.to_string(), "只能回复发给本人的消息");
+            ensure!(!row.silent, "静默通知没有待答问题。要发起新对话请使用 send");
             send(
                 &mut db,
                 who()?,
@@ -782,13 +878,20 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
             let m = db.get(who()?, &id.to_string())?;
             Ok(
                 json!({"id":m.id,"to":m.to,"sender":m.sender,"route":m.route,"noticed_ms":m.noticed_ms,
-                "read_ms":m.read_ms,"reply_id":m.reply_id}),
+                "read_ms":m.read_ms,"reply_id":m.reply_id,"kind":m.kind,"silent":m.silent}),
             )
         }
         Action::Read { id } => view(&db, who()?, &db.get(who()?, &id.to_string())?, true),
-        Action::Inbox { peek, all, only } => {
+        Action::Inbox {
+            peek,
+            all,
+            only,
+            silent,
+        } => {
             let me = who()?;
-            let rows = if peek {
+            let rows = if silent {
+                db.silent_inbox(me, peek)?
+            } else if peek {
                 db.inbox(me, all)?
             } else {
                 db.accept_inbox(me, all, &only)?

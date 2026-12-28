@@ -1042,6 +1042,130 @@ fn replacing_one_member_preserves_other_id_and_rejects_old_route() -> Result<()>
 }
 
 #[test]
+fn only_a_keyed_managed_request_with_no_job_or_usage_can_finish_admission() -> Result<()> {
+    use crate::{
+        intent::Kind,
+        store::{Outgoing, now},
+    };
+    let (_dir, mut db) = project(Some(PAIR));
+    start(&db, &ready)?;
+    let to = team::lookup(&db, "review")?;
+    let from = team::operator_id(&db)?.unwrap();
+    let (_manifest, rev) = team::require_active(&db)?;
+    db.conn.execute(
+        "UPDATE hiai_team_runtime SET published_ms=?",
+        [now() - 1000],
+    )?;
+    let create = |db: &mut Store, key: Option<&str>| -> Result<_> {
+        Ok(db
+            .record_classified(
+                Outgoing {
+                    from,
+                    to,
+                    body: "resumable only before scheduling",
+                    parent: None,
+                    request_key: key,
+                    wait: Duration::ZERO,
+                    lease: None,
+                    resume: None,
+                },
+                Kind::Question,
+                false,
+            )?
+            .0)
+    };
+    let keyed = create(&mut db, Some("keyed"))?;
+    let other = create(&mut db, Some("other"))?;
+    let unkeyed = create(&mut db, None)?;
+    assert!(crate::delivery::unsubmitted(&db, &keyed, to)?);
+    assert!(!crate::delivery::unsubmitted(&db, &unkeyed, to)?);
+    db.conn.execute(
+        "INSERT INTO hiai_team_jobs VALUES(?,?,'failed',NULL,1)",
+        rusqlite::params![keyed.id, rev],
+    )?;
+    assert!(!crate::delivery::unsubmitted(&db, &keyed, to)?);
+    crate::stats::track(
+        &db,
+        "review",
+        to.host,
+        crate::stats::Purpose::Message(&other.id),
+        || Ok(()),
+    )?;
+    assert!(!crate::delivery::unsubmitted(&db, &other, to)?);
+    let stale = create(&mut db, Some("stale"))?;
+    db.conn.execute(
+        "UPDATE hiai_team_runtime SET published_ms=?",
+        [now() + 1000],
+    )?;
+    assert!(!crate::delivery::unsubmitted(&db, &stale, to)?);
+    Ok(())
+}
+
+#[test]
+fn silent_notices_bypass_a_busy_model_but_never_bypass_retired_roles() -> Result<()> {
+    use crate::intent::Kind;
+    let (_dir, mut db) = project(Some(PAIR));
+    start(&db, &ready)?;
+    let me = team::operator_id(&db)?.unwrap();
+    let to = team::lookup(&db, "review")?;
+    let before = crate::stats::report(&db, None)?;
+    assert_eq!(before["totals"]["requests"], 2);
+    assert_eq!(before["totals"]["by_purpose"]["handshake"], 2);
+    let held = crate::delivery::admit(&db, to, false)?;
+    let submit = |db: &mut Store, kind: Kind| {
+        crate::cli::send(
+            db,
+            me,
+            to,
+            crate::cli::Text {
+                text: "short local note".into(),
+                key: Some(kind.as_str().into()),
+                kind: Some(kind),
+                ..Default::default()
+            },
+            None,
+            0,
+            None,
+        )
+    };
+    for kind in [Kind::Info, Kind::Progress, Kind::Ack, Kind::Result] {
+        let sent = submit(&mut db, kind)?;
+        assert_eq!(sent["route"], "silent");
+        assert_eq!(sent["kind"], kind.as_str());
+        assert_eq!(sent["silent"], true);
+        assert_eq!(submit(&mut db, kind)?["duplicate"], true);
+    }
+    assert!(submit(&mut db, Kind::Task).is_err());
+    assert!(db.inbox(to, false)?.is_empty());
+    assert_eq!(db.silent_inbox(to, true)?.len(), 4);
+    assert_eq!(
+        db.conn
+            .query_row("SELECT count(*) FROM hiai_team_jobs", [], |r| r
+                .get::<_, i64>(0))?,
+        0
+    );
+    drop(held);
+    let after = crate::stats::report(&db, None)?;
+    assert_eq!(after["totals"]["requests"], before["totals"]["requests"]);
+    assert_eq!(after["totals"]["silent"], 4);
+    assert_eq!(after["totals"]["native_notifications"], 0);
+    assert!(after["totals"]["model_calls"].is_null());
+    let review = after["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["role"] == "review")
+        .unwrap();
+    assert_eq!(review["messages"], 4);
+    assert_eq!(review["requests"], 1);
+    assert_eq!(start(&db, &no_exchange)?["handshakes"], 0);
+    assert_eq!(crate::stats::report(&db, None)?["totals"]["requests"], 2);
+    team::stop(&db)?;
+    assert!(submit(&mut db, Kind::Info).is_err());
+    Ok(())
+}
+
+#[test]
 fn busy_and_no_push_fail_before_inserting_a_message() -> Result<()> {
     let (_dir, mut db) = project(Some(PAIR));
     start(&db, &ready)?;
@@ -1051,6 +1175,7 @@ fn busy_and_no_push_fail_before_inserting_a_message() -> Result<()> {
         text: "test".into(),
         key: None,
         no_push,
+        ..Default::default()
     };
     assert!(crate::cli::send(&mut db, me, to, text(true), None, 0, None).is_err());
     let lock = crate::delivery::admit(&db, to, false)?.unwrap();

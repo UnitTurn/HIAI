@@ -349,6 +349,9 @@ pub fn dispatch(
     m: &Message,
     no_push: bool,
 ) -> Result<(&'static str, Option<String>)> {
+    if m.silent {
+        return Ok(("silent", None));
+    }
     let to: Peer = m.to.parse()?;
     let mut plan = db.plan(m, to, no_push)?;
     if let Route::Active(turn) = plan {

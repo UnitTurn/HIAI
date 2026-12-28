@@ -6,6 +6,7 @@ const paths = {
   monitor:'M4 4h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM12 17v4m-4 0h8',
   orbit:'M12 2a10 10 0 1 0 10 10m-10-4a4 4 0 1 0 4 4m-4 0L20 4m0 0h-4m4 0v4',
   tag:'M3 4v7l9 10 9-9-10-8H3zm5 4h.01',
+  chart:'M3 4v16h18M8 15v-4m5 4V5m5 10V8',
   pause:'M8 5v14m8-14v14',
   expand:'M8 4H4v4m12-4h4v4M4 16v4h4m8 0h4v-4',
   shrink:'M4 8h4V4m8 0v4h4M4 16h4v4m8 0v-4h4',
@@ -65,7 +66,7 @@ function avatar(i){return emblems[Math.max(0,i)%emblems.length]}
 const statusNames={empty:'示例团队',invalid:'配置异常',draft:'待启动',starting:'握手中',verified:'验证通过',ready:'已就绪',reused:'已复用',idle:'待启动',failed:'启动失败',changed:'待同步',stopped:'已停用',bound:'已指定',sleeping:'休眠',offline:'已离线'};
 const sleeping=m=>m?.mode==='native'&&m.phase==='sleeping'&&m.harness==='codex';
 const reachable=m=>sleeping(m)||['ready','verified','reused'].includes(m?.phase);
-const wakeHint='发送消息时会尝试唤醒原会话';
+const wakeHint='主动消息会尝试唤醒原会话';
 function memberState(m){
   if(m.desktop_pending)return '待确认';
   if(m.mode==='native'&&m.phase==='ready'){
@@ -152,6 +153,7 @@ async function boardLink(live){
 }
 function connection(live){
   streamReady=live;
+  if(!live)CommsStats.close();
   boardLink(live);
   $('online').querySelector('em').className=live?'green':'red';
   $('online').querySelector('span').textContent=live?'本机在线':stopped?'服务已关闭':'已断开';
@@ -203,7 +205,7 @@ async function action(params,done){
   try{
     const result=await request('action',params,project);
     const draft=sentDraft&&drafts.get(sentDraft);
-    if(draft&&draft.body.trim()===params.body&&draft.to===(params.to||''))drafts.delete(sentDraft);
+    if(Comms.same(draft,params))drafts.delete(sentDraft);
     if(sentDraft&&submissions.get(sentDraft)?.key===params.key)submissions.delete(sentDraft);
     if(activeProject===project&&shownTab!=='library')done?.(result);
   }catch(e){
@@ -266,6 +268,7 @@ function controls(){
   $('assignNative').disabled=$('bindFromProfile').disabled=loading||!streamReady;
   $('down').hidden=!data.team.revision;$('down').disabled=loading||!streamReady;
   $('details').disabled=!current();$('exit').disabled=!streamReady;
+  $('teamStats').disabled=$('logStats').disabled=!streamReady||!activeProject;
   $('fresh').disabled=loading||!streamReady;
   $('fresh').hidden=!data.config||['empty','draft','invalid'].includes(state)||!members().some(m=>m.mode==='managed')||plan.desktop.length>0||plan.unbound.length>0;
   $('replace').disabled=loading||!streamReady;
@@ -274,11 +277,12 @@ function controls(){
   const m=current(),to=$('relay').value,target=to&&members().find(other=>other.role===to);
   const can=isReady()&&reachable(m)&&streamReady;
   const blocked=to&&!reachable(target);
+  const quiet=Comms.controlsFor(can&&!loading,to);
   $('input').disabled=!can;$('relay').disabled=!can||loading;
   $('send').disabled=!can||loading||blocked||!$('input').value.trim();
   $('input').placeholder=!streamReady?'等待连接…':!isReady()?'启动团队后即可对话':!reachable(m)?'原会话暂不可用，请检查绑定':to?'描述要转交的任务…':'给 '+label(selected)+' 发消息…';
   $('hint').textContent=!streamReady?'工作台已断开':!isReady()?'团队尚未就绪':!can?'请在角色信息中检查原会话':blocked?'转交对象不可用，请重新选择':
-    sleeping(m)||sleeping(target)?wakeHint:to?'将依次调用两位成员':'Enter 发送 · Shift + Enter 换行'
+    quiet?'只存入收件箱，不唤醒对方':sleeping(m)||sleeping(target)?wakeHint:to?'将依次调用两位成员':'Enter 发送 · Shift + Enter 换行'
 }
 function renderCards(){
   const list=members(), asleep=list.filter(sleeping).length;
@@ -296,7 +300,7 @@ function renderCards(){
   Gravity.hideTeam();
   $('cards').innerHTML=list.map((m,i)=>{
     const phase=m.phase||'idle',ok=['ready','verified','reused'].includes(phase),fail=phase==='failed'||phase==='offline';
-    return '<button class="card t'+i%4+(selected===m.role?' selected':'')+'" data-idx="'+i+'" aria-pressed="'+(selected===m.role)+'" title="'+esc(m.error||m.title+' · @'+m.role+(sleeping(m)?' · '+wakeHint:''))+'">'+
+    return '<button class="card t'+i%4+(selected===m.role?' selected':'')+'" data-idx="'+i+'" aria-pressed="'+(selected===m.role)+'" title="'+esc(m.error||m.title+' · @'+m.role+(sleeping(m)?' · 主动消息可唤醒':''))+'">'+
     '<span class="member-state '+(ok?'ok':fail?'fail':'')+'"><em class="'+(ok?'green':fail?'red':phase==='starting'?'pulsing':'')+'"></em>'+esc(memberState(m))+'</span>'+
     avatar(i)+'<span class="member-data"><b>'+esc(m.title)+'</b><small>'+provider(m)+' <span>· @'+esc(m.role)+'</span></small></span></button>'
   }).join('');
@@ -314,7 +318,7 @@ function chooseMember(next,focus=false){
 }
 function renderChat(restore=false){
   const draft=restore?drafts.get(draftKey(selected)):null;
-  if(restore)$('input').value=draft?.body||'';
+  if(restore){$('input').value=draft?.body||'';Comms.restore(draft)}
   const m=current(),i=index(selected),old=restore?draft?.to:$('relay').value;
   $('desktopOrigin').hidden=!m?.desktop_project;
   $('desktopOriginName').textContent=m?.desktop_project?.name||'';
@@ -322,7 +326,7 @@ function renderChat(restore=false){
   $('toAvatar').innerHTML=avatar(i);
   $('recipient').textContent=m.title;
   $('toMeta').innerHTML=provider(m)+' · <span class="at">@'+esc(m.role)+'</span> · '+esc(nativeCaption(m));
-  $('toMeta').title=sleeping(m)?wakeHint:$('toMeta').textContent;
+  $('toMeta').title=sleeping(m)?'主动消息可唤醒，静默消息仅存入收件箱':$('toMeta').textContent;
   if($('profile').open&&$('profileStatus'))$('profileStatus').textContent=nativeCaption(m);
   $('relay').replaceChildren(new Option('直接对话',''));
   members().filter(other=>other.role!==selected&&reachable(other)).forEach(other=>
@@ -346,13 +350,14 @@ function renderChat(restore=false){
     box.innerHTML=list.map(x=>{
       const mine=x.from==='operator',other=!mine&&x.to!=='operator';
       const native=members().find(peer=>peer.role===x.to)?.mode==='native';
-      const progress=native&&!x.parent?(list.some(reply=>reply.parent===x.id)?'已回复':x.read_at?'已签收':routeText(x.route)):'';
+      const quiet=Comms.silent(x);
+      const progress=(native||quiet)&&!x.parent?(list.some(reply=>reply.parent===x.id)?'已回复':x.read_at?'已签收':routeText(quiet?'silent':x.route)):'';
       return '<div class="bubble t'+Math.max(0,index(x.from))%4+(mine?' mine':'')+'">'+
-        '<div class="by"><strong>'+esc(label(x.from))+(other?' → '+esc(label(x.to)):'')+'</strong>'+asTime(x.time)+'</div>'+
+        '<div class="by"><strong>'+esc(label(x.from))+(other?' → '+esc(label(x.to)):'')+'</strong>'+Comms.badge(x)+asTime(x.time)+'</div>'+
         '<div class="content">'+esc(x.body)+'</div>'+(progress?'<div class="native-status">'+esc(progress)+'</div>':'')+(x.error?'<div class="failed">'+esc(x.error)+'</div>':'')+'</div>'
     }).join('')
   }
-  if(list.some(x=>['team_queued','team_running'].includes(x.route)))box.insertAdjacentHTML('beforeend','<div class="busy"><em class="pulsing"></em>正在处理消息…</div>');
+  if(list.some(x=>!Comms.silent(x)&&['team_queued','team_running'].includes(x.route)))box.insertAdjacentHTML('beforeend','<div class="busy"><em class="pulsing"></em>正在处理消息…</div>');
   box.scrollTop=near||restore?box.scrollHeight:prev
 }
 function eventRow(item){
@@ -369,22 +374,21 @@ function renderHistory(){
   const chat=filter==='messages';
   const rows=chat?[...data.messages].reverse():data.events;
   $('history').innerHTML=rows.map(x=>
-    '<div class="record">'+asTime(x.time,true)+'<label>'+esc(chat?label(x.from)+' → '+label(x.to):x.role?label(x.role):'团队')+'</label><p>'+esc(chat?x.body:x.text)+(x.error?'<br><span class="error">'+esc(x.error)+'</span>':'')+'</p></div>'
+    '<div class="record">'+asTime(x.time,true)+'<label>'+esc(chat?label(x.from)+' → '+label(x.to):x.role?label(x.role):'团队')+'</label><p>'+(chat?Comms.badge(x):'')+esc(chat?x.body:x.text)+(x.error?'<br><span class="error">'+esc(x.error)+'</span>':'')+'</p></div>'
   ).join('')||'<div class="blank">这里还没有记录</div>'
 }
 function send(){
   if($('send').disabled)return;
   const body=$('input').value.trim(), role=selected, to=$('relay').value;
   const id=draftKey(role),previous=submissions.get(id);
-  const key=previous?.body===body&&previous.to===to?previous.key:crypto.randomUUID();
-  submissions.set(id,{body,to,key});
-  const args={role,body,revision:data.team.revision,key};
-  if(to)Object.assign(args,{action:'relay',to});
-  else Object.assign(args,{action:'send'});
+  const args={role,body,revision:data.team.revision,...(to?{action:'relay',to}:{action:'send',...Comms.intent()})};
+  args.key=Comms.same(previous,args)?previous.key:crypto.randomUUID();
+  submissions.set(id,args);
   action(args,result=>{
-    const same=selected===role&&draftKey(role)===id&&$('relay').value===to&&$('input').value.trim()===body;
-    if(same)$('input').value='';
+    const same=selected===role&&draftKey(role)===id&&Comms.same(args,{body:$('input').value,to:$('relay').value,...Comms.draft()});
+    if(same){$('input').value='';if(!to)$('notifyResult').checked=false}
     if(result.duplicate)toast('这条请求已提交，没有重复发送');
+    else if(Comms.silent(result))toast(routeText('silent'));
     else if(result.native)toast(routeText(result.route));
     else if(to)toast('转交完成，已收到'+label(to)+'的反馈');
     if(to&&same)$('relay').value=''

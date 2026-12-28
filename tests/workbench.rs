@@ -157,7 +157,12 @@ fn board_authority_and_navigation_are_separate_from_management() {
     let (addr, key) = board_link(&lab);
     assert_ne!(addr, lab.addr);
     assert!(key != lab.key && board_link(&lab) == (addr.clone(), key.clone()));
-    for url in ["/api/board-link", "/api/projects", "/api/events"] {
+    for url in [
+        "/api/board-link",
+        "/api/projects",
+        "/api/stats",
+        "/api/events",
+    ] {
         assert_eq!(probe(&lab.addr, &key, "GET", url, "").0, 403);
     }
     for url in ["/api/board", "/api/board/traffic", "/api/events"] {
@@ -176,11 +181,14 @@ fn board_authority_and_navigation_are_separate_from_management() {
         "/api/projects",
         "/api/details",
         "/api/state",
+        "/api/stats",
         "/api/traffic",
         "/api/stop",
         "/api/project",
         "/api/action",
         "/app.js",
+        "/comms.js",
+        "/comms.css",
         "/projects.js",
     ] {
         assert_eq!(probe(&addr, &key, "GET", url, "").0, 404);
@@ -555,6 +563,22 @@ fn writer_changes_refresh_the_bound_role_without_replaying_traffic() {
     let final_state = lab.ok("state", &id, Value::Null);
     assert_eq!(final_state["team"]["members"][0]["phase"], "sleeping");
     assert_eq!(final_state["team"]["members"][0]["address"], role);
+    let quiet = lab.ok(
+        "action",
+        &id,
+        json!({"action":"send","role":"writer",
+        "body":"passive result","kind":"result","key":uuid::Uuid::new_v4().to_string(),
+        "revision":final_state["team"]["revision"]}),
+    );
+    assert_eq!(quiet["route"], "silent");
+    let counts = lab.ok("stats", &id, Value::Null);
+    assert_eq!(counts["totals"]["silent"], 1);
+    assert_eq!(counts["totals"]["requests"], 0);
+    assert_eq!(counts["totals"]["wakes"], 0);
+    assert_eq!(
+        lab.ok("state", &id, Value::Null)["team"]["members"][0]["phase"],
+        "sleeping"
+    );
 }
 
 #[test]
@@ -951,4 +975,86 @@ fn wizard_preserves_per_role_modes_and_rejects_incomplete_mixes_before_launch() 
     let cleared = lab.ok("state", id, Value::Null);
     assert_eq!(cleared["team"]["members"][1]["mode"], "managed");
     assert!(cleared["team"]["members"][1]["address"].is_null());
+}
+
+#[test]
+fn classified_notes_refresh_the_workbench_without_notifying_a_host_or_disclosing_bodies() {
+    let bench = Bench::new(false);
+    let project = bench.create("收信统计", "development");
+    let empty = bench.create("隔离统计", "writing");
+    let root = bench.path("收信统计");
+    let code = "version=1\n[team]\nname='notes'\n[[members]]\nrole='editor'\ntitle='Editor'\nharness='codex'\nmode='existing'\ninstructions='PRIVATE-DUTY'\n";
+    fs::write(root.join("team.toml"), code).unwrap();
+    let peer = uuid::Uuid::new_v4().to_string();
+    let run = |args: &[&str]| {
+        let out = cli(bench.home.path())
+            .arg("--project")
+            .arg(&root)
+            .env("CODEX_THREAD_ID", &peer)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    run(&["whoami"]);
+    run(&["team", "bind", "@editor"]);
+    let team = run(&["team", "up"]);
+    assert_eq!(team["handshakes"], 0);
+    let before = bench.ok("stats", &project, Value::Null);
+    assert!(before["since_ms"].is_null());
+    assert!(bench.send("stats", "", Value::Null).0 != 200);
+    let token = uuid::Uuid::new_v4().to_string();
+    let mut op = json!({"action":"send","role":"editor","key":token,"revision":team["team"]["revision"],
+        "body":"PRIVATE-TEST-BODY","kind":"progress"});
+    let _ = bench.ok("projects", "", Value::Null);
+    let mut stream = event_stream(&bench);
+    let receipt = bench.ok("action", &project, op.clone());
+    assert_eq!(receipt["route"], "silent");
+    assert_eq!(receipt["kind"], "progress");
+    assert_eq!(receipt["silent"], true);
+    assert_eq!(stream(), "update");
+    let duplicate = bench.ok("action", &project, op.clone());
+    assert_eq!(duplicate["duplicate"], true);
+    assert_eq!(duplicate["id"], receipt["id"]);
+    op["kind"] = json!("ack");
+    assert_eq!(bench.send("action", &project, op.clone()).0, 400);
+    op["notify"] = json!(true);
+    assert_eq!(bench.send("action", &project, op).0, 400);
+    let state = bench.ok("state", &project, Value::Null);
+    assert_eq!(state["messages"][0]["kind"], "progress");
+    assert_eq!(state["messages"][0]["silent"], true);
+    assert_eq!(state["messages"][0]["body"], "PRIVATE-TEST-BODY");
+    assert!(state["messages"][0]["read_at"].is_null());
+    let traffic = bench.ok("traffic", &project, Value::Null);
+    assert_eq!(traffic["messages"][0]["route"], "silent");
+    assert_eq!(traffic["messages"].as_array().unwrap().len(), 1);
+    let report = bench.ok("stats", &project, Value::Null);
+    assert_eq!(report["totals"]["requests"], 0);
+    assert_eq!(report["totals"]["silent"], 1);
+    assert_eq!(report["totals"]["wakes"], 0);
+    assert_eq!(report["by_kind"]["progress"], 1);
+    assert_eq!(report["roles"][0]["messages"], 1);
+    assert_eq!(report["roles"][0]["role"], "editor");
+    assert_eq!(
+        bench.ok("stats", &empty, Value::Null)["totals"]["messages"],
+        0
+    );
+    for view in [traffic, report] {
+        let output = view.to_string();
+        for private in [
+            "PRIVATE-DUTY",
+            "PRIVATE-TEST-BODY",
+            &peer,
+            &token,
+            receipt["id"].as_str().unwrap(),
+        ] {
+            assert!(!output.contains(private), "private field in projection");
+        }
+    }
+    assert!(run(&["inbox"])["messages"].as_array().unwrap().is_empty());
+    let inbox = run(&["inbox", "--silent"]);
+    assert_eq!(inbox["messages"][0]["id"], receipt["id"]);
+    assert!(inbox["messages"][0]["reply_command"].is_null());
+    assert!(bench.ok("state", &project, Value::Null)["messages"][0]["read_at"].is_number());
 }

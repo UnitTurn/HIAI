@@ -417,24 +417,41 @@ pub fn provision(
         let peer = if requested == Host::Codex {
             let root = db.root.clone();
             let ticket = nonce.clone();
-            let (peer, answer) = providers::new_desktop_codex(
-                &db.root,
-                project_id,
-                &title,
-                &prompt,
-                remaining()?,
-                move |id| note_id(&Store::open_registered(&root)?, &ticket, id),
+            let peer = crate::stats::track(
+                db,
+                &m.role,
+                requested,
+                crate::stats::Purpose::Desktop,
+                || {
+                    let (peer, answer) = providers::new_desktop_codex(
+                        &db.root,
+                        project_id,
+                        &title,
+                        &prompt,
+                        remaining()?,
+                        move |id| note_id(&Store::open_registered(&root)?, &ticket, id),
+                    )?;
+                    ensure!(
+                        answer.trim() == expected,
+                        "Codex 桌面会话已有 ID，但报到内容不符。请检查原会话，未重复创建"
+                    );
+                    Ok(peer)
+                },
             )?;
-            ensure!(
-                answer.trim() == expected,
-                "Codex 桌面会话已有 ID，但报到内容不符。请检查原会话，未重复创建"
-            );
             verify_id(db, &nonce, peer)?;
             peer
         } else {
-            agy::new_desktop(&db.root, project_id, &title, &prompt, remaining()?, |id| {
-                note_id(db, &nonce, id)
-            })?
+            crate::stats::track(
+                db,
+                &m.role,
+                requested,
+                crate::stats::Purpose::Desktop,
+                || {
+                    agy::new_desktop(&db.root, project_id, &title, &prompt, remaining()?, |id| {
+                        note_id(db, &nonce, id)
+                    })
+                },
+            )?
         };
         (nonce, peer)
     };

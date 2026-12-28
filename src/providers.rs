@@ -17,6 +17,10 @@ use std::{
 };
 use wait_timeout::ChildExt;
 
+#[path = "provider_usage.rs"]
+mod provider_usage;
+pub use provider_usage::{Usage, measure};
+
 const MAX_FRAME: u64 = 4 * 1024 * 1024;
 const MAX_STREAM: u64 = 32 * 1024 * 1024;
 const MAX_TEXT: usize = 256 * 1024;
@@ -438,16 +442,20 @@ fn run_exchange(
     let prompt = prompt.to_owned();
     let (tx, rx) = mpsc::sync_channel(1);
     let (exited, stopped) = mpsc::sync_channel(1);
+    // The I/O worker does not inherit the requesting thread's measurement.
+    let usage = provider_usage::capture();
     // Read and write on the worker so blocked pipes also honor the outer deadline.
     let worker = thread::Builder::new().spawn(move || {
         let ids = tx.clone();
-        let mut io = Wire::new(BufReader::new(output), input).tracked(move |peer| {
-            let (ack, gate) = mpsc::sync_channel(1);
-            ids.send(ExchangeEvent::Opened(peer, ack))
-                .context("会话登记已中止")?;
-            gate.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .context("等待会话登记超时或中止")
-        });
+        let mut io = Wire::new(BufReader::new(output), input)
+            .metered(usage)
+            .tracked(move |peer| {
+                let (ack, gate) = mpsc::sync_channel(1);
+                ids.send(ExchangeEvent::Opened(peer, ack))
+                    .context("会话登记已中止")?;
+                gate.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .context("等待会话登记超时或中止")
+            });
         let result = if let Some((project_id, title)) = &desktop {
             io.desktop_codex(&root, project_id, title, &prompt)
         } else if host == Host::Codex {
@@ -518,6 +526,7 @@ struct Wire<R, W> {
     remaining: u64,
     on_session: Option<Box<dyn FnOnce(Peer) -> Result<()> + Send>>,
     completed_role: Option<Peer>,
+    usage: Option<provider_usage::Collector>,
 }
 
 fn peer_id(host: Host, raw: &Value, expected: Option<Peer>) -> Result<Peer> {
@@ -591,7 +600,12 @@ impl<R: BufRead, W: Write> Wire<R, W> {
             remaining: MAX_STREAM,
             on_session: None,
             completed_role: None,
+            usage: None,
         }
+    }
+    fn metered(mut self, usage: Option<provider_usage::Collector>) -> Self {
+        self.usage = usage;
+        self
     }
     fn tracked(mut self, f: impl FnOnce(Peer) -> Result<()> + Send + 'static) -> Self {
         self.on_session = Some(Box::new(f));
@@ -637,11 +651,19 @@ impl<R: BufRead, W: Write> Wire<R, W> {
                 )?;
                 continue;
             }
+            if let Some(usage) = self.usage.as_mut() {
+                usage.observe(&v);
+            }
             return Ok(v);
         }
     }
     fn call(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
         self.send(json!({"id":id,"method":method,"params":params}))?;
+        if method == "turn/start"
+            && let Some(usage) = self.usage.as_mut()
+        {
+            usage.submitted();
+        }
         loop {
             let mut v = self.recv()?;
             if v["id"] != id {
@@ -667,6 +689,9 @@ impl<R: BufRead, W: Write> Wire<R, W> {
         self.send(
             json!({"event":"user","message":{"content":format!("{TEXT_ONLY}\n\n{prompt}")}}),
         )?;
+        if let Some(usage) = self.usage.as_mut() {
+            usage.submitted();
+        }
         self.writer.take();
         let mut expected = session;
         loop {
@@ -685,9 +710,16 @@ impl<R: BufRead, W: Write> Wire<R, W> {
                     self.confirmed(peer)?;
                     expected = Some(peer);
                 }
+            } else if frame["event"] == "step_update" {
+                if let Some(usage) = self.usage.as_mut() {
+                    usage.agy_step(expected, &frame);
+                }
             } else if frame["event"] == "result" {
                 let result = &frame["result"];
                 let peer = peer_id(Host::AgyCli, &result["conversation_id"], expected)?;
+                if let Some(usage) = self.usage.take() {
+                    usage.agy_result(peer, &frame);
+                }
                 // Missing init is legal for some versions. Keep validating the
                 // result ID even if the callback already ran during init.
                 self.confirmed(peer)?;
@@ -973,6 +1005,9 @@ impl<R: BufRead, W: Write> Wire<R, W> {
             )?;
             let turns = last["data"].as_array().context("缺少 Codex 轮次信息")?;
             ensure!(turns.iter().all(terminal), "拒绝续接未结束的 Codex 轮次");
+            if let Some(usage) = self.usage.as_mut() {
+                usage.resuming(peer, turns.first().and_then(|t| t["id"].as_str()));
+            }
             dedicated = dedicated_role(&info["thread"]);
             if dedicated {
                 self.restore_role(root, peer)?;
@@ -1008,6 +1043,9 @@ impl<R: BufRead, W: Write> Wire<R, W> {
 
     fn codex_turn(&mut self, peer: Peer, prompt: &str, park: bool) -> Result<(Peer, String)> {
         let id = peer.id.to_string();
+        if let Some(usage) = self.usage.as_mut() {
+            usage.target(peer);
+        }
         let started = self.call(
             5,
             "turn/start",
@@ -1017,6 +1055,9 @@ impl<R: BufRead, W: Write> Wire<R, W> {
             .as_str()
             .filter(|v| !v.is_empty())
             .context("缺少 Codex 轮次 ID")?;
+        if let Some(usage) = self.usage.as_mut() {
+            usage.turn(turn);
+        }
         let mut answer = None;
         loop {
             let frame = self.recv()?;
@@ -1030,6 +1071,7 @@ impl<R: BufRead, W: Write> Wire<R, W> {
                     answer = Some(text(&item["text"])?);
                 }
             } else if frame["method"] == "turn/completed" && params["turn"]["id"] == turn {
+                self.usage = None;
                 ensure!(
                     params["turn"]["status"] == "completed",
                     "Codex 轮次失败或中断"
@@ -1185,6 +1227,323 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    fn usage_sample(thread_id: &str, turn: &str, offset: u64, delta: u64) -> Value {
+        let counts = |n: u64| {
+            json!({"inputTokens":n*10,"outputTokens":n*4,"cachedInputTokens":n*2,
+            "reasoningOutputTokens":n,"totalTokens":n*14})
+        };
+        json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread_id,"turnId":turn,
+            "tokenUsage":{"last":counts(delta),"total":counts(offset+delta)}}})
+    }
+
+    #[test]
+    fn usage_scopes_codex_notifications_and_excludes_resumed_history() {
+        let peer = Peer::new(Host::Codex, ID).unwrap();
+        let mut events = vec![
+            json!({"id":1,"result":{}}),
+            json!({"id":2,"result":{"thread":sample_thread()}}),
+            json!({"id":3,"result":{"data":[{"id":"previous","status":"completed"}]}}),
+            usage_sample(ID, "previous", 99, 1),
+            result_frames()[0].clone(),
+            usage_sample(ID, "t", 100, 2), // Before turn/start acknowledgement.
+            result_frames()[1].clone(),
+            usage_sample(ID, "t", 100, 2), // Repeated notification.
+            usage_sample(ID, "previous", 99, 1),
+            usage_sample(OTHER, "t", 0, 77),
+            usage_sample(ID, "t", 102, 1),
+        ];
+        events.extend(result_frames().into_iter().skip(2));
+        let mut out = Vec::new();
+        let (answer, usage) = measure(|| {
+            Wire::new(input(&events), &mut out)
+                .metered(provider_usage::capture())
+                .codex(&cwd(), Some(peer), "fixture")
+        });
+        assert_eq!(answer.unwrap().1, "完整答复");
+        assert_eq!(
+            usage,
+            Usage {
+                submitted: true,
+                model_calls: None,
+                input_tokens: Some(30),
+                output_tokens: Some(12),
+                cached_tokens: Some(6),
+                reasoning_tokens: Some(3)
+            }
+        );
+        assert_eq!(
+            sent(&out)
+                .iter()
+                .filter(|v| v["method"] == "turn/start")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn usage_rejects_partial_writes_and_preserves_observed_failed_turns() {
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let (r, stats) = measure(|| {
+            Wire::new(input(&[]), Broken)
+                .metered(provider_usage::capture())
+                .agy(&cwd(), None, "not delivered")
+        });
+        assert!(r.is_err());
+        assert_eq!(stats, Usage::default());
+        let peer = Peer::new(Host::Codex, ID).unwrap();
+        let mut frames = vec![json!({"id":1,"result":{}})];
+        let (r, stats) = measure(|| {
+            Wire::new(input(&frames), Vec::new())
+                .metered(provider_usage::capture())
+                .codex(&cwd(), None, "metadata only")
+        });
+        assert!(r.is_err());
+        assert_eq!(stats, Usage::default());
+        frames = vec![
+            result_frames()[1].clone(),
+            usage_sample(ID, "t", 0, 1),
+            json!({"method":"turn/completed","params":{"threadId":ID,"turn":{"id":"t","status":"failed"}}}),
+        ];
+        let (r, stats) = measure(|| {
+            Wire::new(input(&frames), Vec::new())
+                .metered(provider_usage::capture())
+                .codex_turn(peer, "submitted", false)
+        });
+        assert!(r.is_err() && stats.submitted);
+        assert_eq!(stats.input_tokens, Some(10));
+        assert_eq!(stats.model_calls, None);
+        let (r, stats) = measure(|| {
+            Wire::new(input(&[]), Vec::new())
+                .metered(provider_usage::capture())
+                .codex_turn(peer, "lost acknowledgement", false)
+        });
+        assert!(r.is_err());
+        assert_eq!(
+            stats,
+            Usage {
+                submitted: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn usage_reads_only_the_matching_agy_terminal_result() {
+        let peer = Peer::new(Host::AgyCli, ID).unwrap();
+        let mut stream = vec![
+            json!({"event":"init","conversation_id":ID}),
+            json!({"event":"step_update","step_update":{"conversation_id":ID,"state":"DONE","usage":{"input_tokens":999}}}),
+            json!({"event":"result","result":{"conversation_id":ID,"status":"SUCCESS","num_turns":1,
+                "usage":{"input_tokens":10418,"output_tokens":589,"cache_read_tokens":8113,"thinking_tokens":551,"total_tokens":11007},
+                "response":"ok"}}),
+        ];
+        let run = |frames: &[Value]| {
+            measure(|| {
+                Wire::new(input(frames), Vec::new())
+                    .metered(provider_usage::capture())
+                    .agy(&cwd(), Some(peer), "private")
+            })
+        };
+        let (result, counts) = run(&stream);
+        assert_eq!(result.unwrap().1, "ok");
+        assert_eq!(
+            counts,
+            Usage {
+                submitted: true,
+                model_calls: None,
+                input_tokens: Some(10418),
+                output_tokens: Some(589),
+                cached_tokens: Some(8113),
+                reasoning_tokens: Some(551)
+            }
+        );
+        stream[2]["result"]["status"] = json!("ERROR");
+        let (failed, observed) = run(&stream);
+        assert!(failed.is_err());
+        assert_eq!(observed, counts);
+        stream[2]["result"]["conversation_id"] = json!(OTHER);
+        let (failed, observed) = run(&stream);
+        assert!(failed.is_err());
+        assert_eq!(
+            observed,
+            Usage {
+                submitted: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn usage_agy_resumed_turn_keeps_large_cache_and_excludes_cumulative_totals() {
+        let peer = Peer::new(Host::AgyCli, ID).unwrap();
+        let step = |id: &str, index: u64, kind: &str, usage: Value| {
+            json!({"event":"step_update","step_update":{"conversation_id":id,"step_index":index,"state":"DONE",
+                "step_type":kind,"usage":usage}})
+        };
+        let prior = json!({"input_tokens":30384,"output_tokens":4,"cache_read_tokens":0,"thinking_tokens":0,"total_tokens":30388});
+        let usage = json!({"input_tokens":278,"output_tokens":4,"cache_read_tokens":30214,"thinking_tokens":0,"total_tokens":282});
+        let current = step(ID, 4, "agent_response", usage);
+        let mut active = current.clone();
+        active["step_update"]["state"] = json!("ACTIVE");
+        let result = json!({"event":"result","result":{"conversation_id":ID,"status":"SUCCESS","num_turns":2,"response":"ok",
+            "usage":{"input_tokens":30662,"output_tokens":8,"thinking_tokens":0,"cache_read_tokens":30214,"total_tokens":30670}}});
+        let mut frames = vec![
+            json!({"event":"init","conversation_id":ID}),
+            step(ID, 0, "user_input", Value::Null),
+            step(ID, 2, "agent_response", prior.clone()),
+            step(ID, 3, "user_input", Value::Null),
+            step(ID, 2, "agent_response", prior.clone()),
+            step(OTHER, 5, "checkpoint", prior),
+            active,
+            current.clone(),
+            current.clone(),
+            step(ID, 3, "user_input", Value::Null),
+            step(ID, 6, "tool", Value::Null),
+            result.clone(),
+        ];
+        let run = |frames: &[Value]| {
+            let mut out = Vec::new();
+            let (answer, usage) = measure(|| {
+                Wire::new(input(frames), &mut out)
+                    .metered(provider_usage::capture())
+                    .agy(&cwd(), Some(peer), "private fixture")
+            });
+            assert_eq!(answer.unwrap().1, "ok");
+            assert_eq!(sent(&out).len(), 1);
+            usage
+        };
+        let expected = Usage {
+            submitted: true,
+            model_calls: None,
+            input_tokens: Some(278),
+            output_tokens: Some(4),
+            cached_tokens: Some(30214),
+            reasoning_tokens: Some(0),
+        };
+        assert_eq!(run(&frames), expected);
+        let unknown = Usage {
+            submitted: true,
+            ..Default::default()
+        };
+        assert_eq!(run(&[current.clone(), result.clone()]), unknown);
+        frames.last_mut().unwrap()["result"]
+            .as_object_mut()
+            .unwrap()
+            .remove("num_turns");
+        assert_eq!(run(&frames), expected);
+        assert_eq!(run(&[frames.last().unwrap().clone()]), unknown);
+        let mut conflict = current;
+        conflict["step_update"]["usage"]["cache_read_tokens"] = json!(999);
+        frames.insert(frames.len() - 1, conflict);
+        assert_eq!(run(&frames), unknown);
+    }
+
+    #[test]
+    fn usage_agy_counts_distinct_checkpoint_once_with_or_without_init() {
+        let mut stream = vec![
+            json!({"event":"step_update","step_update":{"conversation_id":ID,"step_index":11,"state":"DONE","step_type":"user_input"}}),
+            json!({"event":"step_update","step_update":{"conversation_id":ID,"step_index":12,"state":"DONE","step_type":"agent_response",
+                "usage":{"input_tokens":42,"output_tokens":6,"cache_read_tokens":100,"thinking_tokens":2}}}),
+            json!({"event":"step_update","step_update":{"conversation_id":ID,"step_index":13,"state":"DONE","step_type":"checkpoint",
+                "usage":{"input_tokens":5,"output_tokens":1,"cache_read_tokens":20,"thinking_tokens":0}}}),
+            json!({"event":"result","result":{"conversation_id":ID,"status":"SUCCESS","num_turns":4,"response":"ok",
+                "usage":{"input_tokens":201,"output_tokens":55,"cache_read_tokens":360,"thinking_tokens":10}}}),
+        ];
+        stream.insert(3, stream[2].clone());
+        let run = |frames: &[Value]| {
+            let (answer, usage) = measure(|| {
+                Wire::new(input(frames), Vec::new())
+                    .metered(provider_usage::capture())
+                    .agy(&cwd(), None, "fixture")
+            });
+            assert!(answer.is_ok());
+            usage
+        };
+        let expected = Usage {
+            submitted: true,
+            model_calls: None,
+            input_tokens: Some(47),
+            output_tokens: Some(7),
+            cached_tokens: Some(120),
+            reasoning_tokens: Some(2),
+        };
+        assert_eq!(run(&stream), expected);
+        stream.insert(0, json!({"event":"init","conversation_id":ID}));
+        assert_eq!(run(&stream), expected);
+        stream[1]["step_update"]["conversation_id"] = json!(OTHER);
+        assert_eq!(
+            run(&stream),
+            Usage {
+                submitted: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn usage_timeout_keeps_observed_counts_and_isolates_late_worker_events() {
+        let ((release, worker), stats) = measure(|| {
+            let mut collector = provider_usage::capture().unwrap();
+            let (noted, ready) = mpsc::sync_channel(1);
+            let (release, wait) = mpsc::sync_channel(1);
+            let worker = thread::spawn(move || {
+                collector.target(Peer::new(Host::Codex, ID).unwrap());
+                collector.submitted();
+                collector.turn("t");
+                collector.observe(&usage_sample(ID, "t", 0, 1));
+                noted.send(()).unwrap();
+                wait.recv().unwrap();
+                collector.observe(&usage_sample(ID, "t", 1, 3));
+            });
+            ready.recv_timeout(Duration::from_secs(3)).unwrap();
+            let (_pending, rx) = mpsc::sync_channel(1);
+            assert!(collect(rx, Instant::now(), |_| panic!("unexpected ID")).is_err());
+            (release, worker)
+        });
+        let (_, other) = measure(|| {
+            release.send(()).unwrap();
+            worker.join().unwrap();
+        });
+        assert!(stats.submitted);
+        assert_eq!(stats.input_tokens, Some(10));
+        assert_eq!(stats.output_tokens, Some(4));
+        assert_eq!(other, Usage::default());
+    }
+
+    #[test]
+    fn usage_worker_uses_only_explicit_context_and_keeps_nested_scopes_separate() {
+        let (inner, outer) = measure(|| {
+            let worker = provider_usage::capture();
+            let (_, nested) = measure(|| {
+                thread::spawn(move || {
+                    assert!(provider_usage::capture().is_none());
+                    let mut wire = Wire::new(input(&[]), Vec::new()).metered(worker);
+                    assert!(wire.agy(&cwd(), None, "fixture").is_err());
+                })
+                .join()
+                .unwrap();
+            });
+            nested
+        });
+        assert_eq!(inner, Usage::default());
+        assert_eq!(
+            outer,
+            Usage {
+                submitted: true,
+                ..Default::default()
+            }
+        );
+        assert!(provider_usage::capture().is_none());
     }
 
     fn project_fixture() -> Value {

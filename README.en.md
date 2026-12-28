@@ -58,6 +58,12 @@ In 0.7.9, a sleeping Codex member keeps its role. Sending a message can resume t
 
 Run `hiai board --port 17472 --fps 60 --no-open` for a separate read-only view. Its display uses anonymous endpoints. Repeated conversations bring roles closer, and each message's influence decays by 10% per hour. Both the workbench and board use loopback links containing credentials. Keep those links private.
 
+## Message types and usage
+
+Use `hiai send @lead "Tests passed" --kind progress` to leave a silent note. Read your own notes with `hiai inbox --silent --peek`. A regular `send` still requests attention. The older `--no-push` option can still wake a local waiter or reach a later hook.
+
+Run `hiai stats --hours 24` for project and role totals collected since 0.8. HIAI counts host submissions separately from native notifications. A host submission can involve more than one inference. Missing model counts or token reports remain unknown. Statistics never contain message text.
+
 ## Project notes
 
 The [workbench guide](docs/workbench.md), [team guide](docs/teams.md), [hook setup](docs/global-hooks.md) and [message semantics](docs/messaging.md) are in Chinese. HIAI takes inspiration from [HCOM](https://github.com/aannoo/hcom) and runs independently.

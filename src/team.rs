@@ -608,7 +608,13 @@ pub(crate) fn start_using(
         };
         step(db, m, &key, "starting", prior.map(|p| (p, 0)), None)?;
         handshakes += 1;
-        match hello(db, &spec, m, prior, timeout, launch.send) {
+        match crate::stats::track(
+            db,
+            &m.role,
+            m.harness,
+            crate::stats::Purpose::Handshake,
+            || hello(db, &spec, m, prior, timeout, launch.send),
+        ) {
             Ok(pair) => {
                 if prior.is_none() {
                     created += 1;

@@ -3,6 +3,7 @@
 const nativeHost=host=>({codex:'Codex',agy:'AGY 桌面版','agy-cli':'AGY CLI'})[host]||host;
 function routeText(route){
   return ({
+    silent:'已静默存入收件箱',
     hook_signal:'已通知原会话，等待回复',peer_signal:'已通知原会话，等待回复',
     hook_notice:'已通知原会话，等待回复',codex_queued:'已进入 Codex 队列，等待接收',
     waking:'正在唤醒原会话',wake_pending:'等待唤醒确认',wake_queued:'已进入原生队列，等待唤醒',

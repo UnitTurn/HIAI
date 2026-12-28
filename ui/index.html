@@ -10,12 +10,14 @@
   <link rel="stylesheet" href="/projects.css">
   <link rel="stylesheet" href="/sessions.css">
   <link rel="stylesheet" href="/gravity.css">
+  <link rel="stylesheet" href="/comms.css">
   <script defer src="/particles.js"></script>
   <script defer src="/relations.js"></script>
   <script defer src="/app.js"></script>
   <script defer src="/bindings.js"></script>
   <script defer src="/sessions.js"></script>
   <script defer src="/gravity.js"></script>
+  <script defer src="/comms.js"></script>
   <script defer src="/projects.js"></script>
 </head>
 <body data-view="space">
@@ -26,7 +28,7 @@
           <ellipse rx="18" ry="6"/><ellipse rx="18" ry="6" transform="rotate(60)"/><ellipse rx="18" ry="6" transform="rotate(120)"/>
         </g><circle r="3.2" fill="currentColor"/><circle cx="14.5" cy="-10" r="2.3" fill="#fff"/>
       </svg>
-      <b>HIAI</b><span id="version">v0.7.9</span>
+      <b>HIAI</b><span id="version">v0.8.0</span>
     </div>
     <nav aria-label="工作区">
       <button data-tab="space" class="active" aria-pressed="true"><i data-icon="orbit"></i>引力场</button>
@@ -146,7 +148,10 @@
           <div class="mesh-foot"><span class="small"><em class="green"></em><span id="readyCount">已就绪 0</span></span><span class="small"><em></em><span id="idleCount">待启动 0</span></span><span class="foot-note" id="scope">本机运行</span></div>
         </section>
         <section class="panel activity">
-          <div class="panel-head"><div class="caption"><i data-icon="pulse"></i><h2>团队动态</h2></div><button class="link" id="showLogs">全部记录<i data-icon="arrow"></i></button></div>
+          <div class="panel-head"><div class="caption"><i data-icon="pulse"></i><h2>团队动态</h2></div><div class="activity-links">
+            <button class="link" id="teamStats" aria-haspopup="dialog" disabled><i data-icon="chart"></i>通信统计</button>
+            <button class="link" id="showLogs">全部记录<i data-icon="arrow"></i></button>
+          </div></div>
           <div id="activity"></div>
         </section>
       </div>
@@ -159,19 +164,34 @@
         <div class="messages" id="messages" aria-live="polite"></div>
         <div class="composer-wrap">
           <div class="composer">
-            <label id="relayLabel"><i data-icon="relay"></i><select id="relay" aria-label="选择对话或转交角色"><option value="">直接对话</option></select></label>
-            <textarea id="input" rows="2" maxlength="4000" placeholder="输入消息…" aria-label="消息内容"></textarea>
-            <div class="input-foot"><span id="hint" role="status">Enter 发送 · Shift + Enter 换行</span><button id="send" class="send" disabled title="发送" aria-label="发送消息"><i data-icon="up"></i></button></div>
+            <div class="composer-tools">
+              <label id="relayLabel"><i data-icon="relay"></i><select id="relay" aria-label="选择对话或转交角色"><option value="">直接对话</option></select></label>
+              <label id="kindLabel"><i data-icon="tag"></i><select id="messageKind" aria-label="消息类型" aria-describedby="hint"></select></label>
+              <label id="notifyLabel" hidden><input type="checkbox" id="notifyResult">通知对方</label>
+              <span id="relayNotice" hidden>主动转交</span>
+            </div>
+            <textarea id="input" rows="2" maxlength="4000" placeholder="输入消息…" aria-label="消息内容" aria-describedby="hint"></textarea>
+            <div class="input-foot"><span id="hint" role="status">Enter 发送 · Shift + Enter 换行</span><button id="send" class="send" disabled title="发送" aria-label="发送消息"><span hidden>静默发送</span><i data-icon="up"></i></button></div>
           </div>
         </div>
       </section>
     </div>
     <section class="panel log-view" id="logView" hidden>
-      <div class="panel-head"><h2>通信记录</h2><div class="filters"><button data-filter="messages" class="active">消息</button><button data-filter="events">事件</button></div></div>
+      <div class="panel-head"><div class="activity-links"><h2>通信记录</h2><button class="link" id="logStats" aria-haspopup="dialog" disabled><i data-icon="chart"></i>通信统计</button></div><div class="filters"><button data-filter="messages" class="active">消息</button><button data-filter="events">事件</button></div></div>
       <div id="history"></div>
     </section>
     <footer><span><i data-icon="lock"></i>仅限本机访问</span><span id="foot">等待本地服务</span></footer>
   </main>
+  <dialog id="commsStats" aria-labelledby="statsTitle">
+    <header>
+      <div class="stats-heading"><i data-icon="chart"></i><h2 id="statsTitle">通信统计</h2></div>
+      <select id="statsProject" aria-label="统计项目"></select>
+      <button id="statsRefresh" class="icon" title="刷新统计" aria-label="刷新统计"><i data-icon="retry"></i></button>
+      <button id="statsClose" class="icon" title="关闭" aria-label="关闭"><i data-icon="close"></i></button>
+    </header>
+    <div id="statsFeedback" role="status"></div>
+    <div id="statsReport"></div>
+  </dialog>
   <dialog id="projectDialog">
     <form method="dialog" class="dialog-head"><b id="projectDialogTitle">新建项目</b><button class="icon" id="closeProjectDialog" aria-label="关闭"><i data-icon="close"></i></button></form>
     <form id="projectForm" autocomplete="off">

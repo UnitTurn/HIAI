@@ -1,0 +1,92 @@
+/* Classification and project-local reporting share the workspace palette. */
+.activity-links,.composer-tools,.stats-heading{display:flex;align-items:center;gap:16px}
+.inspector-main .inspector-links{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-top:17px}
+.inspector-links .bind-link{margin:0;width:auto}
+.composer-tools{gap:9px;min-width:0;flex-wrap:wrap}
+#relayLabel{max-width:100%;min-width:0;flex:1}
+#relay{min-width:0;text-overflow:ellipsis}
+#kindLabel,#notifyLabel,#relayNotice{flex-shrink:0;white-space:nowrap}
+#kindLabel{color:#bcc8ff}
+#notifyLabel{cursor:pointer;color:#d4daee}
+#notifyResult{width:14px;height:14px;accent-color:#8898ff}
+#notifyResult:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#relayNotice{font-size:11px;color:#a3aed1}
+.chat .send.quiet-send{width:auto;min-width:84px;padding:0 9px;border-radius:18px;font-size:12px;gap:4px;background:#203e44;color:#93e6d7}
+.send.quiet-send:hover:not(:disabled){background:#2c545c}
+.quiet-send .glyph{width:15px}
+.bubble .by{flex-wrap:wrap;gap:5px 9px}
+.message-kind{display:inline-block;font-size:11px;line-height:18px;padding:0 6px;border-radius:5px;color:#c1cbf4;background:#242d43;white-space:nowrap}
+.message-kind.silent{background:#153437;color:#91dace}
+.record .message-kind{margin:0 8px 3px 0;vertical-align:1px}
+
+/* Keep the report legible at the narrowest workspace width without a second scroll axis. */
+#commsStats{width:min(790px,95vw);max-height:92dvh;padding:0 26px 22px;background:radial-gradient(ellipse 66% 260px at 92% 0,#20365452,transparent),#0e1521;border-color:#34465f;--stats-line:#243247;font-variant-numeric:tabular-nums}
+#commsStats>header{display:flex;align-items:center;gap:9px;padding:18px 0 14px;position:sticky;top:0;background:linear-gradient(90deg,#0f1623,#172438);margin:0 -26px;padding-inline:26px;z-index:1;border-bottom:1px solid var(--stats-line)}
+.stats-heading{gap:10px;margin-right:auto;flex-shrink:0}
+.stats-heading .glyph{width:21px;height:21px;color:#9dcfff}
+.stats-heading h2{font-size:18px}
+#statsProject{font-size:13px;padding:5px 9px;border:1px solid #3a4961;border-radius:8px;min-width:0;max-width:min(39vw,320px);text-overflow:ellipsis;color:#d3e5ff;background:#101a2a}
+#statsFeedback{color:#a9b9cf;font-size:12px;line-height:1.55;margin:16px 0}
+#statsReport [data-stat]{display:flex;align-items:baseline;flex-direction:column;gap:4px;min-width:0}
+#statsReport [data-stat]>span,.role-head{color:#a1b3ce;font-size:12px}
+#statsReport b,.role-usage{font-weight:550}
+.stats-strip,.token-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.stats-strip{padding:16px 20px;border:1px solid #283b56;background:linear-gradient(106deg,#16263c,#131c2b);border-radius:13px}
+.stats-strip>[data-stat]+[data-stat]{border-left:1px solid #30425a;padding-left:18px}
+.stats-strip b,.token-metrics b{font:550 clamp(19px,2.8vw,28px)/1.28 var(--mono);color:#e4efff;letter-spacing:-.035em;overflow-wrap:anywhere;max-width:100%}
+.stats-strip [data-stat="silent"] b{color:#85e1c8}
+.stats-strip [data-stat="model_calls"] b{color:#b7c1ff}
+.stats-strip small,.role-usage span:last-child small{font-size:11px;color:#f0c78d}
+.kind-mix{padding:18px 0 16px}
+.kind-mix>svg{display:block;width:100%;height:6px;background:#263347;border-radius:4px}
+.kind-mix>div,.request-status,.purpose-counts{display:flex;flex-wrap:wrap;font-size:12px;gap:6px 16px;color:#acbcd2}
+.kind-mix>div{justify-content:space-between;margin-top:10px}
+.kind-mix span,.request-status span,.purpose-counts span{display:inline-flex;gap:6px;align-items:center}
+.kind-mix span svg{width:7px;height:7px}
+.kind-mix b,.request-status b,.purpose-counts b{color:#dce7f7;overflow-wrap:anywhere}
+.request-status{padding:12px 0 14px;border-top:1px solid var(--stats-line);justify-content:flex-start}
+.purpose-counts{margin:-6px 0 13px}
+.token-metrics b{font-size:15px;letter-spacing:0}
+.token-metrics small{color:#a6b6cb;font-size:11px}
+.usage-detail p,.role-stats p,.stats-note{font-size:12px;color:#96a8c3;line-height:1.7;margin:11px 0 0}
+.role-stats{margin-top:21px}
+.role-stats h3{font-size:15px;font-weight:590;margin-bottom:7px}
+.role-usage{display:grid;grid-template-columns:minmax(0,2fr) repeat(3,minmax(0,.68fr)) minmax(0,1.1fr);align-items:center;gap:9px;padding:10px 15px;text-align:right;overflow-wrap:anywhere}
+.role-usage>span:first-child{display:flex;text-align:left;align-items:center;gap:8px;min-width:0}
+.role-usage>span:first-child>span{display:flex;gap:4px 9px;flex-wrap:wrap;align-items:baseline;min-width:0}
+.role-usage strong{font-weight:560}
+.role-usage .glyph{color:#97a9c5;width:14px;height:14px}
+.role-usage>span:first-child small{font:12px var(--mono);color:#9aaeca}
+.role-head{background:#182335;border-radius:7px}
+.role-head>span:first-child{padding-left:22px}
+.role-stats details{border-bottom:1px solid var(--stats-line)}
+.role-stats summary{cursor:pointer;font-size:13px;min-height:45px;color:#dbe5f6}
+.role-stats summary:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.role-stats summary:hover,.role-stats details[open]{background:#151f30}
+.role-stats details[open] .glyph{transform:rotate(90deg)}
+.role-stats .usage-detail{padding:0 15px 14px}
+.stats-note{margin-top:15px}
+@media(max-width:580px){
+  #commsStats{padding:0 15px 18px}
+  #commsStats>header{gap:5px;padding:12px 13px;margin:0 -15px}
+  .stats-heading h2{font-size:15px}
+  .stats-heading .glyph{display:none}
+  #statsProject{font-size:12px;padding:4px 6px}
+  .stats-strip,.token-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .stats-strip{padding:13px 15px;gap:13px 10px}
+  .stats-strip>[data-stat]:nth-child(3){border:none;padding:0}
+  .kind-mix>div,.request-status{justify-content:flex-start;gap:7px 12px}
+  .role-usage{grid-template-columns:minmax(0,1.9fr) repeat(3,minmax(0,.65fr)) minmax(0,1.05fr);gap:4px;padding:10px 5px}
+  .role-usage>span:first-child{gap:3px}
+  .role-stats summary,.role-usage>span:first-child small{font-size:12px}
+  .role-head{font-size:11px}
+  .role-head>span:first-child{padding-left:17px}
+  .activity-links{gap:10px}
+  .log-view .filters button{padding:7px 9px}
+}
+@media(max-width:375px){
+  .log-view .panel-head{flex-wrap:wrap;padding-block:8px}
+  .activity-links .glyph{display:none}
+  .activity .caption .glyph{display:none}
+  #kindLabel>i,#relayLabel>i{display:none}
+}

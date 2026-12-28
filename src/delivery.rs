@@ -56,19 +56,57 @@ pub fn admit(
 }
 
 fn reserve(db: &Store, msg: &Message, revision: &str) -> Result<()> {
-    let tx = db.conn.unchecked_transaction()?;
+    // Acquire the writer before reading the revision. Two concurrent readers
+    // cannot both upgrade a stale WAL snapshot to a writer.
+    let tx =
+        rusqlite::Transaction::new_unchecked(&db.conn, rusqlite::TransactionBehavior::Immediate)?;
     let ready = team::raw_revision(db)?.is_some_and(|(r, _)| r == revision);
     ensure!(ready, "名单已换代，未投递");
+    ensure!(
+        tx.execute(
+            "UPDATE messages SET notice_at=?,route='team_queued' WHERE id=? AND route='stored'
+         AND notice_at IS NULL AND read_at IS NULL",
+            params![now(), msg.id],
+        )? == 1,
+        "任务已处理或已保留通知，未重新投递"
+    );
     tx.execute(
         "INSERT INTO hiai_team_jobs(message_id,revision,phase,updated_ms) VALUES(?,?,'queued',?)",
         params![msg.id, revision, now()],
     )?;
-    tx.execute(
-        "UPDATE messages SET notice_at=?,route='team_queued' WHERE id=?",
-        params![now(), msg.id],
-    )?;
     tx.commit()?;
     Ok(())
+}
+
+/// Only a caller repeating the exact same keyed message can finish an
+/// interrupted admission. No native notice or existing job is ever replayed.
+/// The caller already holds the per-role slot and shared roster gate.
+pub(crate) fn unsubmitted(db: &Store, m: &Message, to: Peer) -> Result<bool> {
+    if m.silent
+        || m.route != "stored"
+        || m.noticed_ms.is_some()
+        || m.read_ms.is_some()
+        || m.reply_id.is_some()
+        || m.reply_to.is_some()
+        || !crate::intent::installed(&db.conn)?
+        || !team::managed(db, to)?
+    {
+        return Ok(false);
+    }
+    let Some((binding, revision)) = team::checked(db, to)? else {
+        return Ok(false);
+    };
+    let no_job: bool = db.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages m JOIN hiai_message_kinds k ON k.message_id=m.id
+           JOIN hiai_team_runtime t ON t.singleton=1 AND t.revision=?2 AND t.published_ms<m.created
+           WHERE m.id=?1 AND m.route='stored' AND m.notice_at IS NULL AND m.read_at IS NULL
+           AND m.request_key IS NOT NULL AND k.silent=0 AND k.recipient_role=?3
+           AND NOT EXISTS(SELECT 1 FROM hiai_team_jobs j WHERE j.message_id=m.id)
+           AND NOT EXISTS(SELECT 1 FROM messages reply WHERE reply.parent=m.id))",
+        params![m.id, revision, binding.member.role],
+        |r| r.get(0),
+    )?;
+    Ok(no_job && !crate::stats::recorded(&db.conn, &m.id)?)
 }
 
 fn failure(db: &Store, id: &str, cause: &str) -> Result<()> {
@@ -91,6 +129,7 @@ fn execute(db: &mut Store, id: &str, wait: Duration, send: &Exchange) -> Result<
     let (binding, current) = team::checked(db, peer)?.context("目标不在团队中")?;
     ensure!(current == rev, "工作期间团队已换代，拒绝投递到旧会话");
     let m = db.get(peer, id)?;
+    ensure!(!m.silent, "静默消息不创建托管任务");
     ensure!(m.reply_id.is_none(), "消息已有回信");
     let member = &binding.member;
     let src: Peer = m.sender.parse()?;
@@ -106,22 +145,31 @@ fn execute(db: &mut Store, id: &str, wait: Duration, send: &Exchange) -> Result<
                 src.host.as_str().to_string()
             }
         });
-    let payload = json!({"role":member.role,"title":member.title,"duties":member.instructions,"from":from,"message":m.body});
+    let payload = json!({"role":member.role,"title":member.title,"duties":member.instructions,"from":from,"kind":m.kind,"message":m.body});
     let prompt = format!(
         "HIAI team conversation. Keep your assigned role. Reply directly to the message below in its language. Answer only from the provided materials, without executing tools or claiming to have done external work. No shell, no external actions or delegation. Limit response to 3000 characters.\n{payload}"
     );
     db.conn
         .execute("UPDATE messages SET route='team_running' WHERE id=?", [id])?;
     team::emit(db, "working", Some(&member.role), "正在处理消息")?;
-    let (respondent, reply) = send(&db.root, peer.host, Some(peer), &prompt, wait)?;
-    ensure!(respondent == peer, "收到的回复来自不同会话，已拒绝");
+    let reply = crate::stats::track(
+        db,
+        &member.role,
+        peer.host,
+        crate::stats::Purpose::Message(id),
+        || {
+            let (respondent, reply) = send(&db.root, peer.host, Some(peer), &prompt, wait)?;
+            ensure!(respondent == peer, "收到的回复来自不同会话，已拒绝");
+            ensure!(
+                !reply.trim().is_empty() && reply.len() <= 16384,
+                "空回复或回复超过 16 KiB，未截断或冒充完成"
+            );
+            Ok(reply)
+        },
+    )?;
     ensure!(
         team::require_active(db)?.1 == rev,
         "配置已变化，未提交旧回复"
-    );
-    ensure!(
-        !reply.trim().is_empty() && reply.len() <= 16384,
-        "空回复或回复超过 16 KiB，未截断或冒充完成"
     );
     let (answer, _) = db.record(Outgoing {
         from: peer,
@@ -165,6 +213,8 @@ pub fn run(db: &mut Store, id: &str, timeout: Duration) -> Result<Message> {
 /// scanner and no replay after a crash or an uncertain response.
 fn spawn_once(db: &Store, id: &str) -> Result<()> {
     let mut child = Command::new(std::env::current_exe()?);
+    // The worker processes the stored job, never the sender's identity.
+    transport::isolate_codex(&mut child);
     child
         .current_dir(&db.root)
         .arg("--project")
@@ -176,6 +226,7 @@ fn spawn_once(db: &Store, id: &str) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        transport::private_stdio_pipes()?;
         child.creation_flags(0x08000000);
     }
     let mut child = child.spawn().context("无法启动单次投递进程")?;
@@ -204,6 +255,12 @@ pub fn dispatch(
     timeout: Duration,
 ) -> Result<(&'static str, Option<String>)> {
     let to: Peer = m.to.parse()?;
+    if m.silent {
+        // The mailbox row and its no-notify reservation are already durable.
+        // Only refresh the local workbench, never wake a host or an ask waiter.
+        team::pulse(db);
+        return Ok(("silent", None));
+    }
     if relay_receipt(db, to, m.reply_to.as_deref())? {
         db.conn.execute(
             "UPDATE messages SET route='team_receipt',read_at=? WHERE id=?",
@@ -295,6 +352,7 @@ pub fn relay(
                 text: request,
                 key: key.map(str::to_owned),
                 no_push: false,
+                ..Default::default()
             },
             None,
             timeout.as_secs().max(1),

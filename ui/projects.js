@@ -32,6 +32,7 @@ async function loadLibrary(){
     const next=await request('projects');
     if(n!==listing)return;
     catalog=next;
+    CommsStats.invalidate();
     const initial=firstLoad&&next.initial;
     firstLoad=false;
     if(!rowFor(highlight))highlight=rowFor(initial)?.id||rows().find(x=>x.state==='ready')?.id||rows()[0]?.id||'';
@@ -43,7 +44,7 @@ async function loadLibrary(){
 function saveInput(){
   if(!activeProject||!data||!selected)return;
   const id=draftKey(selected),body=$('input').value;
-  if(body||$('relay').value)drafts.set(id,{body,to:$('relay').value});
+  if(body||$('relay').value||$('messageKind').value!=='task')drafts.set(id,{body,to:$('relay').value,...Comms.draft()});
   else drafts.delete(id)
 }
 function resetProject(){
@@ -138,7 +139,8 @@ function renderInspector(p){
     '</div><div class="inspector-main">'+button('enter','进入协作台','arrow','action primary enter',off)+
     '<div>'+button('edit','团队配置','settings','action',off||p.busy)+
     (p.state==='ready'?button('stop','停用团队','stop','action',off||p.busy):button('start','启动团队','play','action',off||p.busy||p.state==='invalid'))+'</div>'+
-    button('bind','给已有会话分配角色','person','link bind-link',off||p.busy)+'</div>'+
+    '<div class="inspector-links">'+button('bind','给已有会话分配角色','person','link bind-link',off||p.busy)+
+      button('stats','通信统计','chart','link',off)+'</div></div>'+
     '<div class="access"><span>会话接入</span><div><span>Codex</span>'+esc(routeLabel(p.codex_route))+'</div><div><span>AGY</span>'+esc(routeLabel(p.agy_route))+'</div></div>':
     '<p class="project-issue">'+esc(p.issue||'项目不可用，请重新接入')+'</p>';
   pane.innerHTML='<div class="inspector-top"><div class="selected-label"><span>项目详情</span><span class="scope-mark">'+(p.registered?(enabled(p)?'已登记':'登记失效'):'本地项目')+'</span></div>'+
@@ -162,7 +164,8 @@ async function diagnosis(p){
     $('diagnosis').innerHTML='<h2>'+esc(p.name)+'</h2><p>'+esc(info.project)+'</p>'+
       '<div class="diag-grid">'+[['项目登记',info.project_authorized?'已授权':'仅当前目录'],['收件箱',info.initialized?'已初始化':'未初始化'],['Codex',routeLabel(info.codex_route)],['AGY',routeLabel(info.agy_route)]].map(([a,b])=>'<div><span>'+a+'</span><b>'+esc(b)+'</b></div>').join('')+
       '</div><h2>原生会话 <span class="count">'+peers.length+'</span></h2><p>仅显示本项目登记过的外部会话。状态来自最近记录，实际在线情况和钩子信任请在宿主中确认。</p>'+
-      peers.map((peer,i)=>'<div class="diag-peer"><div><b>'+esc(sessionState(peer))+'</b><span>'+esc(stamp(peer.touched_ms,true))+' · '+Number(peer.unread)+' 未读</span>'+
+      peers.map((peer,i)=>'<div class="diag-peer"><div><b>'+esc(sessionState(peer))+'</b><span>'+esc(stamp(peer.touched_ms,true))+' · '+Number(peer.unread)+' 未读'+
+        (Number.isSafeInteger(peer.silent_unread)&&peer.silent_unread>0?' · '+peer.silent_unread+' 静默未读':'')+'</span>'+
         (peer.role?'<span class="at">@'+esc(peer.role)+'</span>':'')+
         (peer.eligible||peer.role?'<button data-assign-peer="'+i+'" class="link">'+(peer.role?'管理绑定':'分配角色')+'</button>':'')+
         '</div><code>'+esc(peer.address)+'</code><button data-peer="'+i+'" class="icon" title="复制地址" aria-label="复制地址">'+icon('copy')+'</button></div>').join('');
@@ -203,6 +206,7 @@ $('inspector').onclick=async e=>{
   const p=rowFor($('inspector').dataset.id),cmd=e.target.closest('[data-cmd]')?.dataset.cmd;
   if(!p||!cmd)return;
   if(cmd==='copy')return copyText(p.path);
+  if(cmd==='stats')return CommsStats.open(p.id);
   if(cmd==='details')return diagnosis(p);
   if(cmd==='attach')return showProjectForm('attach',p.path);
   if(cmd==='detach')return ask('取消登记「'+p.name+'」？',p.path+'\n将移除这条登记并停止对应的全局路由。项目文件、消息和本地钩子保留。以后可重新接入。',()=>detach(p));
