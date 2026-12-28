@@ -4,12 +4,19 @@ const nativeHost=host=>({codex:'Codex',agy:'AGY 桌面版','agy-cli':'AGY CLI'})
 function routeText(route){
   return ({
     hook_signal:'已通知原会话，等待回复',peer_signal:'已通知原会话，等待回复',
-    hook_notice:'已通知原会话，等待回复',codex_queued:'已进入 Codex 队列，等待回复',
+    hook_notice:'已通知原会话，等待回复',codex_queued:'已进入 Codex 队列，等待接收',
+    waking:'正在唤醒原会话',wake_pending:'等待唤醒确认',wake_queued:'已进入原生队列，等待唤醒',
+    wake_deferred:'已保存，等待原会话接收',codex_resumed:'原会话已恢复，等待签收',
+    wake_attention:'已唤醒，需在原会话确认',
     steering:'正在通知当前轮次',codex_steered:'已提交至当前轮次，等待签收',
     agentapi_accepted:'AGY 已接收通知，等待回复',hook_pending:'已保存，等待原会话在安全点接收',
     stored_offline:'会话离线，已保存消息',push_failed:'已保存消息，原会话通知失败',
     delivery_unknown:'已保存消息，通知状态未知，请勿重复发送',read:'已签收'
   })[route]||'已存入原会话收件箱'
+}
+function sessionState(p){
+  if(p.sleeping||p.lifecycle==='sleeping')return '休眠';
+  return ({active:'工作中',present:'已登记',idle:'空闲',ended:'已离线',known:'已知',waiting:'等待中',busy:'忙碌'})[p.lifecycle]||p.lifecycle
 }
 let bindingView=null,sessionTicket=0;
 function bindingError(text){$('bindingError').textContent=text;$('bindingError').hidden=!text}
@@ -64,14 +71,13 @@ function drawSessions(preselect){
     (bindingView.team.state==='ready'?'绑定后立即生效。':'绑定后请启动团队使角色寻址生效。')+
     (m.address&&!native?'原托管成员将停用，历史保留。':'');
   const selected=preselect??(native?m.address:null);
-  const lifecycle={active:'活动中',present:'已登记',idle:'空闲',ended:'已结束'};
   $('bindingSessions').innerHTML=peers.map(p=>{
     const same=p.address===m.address, disabled=!p.eligible||!!(p.role&&p.role!==m.role);
     return '<label class="session-choice'+(disabled?' unavailable':'')+'"><input type="radio" name="existing-session" value="'+esc(p.address)+'" '+
         (p.address===selected?'checked ':'')+(disabled?'disabled':'')+'><span class="session-text">'+
         '<span><b>'+esc(nativeHost(p.host))+'</b>'+(p.current?'<span class="current-session">启动工作台的会话</span>':'')+
         (p.role?'<span class="session-role">@'+esc(p.role)+'</span>':'')+'</span>'+
-        '<code>'+esc(p.address)+'</code><small>'+esc(lifecycle[p.lifecycle]||p.lifecycle)+' · '+esc(stamp(p.touched_ms,true))+
+        '<code>'+esc(p.address)+'</code><small>'+esc(sessionState(p))+' · '+esc(stamp(p.touched_ms,true))+
         (same?' · 当前绑定':disabled?' · 请先解除原绑定':'')+'</small></span></label>'
   }).join('')||'<p class="no-sessions">暂无符合条件的 '+(m.harness==='codex'?'Codex':'AGY')+' 原会话。请在对应宿主中打开这个项目，开始一轮对话后点击刷新。</p>';
   checkBinding()

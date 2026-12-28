@@ -105,6 +105,8 @@ pub enum Action {
     Projects,
     #[command(hide = true)]
     Deliver { id: Uuid },
+    #[command(hide = true)]
+    WakeReceiver { id: Uuid },
     /// 从 team.toml 创建和管理独立的角色会话。
     Team {
         #[command(subcommand)]
@@ -426,19 +428,25 @@ pub(crate) fn send(
     } else {
         None
     };
-    let (row, fresh) = db.record(Outgoing {
-        from: who,
-        to,
-        body: &body,
-        parent: parent.as_deref(),
-        request_key: m.key.as_deref(),
-        wait,
-        lease: lease.as_ref(),
-        resume: resume.as_ref().map(|p| p.id.as_str()),
-    })?;
+    // Bound pressure from competing writers without retrying a submission.
+    // Host callbacks have separate, shorter budgets on their own connection.
+    db.conn.busy_timeout(Duration::from_secs(10))?;
+    let (row, fresh) = db
+        .record_cli(Outgoing {
+            from: who,
+            to,
+            body: &body,
+            parent: parent.as_deref(),
+            request_key: m.key.as_deref(),
+            wait,
+            lease: lease.as_ref(),
+            resume: resume.as_ref().map(|p| p.id.as_str()),
+        })
+        .context("消息入库失败")?;
     let request = resume.as_ref().unwrap_or(&row);
     let (route, error) = if fresh {
-        crate::delivery::dispatch(db, &row, m.no_push, wait)?
+        crate::delivery::dispatch(db, &row, m.no_push, wait)
+            .with_context(|| format!("消息 {} 已入库，投递结果未确认，请先查询状态", row.id))?
     } else {
         (row.route.as_str(), None)
     };
@@ -449,7 +457,10 @@ pub(crate) fn send(
     }
     if let Some(events) = events {
         let lease = lease.as_ref().context("等待租约初始化失败")?;
-        let fail_fast = matches!(route, "push_failed" | "stored_offline" | "team_failed");
+        let fail_fast = matches!(
+            route,
+            "push_failed" | "stored_offline" | "team_failed" | "wake_deferred"
+        );
         eprintln!("HIAI waiting {} via {route}", request.id);
         let received = events.wait(if fail_fast { started } else { started + wait }, |last| {
             db.receive(who, request, lease, last)
@@ -624,6 +635,20 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
         Action::Init => Profile::discover()?.preflight(&root)?,
         _ => root,
     };
+    if let Action::WakeReceiver { id } = cli.cmd {
+        ensure!(
+            cli.as_peer.is_none() && cli.project.is_some(),
+            "内部唤醒必须限定项目"
+        );
+        let root = crate::routing::local_root(&root).context("原会话目录无效")?;
+        ensure!(
+            crate::routing::from_dir(&root).as_deref() == Some(root.as_path()),
+            "原项目登记已变更"
+        );
+        let mut db = Store::open_registered(&root)?;
+        crate::wake::run(&mut db, &id.to_string())?;
+        return Ok(json!({"state":"done"}));
+    }
     let readonly = matches!(
         cli.cmd,
         Action::Peers | Action::Status { .. } | Action::Inbox { peek: true, .. }
@@ -703,6 +728,8 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
     if !readonly
         && !matches!(origin, identity::Origin::Mixed { .. })
         && let Some(p) = identity
+        && (p.host == Host::Operator
+            || !matches!(cli.cmd, Action::Send { .. } | Action::Ask { .. }))
     {
         db.register(p, "present", "cli")?
     }
@@ -722,7 +749,7 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
                 "role":member.as_ref().map(|m|m.role.as_str()),"title":member.as_ref().map(|m|m.title.as_str()),
                 "instructions":member.as_ref().map(|m|m.instructions.as_str())}))
         }
-        Action::Peers => Ok(json!({"peers":db.sessions()?})),
+        Action::Peers => Ok(json!({"peers":crate::codex_status::sessions(&db)?})),
         Action::Send { to, msg } => {
             let _gate = role_gate(&db, &to)?;
             let dest = db.resolve(&to, who()?)?;

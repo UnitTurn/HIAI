@@ -241,7 +241,7 @@ impl Library {
     fn summary(&self, id: &str, root: &Path) -> Result<Value> {
         self.check(id, root)?;
         let db = Store::inspect(root)?;
-        let (state, title, roles, ready, codex, agy, native_count, offline) =
+        let (state, title, roles, ready, codex, agy, native_count, offline, sleeping) =
             match team::status(&db) {
                 Ok(t) => {
                     let members = t["members"].as_array().context("缺少团队成员")?;
@@ -256,15 +256,16 @@ impl Library {
                         members.len() - codex,
                         t["native_count"].as_u64().unwrap_or(0),
                         t["offline"].as_u64().unwrap_or(0),
+                        t["sleeping"].as_u64().unwrap_or(0),
                     )
                 }
-                Err(_) => (json!("invalid"), Value::Null, 0, 0, 0, 0, 0, 0),
+                Err(_) => (json!("invalid"), Value::Null, 0, 0, 0, 0, 0, 0, 0),
             };
         let last:Option<i64>=db.conn.query_row("SELECT max(ts) FROM (SELECT max(created) ts FROM messages UNION ALL SELECT max(touched) FROM peers WHERE host <> 'operator')",[],|row|row.get(0))?;
         let doctor = self.profile.doctor(root);
         Ok(
             json!({"state":state,"team_name":title,"members":roles,"ready":ready,"codex":codex,"agy":agy,
-            "last":last,"codex_route":doctor["codex_route"],"agy_route":doctor["agy_route"],"native_count":native_count,"offline":offline}),
+            "last":last,"codex_route":doctor["codex_route"],"agy_route":doctor["agy_route"],"native_count":native_count,"offline":offline,"sleeping":sleeping}),
         )
     }
 

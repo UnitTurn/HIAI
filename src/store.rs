@@ -113,7 +113,7 @@ pub(crate) fn reap(tx: &Connection, root: &Path, peer: Peer) -> Result<()> {
     }
     // After a crash the native host may already have accepted the notice.
     // Preserve its reservation: an unknown outcome is not permission to retry.
-    tx.execute("UPDATE messages SET route='delivery_unknown' WHERE dest=? AND route IN ('pushing','steering') AND notice_at<?",
+    tx.execute("UPDATE messages SET route='delivery_unknown' WHERE dest=? AND route IN ('pushing','steering','waking') AND notice_at<?",
           params![addr,now()-60_000])?;
     Ok(())
 }
@@ -123,6 +123,7 @@ pub enum Route {
     Local(&'static str),
     Native,
     Active(crate::codex_turn::Turn),
+    Wake,
 }
 
 fn decode(r: &Row<'_>) -> rusqlite::Result<Message> {
@@ -277,7 +278,8 @@ impl Store {
         // pending, active, and retired team addresses (including legacy rows).
         let tx = self.conn.unchecked_transaction()?;
         let mut sql = String::from(
-            "SELECT p.address FROM peers p WHERE p.host=? AND p.lifecycle<>'ended'
+            "SELECT p.address,p.lifecycle FROM peers p WHERE p.host=?
+             AND (p.lifecycle<>'ended' OR (p.host='codex' AND p.source='hook'))
              AND p.address<>? AND p.source<>'team'",
         );
         for table in ["hiai_team_owned", "hiai_team_bindings"] {
@@ -291,13 +293,25 @@ impl Store {
                 ));
             }
         }
-        sql.push_str(" LIMIT 2");
-        let matches = tx
+        let rows = tx
             .prepare(&sql)?
             .query_map(params![host.as_str(), me.to_string()], |r| {
-                r.get::<_, String>(0)
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let peers = rows
+            .iter()
+            .map(|(a, _)| a.parse::<Peer>())
+            .collect::<Result<Vec<_>>>()?;
+        let observed = crate::codex_status::observe_many(&self.root, &tx, &peers)?;
+        let matches = rows
+            .into_iter()
+            .zip(observed)
+            .filter_map(|((address, life), state)| {
+                (state.display(&life) != "ended").then_some(address)
+            })
+            .take(2)
+            .collect::<Vec<_>>();
         tx.commit()?;
         match matches.as_slice() {
             [] => bail!(
@@ -310,6 +324,17 @@ impl Store {
 
     /// Store before sending. A repeated key never causes a second native wake.
     pub fn record(&mut self, d: Outgoing<'_>) -> Result<(Message, bool)> {
+        self.record_inner(d, false)
+    }
+
+    /// A verified sender's initial registration and the first message share
+    /// one commit. Avoid serializing every concurrent send on an extra fsync.
+    pub(crate) fn record_cli(&mut self, d: Outgoing<'_>) -> Result<(Message, bool)> {
+        let touch = d.parent.is_none() && d.from.host != Host::Operator;
+        self.record_inner(d, touch)
+    }
+
+    fn record_inner(&mut self, d: Outgoing<'_>, touch: bool) -> Result<(Message, bool)> {
         ensure!(
             !d.body.trim().is_empty() && d.body.len() <= 16 * 1024 && !d.body.contains('\0'),
             "消息须为 1 到 16384 字节的非空文本"
@@ -345,6 +370,9 @@ impl Store {
             );
             (msg, false)
         } else {
+            if touch {
+                Self::register_in(&tx, d.from, "present", "cli")?;
+            }
             let id = Uuid::new_v4().to_string();
             tx.execute(
                 "INSERT INTO messages(id,sender,dest,body,parent,request_key,created)
@@ -464,6 +492,14 @@ impl Store {
     }
 
     pub fn plan(&mut self, m: &Message, to: Peer, no_push: bool) -> Result<Route> {
+        // Filesystem and host-index reads belong outside the writer lock.
+        // Re-read live activity below, and revalidate wake eligibility just
+        // before either native command. A stale hint cannot authorize a wake.
+        let observed = if !no_push && to.host == Host::Codex {
+            crate::codex_status::observe(&self.root, &self.conn, to)?
+        } else {
+            crate::codex_status::Observation::Unchanged
+        };
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -484,6 +520,10 @@ impl Store {
                 "delivery_unknown" => "delivery_unknown",
                 "steering" => "steering",
                 "pushing" => "pushing",
+                "waking" => "waking",
+                "wake_queued" => "wake_queued",
+                "codex_resumed" => "codex_resumed",
+                "wake_attention" => "wake_attention",
                 "codex_steered" => "codex_steered",
                 "codex_queued" => "codex_queued",
                 "agentapi_accepted" => "agentapi_accepted",
@@ -514,6 +554,8 @@ impl Store {
             "hook_signal"
         } else if no_push {
             "stored"
+        } else if to.host == Host::Codex && matches!(state.as_str(), "ended" | "present" | "idle") {
+            crate::wake::reserve(&self.root, &tx, to, &m.id, &state, observed)?
         } else if state == "ended" {
             "stored_offline"
         } else if to.host == Host::Operator {
@@ -532,10 +574,12 @@ impl Store {
             "pushing"
         };
         // Native and hook deliveries compete for the same atomically reserved notice.
-        tx.execute("UPDATE messages SET route=?1, notice_at=CASE WHEN ?1='pushing' THEN ?2 ELSE notice_at END WHERE id=?3",params![route,now(),m.id])?;
+        tx.execute("UPDATE messages SET route=?1, notice_at=CASE WHEN ?1 IN ('pushing','waking') THEN ?2 ELSE notice_at END WHERE id=?3",params![route,now(),m.id])?;
         tx.commit()?;
         Ok(if let Some(turn) = current {
             Route::Active(turn)
+        } else if route == "waking" {
+            Route::Wake
         } else if route == "pushing" {
             Route::Native
         } else {
@@ -684,7 +728,7 @@ impl Store {
         let ts = now();
         for id in &ids {
             tx.execute("UPDATE messages SET notice_at=?,route=CASE
-                WHEN route IN ('hook_pending','stored','push_failed') THEN 'hook_notice' ELSE route END
+                WHEN route IN ('hook_pending','stored','push_failed','wake_pending','wake_deferred') THEN 'hook_notice' ELSE route END
                 WHERE id=? AND notice_at IS NULL", params![ts,id])?;
         }
         Ok(ids)

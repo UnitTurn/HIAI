@@ -89,6 +89,12 @@ pub fn run(
     if managed(db, peer)? {
         return Ok(empty());
     }
+    if host == Host::Codex
+        && let Ok(native) = std::env::var("HIAI_CODEX_WAKE_ID")
+        && !crate::wake::current_worker(db, peer, &native)?
+    {
+        return Ok(empty());
+    }
     // Closing a temporary app-server is not the end of the handed-off
     // conversation. Leave unrelated sessions and real desktop exits alone.
     if event == "SessionEnd"
@@ -137,7 +143,8 @@ pub fn run(
         "SessionEnd" => "ended",
         _ => return Ok(empty()),
     };
-    let first = db.state(peer)?.is_none();
+    let before = db.state(peer)?;
+    let first = before.is_none();
     let ids = if host == Host::Codex {
         let Some(ids) = crate::codex_turn::boundary(
             db,
@@ -150,6 +157,9 @@ pub fn run(
         else {
             return Ok(empty());
         };
+        if before != db.state(peer)? && crate::native_roles::installed(&db.conn)? {
+            crate::team::pulse(db);
+        }
         if matches!(
             event,
             "Stop" | "SessionEnd" | "Interrupt" | "UserPromptSubmit" | "SessionStart"

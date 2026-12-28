@@ -1,5 +1,5 @@
 'use strict';
-// node tests/ui/gravity.cjs [--shots] [--case=focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
+// node tests/ui/gravity.cjs [--shots] [--case=focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
 // Real HTML, CSS, JS and SSE. Only the API is a deterministic in-memory fixture.
 // No HIAI process, user profile, persistent browser, credentials or model required.
 const assert = require('node:assert/strict');
@@ -57,6 +57,20 @@ function fixture(scenario) {
   insert(c,'待办组','draft',fixtureMembers);
   insert(d,'新目录','empty',[]);
   insert(e,'已失效目录','unavailable',[]);
+  const submitted=new Map();
+  function nativePhase(role,phase,lifecycle){
+    const {team}=states.get(a).snap;
+    const m=team.members.find(member=>member.role===role);
+    Object.assign(m,{phase,lifecycle,mode:'native',native_host:'codex',provision:'existing',binding_token:'token-'+role,
+      bound_ms:started-5000,error:phase==='offline'?'无法确认项目归属':null});
+    const counts={native_count:team.members.filter(m=>m.mode==='native').length};
+    for(const p of ['sleeping','offline','ready'])counts[p]=team.members.filter(m=>m.phase===p).length;
+    Object.assign(team,counts);Object.assign(projects.find(p=>p.id===a),counts)
+  }
+  if(scenario==='wake'){
+    nativePhase('lead','sleeping','ended');
+    nativePhase('dev','ready','idle')
+  }
   function append(id,from,to,body,opts={}){
     const s=states.get(id), seq=(s.traffic.at(-1)?.seq||100)+1, ts=opts.ts||Date.now();
     const route=opts.route||'answered';
@@ -121,13 +135,19 @@ function fixture(scenario) {
       if(deferred?.id===project){const wait=deferred.waiting;deferred=null;await wait}
       return json(s.snap)
     }
-    if(route==='/api/details')return json({id:project,sessions:[],doctor:{project:s.snap.project,project_authorized:true,initialized:true,codex_route:'global',agy_route:'global'}});
+    if(route==='/api/details'){
+      const sessions=s.snap.team.members.filter(m=>m.mode==='native').map(m=>({
+        role:m.role,host:m.native_host,address:m.address,lifecycle:m.lifecycle,
+        eligible:m.phase==='ready',sleeping:m.phase==='sleeping',touched_ms:started,unread:0
+      }));
+      return json({id:project,sessions,doctor:{project:s.snap.project,project_authorized:true,initialized:true,codex_route:'global',agy_route:'global'}})
+    }
     if(route==='/api/traffic'){
       assert.ok((after===undefined)===(gen===undefined),'cursor/generation must travel together');
       const reset=after===undefined || gen!==s.generation;
       const visible=s.traffic.filter(m=>reset||m.seq>Number(after));
       const messages=reset?visible:visible.slice(0,scenario==='signals'?1:32);
-      const members=s.snap.team.members.map(({role,title,harness,phase,mode})=>({role,title,harness,phase,mode}));
+      const members=s.snap.team.members.map(({role,title,harness,phase,mode,lifecycle})=>({role,title,harness,phase,mode,lifecycle}));
       return json({project_id:project,state:s.snap.team.state,generation:s.generation,members,messages,
         cursor:messages.at(-1)?.seq||s.traffic.at(-1)?.seq||0,more:messages.length<visible.length,reset})
     }
@@ -136,8 +156,14 @@ function fixture(scenario) {
       assert.ok(['send','relay'].includes(payload.action),'unexpected action '+payload.action);
       assert.equal(payload.revision,s.snap.team.revision,'stale or cross-project revision');
       assert.ok(payload.key&&payload.body);
-      const m=append(project,'operator',payload.role,payload.body);
-      if(payload.action==='relay')append(project,payload.role,payload.to,'角色转交确认');
+      if(submitted.has(payload.key))return json({...submitted.get(payload.key),duplicate:true});
+      const native=s.snap.team.members.find(m=>m.role===(payload.to||payload.role))?.mode==='native';
+      const m=append(project,'operator',payload.role,payload.body,native?{route:'waking'}:{});
+      if(payload.action==='relay')append(project,payload.role,payload.to,'角色转交确认',native?{route:'wake_pending'}:{});
+      if(native){
+        const result={id:m.mid,native:true,...(payload.to?{state:'forwarded',route:'wake_pending'}:{route:'waking'})};
+        submitted.set(payload.key,result);return json(result)
+      }
       return json({id:m.mid})
     }
     throw Error('Unknown API path '+route)
@@ -145,7 +171,7 @@ function fixture(scenario) {
   const server=http.createServer((req,res)=>serve(req,res).catch(err=>{
     faults.push(err.message.split('\n')[0]);if(!res.headersSent)res.writeHead(500);res.end('{}')
   }));
-  return {append,states,requests,actions,faults,notify,hold,
+  return {append,states,requests,actions,faults,notify,hold,nativePhase,
     addTeam(n){insert('qa-add-'+n,['','甲','乙','丙','数据分析','供应链协调','产品研究','交付保障','独立编辑'][n],'ready',fixtureMembers)},
     async start(){server.listen(0,'127.0.0.1');await once(server,'listening');origin='http://127.0.0.1:'+server.address().port;return {origin,url:origin+'/#'+secret}},
     async close(){unblock?.();for(const stream of streams)stream.end();server.closeAllConnections();await new Promise(resolve=>server.close(resolve))}
@@ -547,7 +573,106 @@ async function teamActions(page,f){
   assert.equal(await page.locator('#input').inputValue(),'甲团队留存输入');
 }
 
+async function checkWake(page,f){
+  const leadButton='#cards [data-idx="0"]',devButton='#cards [data-idx="1"]';
+  const box=page.locator('#input'),send=page.locator('#send'),relay=page.locator('#relay');
+  const textIs=(selector,content)=>page.waitForFunction(([s,c])=>document.querySelector(s)?.textContent===c,[selector,content]);
+  const s=f.states.get(a),initialAddress=s.snap.team.members[0].address;
+  await openSpace(page);
+  await click(page,nav('library'));
+  await click(page,byId(a));
+  await textIs(byId(a)+' .project-phase','1 位休眠');
+  assert.match(await page.locator('#inspector').innerText(),/已就绪 2 · 休眠 1 · 离线 0/);
+  await click(page,'#inspector [data-cmd=details]');
+  await textIs('.diag-peer b','休眠');
+  await page.keyboard.press('Escape');
+  await click(page,'[data-open="'+a+'"]');
+  await visible(page,'#teamView');
+  await textIs('#readyCount','已就绪 2');
+  await textIs('#idleCount','休眠 1');
+  assert.equal(await page.locator('#memberCount').innerText(),'3');
+  assert.match(await page.locator(leadButton).getAttribute('aria-label'),/休眠.*尝试唤醒/);
+  assert.match(await page.locator('#toMeta').innerText(),/原会话 · 休眠/);
+  assert.doesNotMatch(await page.locator('#up').innerText(),/选择已有会话/);
+  assert.ok(await box.isEnabled());
+  await click(page,'#assignNative');
+  await page.locator('.session-text small').filter({hasText:'休眠'}).waitFor();
+  assert.equal(await page.locator('input[name=existing-session]:checked').inputValue(),initialAddress);
+  await page.keyboard.press('Escape');
+  await click(page,'[data-mode=list]');
+  await textIs(leadButton+' .member-state','休眠');
+  await textIs(devButton+' .member-state','空闲');
+  await box.fill('等待中的草稿');
+  await trafficAfter(f,page,a,()=>f.nativePhase('lead','ready','active'));
+  await textIs(leadButton+' .member-state','工作中');
+  await textIs('#readyCount','已就绪 3');
+  await click(page,'[data-mode=graph]');
+  assert.match(await page.locator(leadButton).getAttribute('aria-label'),/工作中/);
+  await trafficAfter(f,page,a,()=>f.nativePhase('lead','ready','idle'));
+  assert.match(await page.locator(leadButton).getAttribute('aria-label'),/空闲/);
+  await trafficAfter(f,page,a,()=>f.nativePhase('lead','sleeping','ended'));
+  assert.equal(await box.inputValue(),'等待中的草稿');
+  assert.equal(f.actions.length,0,'status changes may not send anything');
+  // Lose this one reply *after* the fixture records the request. A manual
+  // retry must reuse the same key, without replaying any status update.
+  await page.evaluate(()=>{
+    const saved=window.fetch;
+    window.fetch=async(...args)=>{
+      const res=await saved(...args);
+      if(args[0]==='/api/action'){window.fetch=saved;throw Error('测试回执丢失')}
+      return res
+    }
+  });
+  await click(page,'#send');await textIs('#alert','测试回执丢失');
+  await click(page,'#send');await textIs('#toast','这条请求已提交，没有重复发送');
+  assert.equal(f.actions[0].payload.key,f.actions[1].payload.key);
+  assert.equal(s.snap.messages.filter(m=>m.body==='等待中的草稿').length,1);
+  await textIs('#messages .bubble:last-child .native-status','正在唤醒原会话');
+  const request=s.snap.messages.at(-1);
+  for(const [route,label] of [
+    ['wake_queued','已进入原生队列，等待唤醒'],['wake_pending','等待唤醒确认'],
+    ['wake_deferred','已保存，等待原会话接收'],['delivery_unknown','已保存消息，通知状态未知，请勿重复发送'],
+    ['wake_attention','已唤醒，需在原会话确认'],['codex_resumed','原会话已恢复，等待签收']
+  ]){
+    await trafficAfter(f,page,a,()=>{request.route=route});
+    await textIs('#messages .bubble:last-child .native-status',label)
+  }
+  await trafficAfter(f,page,a,()=>{request.read_at=Date.now();f.nativePhase('lead','ready','active')});
+  await textIs('#messages .bubble:last-child .native-status','已签收');
+  assert.equal((await status(page)).events.length,1,'phase or receipt update replayed a signal');
+  await trafficAfter(f,page,a,()=>f.append(a,'lead','operator','收到',{parent:request.id}));
+  assert.equal(await page.locator('#messages .native-status').last().textContent(),'已回复');
+  assert.equal(s.snap.team.members[0].address,initialAddress);
+  await click(page,devButton);
+  await trafficAfter(f,page,a,()=>f.nativePhase('lead','sleeping','ended'));
+  await relay.selectOption('lead');await box.fill('转交休眠的负责人');
+  assert.match(await page.locator('#hint').innerText(),/唤醒/);
+  await trafficAfter(f,page,a,()=>f.nativePhase('lead','offline','ended'));
+  assert.equal(await relay.inputValue(),'lead','offline relay must not switch to direct mode');
+  assert.ok(await send.isDisabled());
+  await box.press('Enter');
+  assert.equal(f.actions.length,2);
+  await click(page,leadButton);
+  await click(page,devButton);
+  assert.equal(await relay.inputValue(),'lead','a relay draft must retain its recipient');
+  assert.equal(await box.inputValue(),'转交休眠的负责人');
+  assert.ok(await send.isDisabled());
+  await trafficAfter(f,page,a,()=>f.nativePhase('lead','sleeping','ended'));
+  await click(page,'#send');await textIs('#toast','等待唤醒确认');
+  assert.equal(f.actions.at(-1).payload.to,'lead');
+  assert.equal(f.actions.at(-1).payload.action,'relay');
+  await trafficAfter(f,page,a,()=>f.nativePhase('lead','offline','ended'));
+  await click(page,leadButton);
+  assert.ok(await box.isDisabled()&&await send.isDisabled());
+  assert.ok(await page.locator('#assignNative').isEnabled());
+  await trafficAfter(f,page,a,()=>f.nativePhase('dev','sleeping','ended'));
+  await textIs('#idleCount','休眠 1 · 未就绪 1');
+  await page.setViewportSize({width:390,height:844});await overflow(page,'mobile sleep counts');
+  assert.equal(f.actions.length,3);
+}
+
 const cases={
+  async wake(page,f){await checkWake(page,f)},
   labels:(page,f)=>labelTargets(page,f,false),
   touchLabels:(page,f)=>labelTargets(page,f,true),
   async denseFocus(page,f){

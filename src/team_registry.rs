@@ -318,10 +318,11 @@ pub fn resolve(conn: &Connection, name: &str) -> Result<Peer> {
 /// active set intact; obsolete addresses remain available only to by_peer/list.
 #[cfg(test)]
 fn publish(conn: &Connection, spec: &Spec, verified: &[(Peer, i64)]) -> Result<()> {
-    publish_with(conn, spec, verified, |_| Ok(()))
+    publish_with(conn, None, spec, verified, |_| Ok(()))
 }
 pub fn publish_with(
     conn: &Connection,
+    root: Option<&std::path::Path>,
     spec: &Spec,
     verified: &[(Peer, i64)],
     finish: impl FnOnce(&Connection) -> Result<()>,
@@ -346,7 +347,11 @@ pub fn publish_with(
         );
         if let Some(pin) = crate::native_roles::matching(&pins, m) {
             ensure!(*p == pin.peer && *stamp == pin.bound, "原会话绑定发生变化");
-            crate::native_roles::validate_peer(&tx, m, *p)?;
+            if let Some(root) = root {
+                crate::native_roles::validate_bound(root, &tx, m, *p)?;
+            } else {
+                crate::native_roles::validate_peer(&tx, m, *p)?;
+            }
             continue;
         }
         ensure!(

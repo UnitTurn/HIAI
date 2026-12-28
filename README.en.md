@@ -54,6 +54,8 @@ For automatic registration, keep the executable in a trusted, stable location. P
 
 As of 0.7.8, a Codex turn stays registered when its one-shot hook exits. HIAI can steer the exact running turn through a compatible local Codex proxy. If the proxy is unavailable, the next hook can deliver the notice at a safe point, including before the turn ends. A lost acknowledgement leaves the delivery marked `delivery_unknown` for manual inspection. HIAI does not automatically resend an uncertain notice.
 
+In 0.7.9, a sleeping Codex member keeps its role. Sending a message can resume the same verified local thread. HIAI checks for pre-existing queued work and never grants tool approvals on your behalf. A wake can use model quota and require follow-up in the original client. Use `--no-push` for local delivery without an external wake. Recovery depends on compatible Codex storage and runtime support.
+
 Run `hiai board --port 17472 --fps 60 --no-open` for a separate read-only view. Its display uses anonymous endpoints. Repeated conversations bring roles closer, and each message's influence decays by 10% per hour. Both the workbench and board use loopback links containing credentials. Keep those links private.
 
 ## Project notes

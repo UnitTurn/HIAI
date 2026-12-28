@@ -141,7 +141,7 @@ pub fn emit(db: &Store, kind: &str, role: Option<&str>, detail: &str) -> Result<
     Ok(())
 }
 
-fn pulse(db: &Store) {
+pub(crate) fn pulse(db: &Store) {
     // An explicit pulse avoids a feedback loop caused by watching SQLite WAL housekeeping.
     let path = db.root.join(".hiai/team.pulse");
     if !path.is_symlink() {
@@ -212,7 +212,7 @@ pub fn lookup(db: &Store, name: &str) -> Result<Peer> {
     let idx = registry::binding_for_name(&spec, name)
         .context("未知角色，请用 hiai team status 查看名单")?;
     if let Some(pin) = native_roles::matching(&native_roles::pins(&db.conn)?, &spec.members[idx]) {
-        native_roles::validate_peer(&db.conn, &spec.members[idx], pin.peer)?;
+        native_roles::validate_bound(&db.root, &db.conn, &spec.members[idx], pin.peer)?;
         return Ok(pin.peer);
     }
     let peer = registry::resolve(&db.conn, name)?;
@@ -488,7 +488,7 @@ pub(crate) fn start_using(
                 replace_idx != Some(index),
                 "请先解除原会话绑定，再重建托管角色"
             );
-            native_roles::validate_peer(&db.conn, m, pin.peer)?;
+            native_roles::validate_bound(&db.root, &db.conn, m, pin.peer)?;
         } else {
             ensure!(
                 m.provision != Provision::Existing,
@@ -632,7 +632,7 @@ pub(crate) fn start_using(
         "启动过程中配置已变更，未发布该名单"
     );
     let revision = Uuid::new_v4().to_string();
-    registry::publish_with(&db.conn, &spec, &verified, |tx| {
+    registry::publish_with(&db.conn, Some(&db.root), &spec, &verified, |tx| {
         tx.execute(
             "UPDATE hiai_team_runtime SET spec=?,revision=?,published_ms=? WHERE singleton=1",
             params![serialized, revision, now()],
@@ -709,7 +709,7 @@ pub fn apply_duties(db: &Store) -> Result<Value> {
                 "角色 {} 原会话记录无效",
                 old.role
             );
-            native_roles::validate_peer(&tx, old, pin.peer)?;
+            native_roles::validate_bound(&db.root, &tx, old, pin.peer)?;
             continue;
         }
         let b = bindings
@@ -833,6 +833,11 @@ pub fn status(db: &Store) -> Result<Value> {
     let created:bool=db.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hiai_desktop_created')",[],|r|r.get(0))?;
     let requests:bool=db.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hiai_desktop_requests')",[],|r|r.get(0))?;
     let mut rows = vec![];
+    let observed = crate::codex_status::observe_many(
+        &db.root,
+        &db.conn,
+        &pins.iter().map(|p| p.peer).collect::<Vec<_>>(),
+    )?;
     for m in &spec.members {
         let pending = if requests {
             crate::desktop::pending(db, m)?
@@ -840,7 +845,15 @@ pub fn status(db: &Store) -> Result<Value> {
             None
         };
         if let Some(pin) = native_roles::matching(&pins, m) {
-            let valid = native_roles::validate_peer(&db.conn, m, pin.peer).is_ok();
+            let evidence = pins
+                .iter()
+                .zip(&observed)
+                .find(|(p, _)| p.peer == pin.peer)
+                .map(|(_, s)| *s)
+                .unwrap_or_default();
+            let valid = native_roles::validate_observed(&db.conn, m, pin.peer, evidence).is_ok();
+            let sleeping = valid && evidence == crate::codex_status::Observation::Sleeping;
+            let raw = db.state(pin.peer)?.unwrap_or_default();
             let desktop = m.provision == Provision::Desktop
                 && created
                 && db.conn.query_row(
@@ -857,8 +870,8 @@ pub fn status(db: &Store) -> Result<Value> {
                 "mode":"native","native_host":pin.peer.host.as_str(),"address":pin.peer.to_string(),
                 "desktop_project":project,
                 "provision":if desktop{"desktop"}else{"existing"},"desktop_pending":pending,
-                "phase":if !valid {"offline"}else if active{"ready"}else{"bound"},
-                "lifecycle":db.state(pin.peer)?,"bound_ms":pin.bound,"binding_token":pin.token,
+                "phase":if !valid {"offline"}else if !active{"bound"}else if sleeping{"sleeping"}else{"ready"},
+                "lifecycle":evidence.display(&raw),"sleeping":sleeping,"bound_ms":pin.bound,"binding_token":pin.token,
                 "has_fallback":pin.fallback.is_some(),"verified_ms":null,
                 "error":if valid{None}else{Some("原会话已结束或登记失效，请重新绑定")}}));
             continue;
@@ -920,6 +933,8 @@ pub fn status(db: &Store) -> Result<Value> {
     };
     Ok(
         json!({"state":state,"members":rows,"name":spec.name,"revision":prev.map(|p|p.0),"can_replace":active,
-            "native_count":rows.iter().filter(|r|r["mode"]=="native").count(),"offline":rows.iter().filter(|r|r["phase"]=="offline").count()}),
+            "native_count":rows.iter().filter(|r|r["mode"]=="native").count(),
+            "sleeping":rows.iter().filter(|r|r["phase"]=="sleeping").count(),
+            "offline":rows.iter().filter(|r|r["phase"]=="offline").count()}),
     )
 }

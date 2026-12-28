@@ -106,6 +106,70 @@ pub(crate) fn isolate_codex(cmd: &mut Command) {
         .env_remove("ANTIGRAVITY_PROJECT_ID");
 }
 
+/// Stdio::null sets a child's standard handles. On Windows it does not
+/// prevent copies of the caller's inheritable pipe handles from also being
+/// inherited. A background consumer could otherwise hold the sender's
+/// stdout open until the model finishes. Only change our process's copies.
+#[cfg(windows)]
+pub(crate) fn private_stdio_pipes() -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation},
+        Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
+    };
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        // SAFETY: borrowed standard handles owned by this process. Neither
+        // call closes, duplicates or takes ownership of the handle.
+        if unsafe {
+            GetFileType(handle) == FILE_TYPE_PIPE
+                && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0
+        } {
+            return Err(io::Error::last_os_error()).context("无法隔离后台进程的收发管道");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn background_reader_cannot_hold_the_senders_output_pipe_open() -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+    const KEY: &str = "HIAI_PRIVATE_PIPE_TEST_CHILD";
+    if std::env::var_os(KEY).is_none() {
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "transport::background_reader_cannot_hold_the_senders_output_pipe_open",
+                "--nocapture",
+            ])
+            .env(KEY, "1")
+            .output()?;
+        ensure!(
+            status.status.success()
+                && String::from_utf8_lossy(&status.stdout).contains("private pipes confirmed"),
+            "output handles leaked"
+        );
+        return Ok(());
+    }
+    private_stdio_pipes()?;
+    for handle in [io::stdout().as_raw_handle(), io::stderr().as_raw_handle()] {
+        let mut flags = 0;
+        // SAFETY: query the current test child's own borrowed handles.
+        assert_ne!(unsafe { GetHandleInformation(handle, &mut flags) }, 0);
+        assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+    }
+    println!("private pipes confirmed");
+    Ok(())
+}
+
 #[test]
 fn codex_notification_drops_origin_and_agentapi_context_only_on_the_child() {
     let mut cmd = Command::new("not-launched");
@@ -324,6 +388,7 @@ pub fn dispatch(
         plan = db.plan(m, to, no_push)?;
     }
     match plan {
+        Route::Wake => crate::wake::submit(db, m, to),
         Route::Active(_) => Ok(("hook_pending", None)),
         Route::Local(s) => {
             if matches!(s, "hook_signal" | "peer_signal" | "reply_signal") {

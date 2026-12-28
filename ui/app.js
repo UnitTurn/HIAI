@@ -62,7 +62,20 @@ const emblems=Array.from({length:8},(_,i)=>{
    '<circle r="3.1" fill="white"/><circle cx="19" cy="-12" r="1.9" fill="currentColor"/></svg></div>'
 });
 function avatar(i){return emblems[Math.max(0,i)%emblems.length]}
-const statusNames={empty:'示例团队',invalid:'配置异常',draft:'待启动',starting:'握手中',verified:'验证通过',ready:'已就绪',reused:'已复用',idle:'待启动',failed:'启动失败',changed:'待同步',stopped:'已停用',bound:'已指定',offline:'已离线'};
+const statusNames={empty:'示例团队',invalid:'配置异常',draft:'待启动',starting:'握手中',verified:'验证通过',ready:'已就绪',reused:'已复用',idle:'待启动',failed:'启动失败',changed:'待同步',stopped:'已停用',bound:'已指定',sleeping:'休眠',offline:'已离线'};
+const sleeping=m=>m?.mode==='native'&&m.phase==='sleeping'&&m.harness==='codex';
+const reachable=m=>sleeping(m)||['ready','verified','reused'].includes(m?.phase);
+const wakeHint='发送消息时会尝试唤醒原会话';
+function memberState(m){
+  if(m.desktop_pending)return '待确认';
+  if(m.mode==='native'&&m.phase==='ready'){
+    return ({active:'工作中',idle:'空闲',present:'已连接'})[m.lifecycle]||statusNames.ready
+  }
+  return statusNames[m.phase]||'待启动'
+}
+function nativeCaption(m){
+  return planLabel(m)+(m.mode==='native'?' · '+memberState(m):'')
+}
 const stamp=(ms,full=false)=>ms?new Date(ms).toLocaleString('zh-CN',{...(full?{month:'2-digit',day:'2-digit'}:{}),hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}):'';
 const asTime=(ms,full=false)=>'<time>'+esc(stamp(ms,full))+'</time>';
 const token=location.hash.slice(1)||sessionStorage.getItem('hiai-access')||'';
@@ -70,6 +83,9 @@ if(location.hash){sessionStorage.setItem('hiai-access',token);history.replaceSta
 const headers={Authorization:'Bearer '+token};
 let data,selected,originalText,toastId,mode='graph',filter='messages',pending='',streamReady=false,stopped=false,sequence=0;
 const drafts=new Map();
+// Keep a key only while a submission lacks a response. Never retry on a
+// stream refresh. An explicit retry of the same draft can reuse its receipt.
+const submissions=new Map();
 const inFlight=new Map();
 let activeProject='',shownTab='space';
 const draftKey=(role)=>JSON.stringify([activeProject,data?.team.revision,role]);
@@ -172,11 +188,10 @@ async function reload(){
   try{
     const d=await request('state',undefined,activeProject);
     if(id!==sequence||d.project_id!==activeProject)return;
-    const changed=d.team.revision!==data?.team.revision;
+    const changed=d.team.revision!==data?.team.revision||!d.team.members?.some(m=>m.role===selected);
     data=d;
     if(!current())selected=members()[0]?.role;
-    if(changed){$('input').value=drafts.get(draftKey(selected))||'';$('relay').value=''}
-    render()
+    render(changed)
   }catch(e){if(id===sequence)await projectUnavailable(e)}
 }
 async function action(params,done){
@@ -187,7 +202,9 @@ async function action(params,done){
   pending=params.action;message('');render();
   try{
     const result=await request('action',params,project);
-    if(sentDraft&&drafts.get(sentDraft)?.trim()===params.body)drafts.delete(sentDraft);
+    const draft=sentDraft&&drafts.get(sentDraft);
+    if(draft&&draft.body.trim()===params.body&&draft.to===(params.to||''))drafts.delete(sentDraft);
+    if(sentDraft&&submissions.get(sentDraft)?.key===params.key)submissions.delete(sentDraft);
     if(activeProject===project&&shownTab!=='library')done?.(result);
   }catch(e){
     if(activeProject!==project||shownTab==='library')toast('项目操作未完成，请在对应项目查看记录。');
@@ -222,7 +239,7 @@ function displayTab(name){
   Gravity.view(name);
   if(data){renderHistory();if(name==='team')renderCards()}
 }
-function render(){
+function render(restore=false){
   if(!data||shownTab==='library'||shownTab==='space')return;
   const team=data.team;
   document.title=team.name+' · HIAI';
@@ -230,11 +247,12 @@ function render(){
   $('teamName').title=team.name;
   $('version').textContent='v'+data.version;
   const phase=pending==='up'?'starting':team.state;
-  $('health').textContent=team.offline?team.offline+' 位离线':statusNames[phase]||phase;
-  $('health').className='tag '+(team.offline?'error':phase==='ready'?'live':['failed','invalid'].includes(phase)?'error':phase==='starting'?'progress':'');
+  const sleepingTeam=phase==='ready'&&team.sleeping>0;
+  $('health').textContent=team.offline?team.offline+' 位离线':sleepingTeam?team.sleeping+' 位休眠':statusNames[phase]||phase;
+  $('health').className='tag '+(team.offline?'error':sleepingTeam?'progress':phase==='ready'?'live':['failed','invalid'].includes(phase)?'error':phase==='starting'?'progress':'');
   if(team.error)message(team.error);
   $('foot').textContent=isReady()?'HIAI '+data.version+' · 文本协作模式':'启动握手将使用本机已登录的模型额度';
-  renderCards();renderChat();renderEvents();renderHistory();controls()
+  renderCards();renderChat(restore);renderEvents();renderHistory();controls()
 }
 function controls(){
   const state=data.team.state, loading=busy();
@@ -253,18 +271,22 @@ function controls(){
   $('replace').disabled=loading||!streamReady;
   $('replace').hidden=current()?.mode!=='managed'||!data.team.can_replace||!['ready','failed'].includes(state);
   $('save').disabled=$('validate').disabled=$('template').disabled=$('writingTemplate').disabled=loading||!streamReady;
-  const can=isReady() && !!current() && current().phase!=='offline' && streamReady;
+  const m=current(),to=$('relay').value,target=to&&members().find(other=>other.role===to);
+  const can=isReady()&&reachable(m)&&streamReady;
+  const blocked=to&&!reachable(target);
   $('input').disabled=!can;$('relay').disabled=!can||loading;
-  $('send').disabled=!can||loading||!$('input').value.trim();
-  $('input').placeholder=!streamReady?'等待连接…':!isReady()?'启动团队后即可对话':current()?.phase==='offline'?'原会话已结束，请重新绑定':$('relay').value?'描述要转交的任务…':'给 '+label(selected)+' 发消息…';
-  $('hint').textContent=$('relay').value?'将依次调用两位成员':'Enter 发送 · Shift + Enter 换行'
+  $('send').disabled=!can||loading||blocked||!$('input').value.trim();
+  $('input').placeholder=!streamReady?'等待连接…':!isReady()?'启动团队后即可对话':!reachable(m)?'原会话暂不可用，请检查绑定':to?'描述要转交的任务…':'给 '+label(selected)+' 发消息…';
+  $('hint').textContent=!streamReady?'工作台已断开':!isReady()?'团队尚未就绪':!can?'请在角色信息中检查原会话':blocked?'转交对象不可用，请重新选择':
+    sleeping(m)||sleeping(target)?wakeHint:to?'将依次调用两位成员':'Enter 发送 · Shift + Enter 换行'
 }
 function renderCards(){
-  const list=members(), ready=list.filter(m=>m.phase==='ready'||m.phase==='verified'||m.phase==='reused').length;
+  const list=members(), asleep=list.filter(sleeping).length;
+  const ready=list.filter(m=>reachable(m)&&!sleeping(m)).length,other=list.length-ready-asleep;
   $('field').classList.toggle('list',mode==='list');
   $('memberCount').textContent=list.length;
   $('readyCount').textContent='已就绪 '+ready;
-  $('idleCount').textContent='未就绪 '+(list.length-ready);
+  $('idleCount').textContent=asleep?'休眠 '+asleep+(other?' · 未就绪 '+other:''):'未就绪 '+other;
   $('scope').textContent=summaryFor(list);
   all('[data-mode]').forEach(e=>{const on=e.dataset.mode===mode;e.classList.toggle('active',on);e.disabled=false;e.setAttribute('aria-pressed',on)});
   if(mode==='graph'){
@@ -274,8 +296,8 @@ function renderCards(){
   Gravity.hideTeam();
   $('cards').innerHTML=list.map((m,i)=>{
     const phase=m.phase||'idle',ok=['ready','verified','reused'].includes(phase),fail=phase==='failed'||phase==='offline';
-    return '<button class="card t'+i%4+(selected===m.role?' selected':'')+'" data-idx="'+i+'" aria-pressed="'+(selected===m.role)+'" title="'+esc(m.error||m.title+' · @'+m.role)+'">'+
-    '<span class="member-state '+(ok?'ok':fail?'fail':'')+'"><em class="'+(ok?'green':fail?'red':phase==='starting'?'pulsing':'')+'"></em>'+esc(m.desktop_pending?'待确认':m.mode==='native'&&ok?planLabel(m):statusNames[phase])+'</span>'+
+    return '<button class="card t'+i%4+(selected===m.role?' selected':'')+'" data-idx="'+i+'" aria-pressed="'+(selected===m.role)+'" title="'+esc(m.error||m.title+' · @'+m.role+(sleeping(m)?' · '+wakeHint:''))+'">'+
+    '<span class="member-state '+(ok?'ok':fail?'fail':'')+'"><em class="'+(ok?'green':fail?'red':phase==='starting'?'pulsing':'')+'"></em>'+esc(memberState(m))+'</span>'+
     avatar(i)+'<span class="member-data"><b>'+esc(m.title)+'</b><small>'+provider(m)+' <span>· @'+esc(m.role)+'</span></small></span></button>'
   }).join('');
   if(!list.length)$('cards').innerHTML='<p class="blank">请编辑 team.toml 修复配置</p>';
@@ -284,29 +306,41 @@ function renderCards(){
 function chooseMember(next,focus=false){
   if(!next||index(next)<0)return;
   if(next!==selected){
-    saveInput();selected=next;$('input').value=drafts.get(draftKey(next))||'';$('relay').value='';
+    saveInput();selected=next;
     renderCards();renderChat(true);controls()
   }
   if(focus&&!$('input').disabled)$('input').focus({preventScroll:true});
   if(matchMedia('(max-width:900px)').matches)$('chat').scrollIntoView({behavior:'auto',block:'start'})
 }
-function renderChat(force=false){
-  const m=current(),i=index(selected),old=$('relay').value;
+function renderChat(restore=false){
+  const draft=restore?drafts.get(draftKey(selected)):null;
+  if(restore)$('input').value=draft?.body||'';
+  const m=current(),i=index(selected),old=restore?draft?.to:$('relay').value;
   $('desktopOrigin').hidden=!m?.desktop_project;
   $('desktopOriginName').textContent=m?.desktop_project?.name||'';
   if(!m){$('messages').textContent='暂无可选角色';$('recipient').textContent='角色会话';$('toAvatar').replaceChildren();$('toMeta').textContent='';return}
   $('toAvatar').innerHTML=avatar(i);
   $('recipient').textContent=m.title;
-  $('toMeta').innerHTML=provider(m)+' · <span class="at">@'+esc(m.role)+'</span> · '+esc(planLabel(m));
+  $('toMeta').innerHTML=provider(m)+' · <span class="at">@'+esc(m.role)+'</span> · '+esc(nativeCaption(m));
+  $('toMeta').title=sleeping(m)?wakeHint:$('toMeta').textContent;
+  if($('profile').open&&$('profileStatus'))$('profileStatus').textContent=nativeCaption(m);
   $('relay').replaceChildren(new Option('直接对话',''));
-  members().filter(other=>other.role!==selected&&other.phase!=='offline').forEach(other=>$('relay').add(new Option('转交给 '+other.title,other.role)));
-  if(old && [...$('relay').options].some(o=>o.value===old))$('relay').value=old;
+  members().filter(other=>other.role!==selected&&reachable(other)).forEach(other=>
+    $('relay').add(new Option('转交给 '+other.title+(sleeping(other)?' · 休眠':''),other.role)));
+  if(old){
+    // A live status change must never silently turn a relay into a direct send.
+    if(![...$('relay').options].some(o=>o.value===old)){
+      const unavailable=new Option('转交给 '+label(old)+' · 不可用',old);
+      unavailable.disabled=true;$('relay').add(unavailable)
+    }
+    $('relay').value=old
+  }
   const list=data.messages.filter(x=>x.to===selected||x.from===selected);
   const box=$('messages'),near=box.scrollHeight-box.clientHeight-box.scrollTop<65,prev=box.scrollTop;
   if(!list.length){
     const explanation=m.desktop_pending?'有未完成的桌面请求，请查看角色信息。':m.phase==='needs_binding'?'请先选择本项目已有的原会话。':m.phase==='pending_desktop'?'启动后会话将归入「'+data.project+'」桌面项目。':m.mode==='native'?'启动后沿用已绑定的原会话。':'启动后将分配独立的 '+provider(m)+' 托管会话。';
     box.innerHTML='<div class="blank">'+avatar(i)+'<h3>'+esc(isReady()?'与'+m.title+'开始对话':m.title)+'</h3><p>'+esc(m.error||m.instructions)+'</p>'+
-        (isReady()&&m.phase!=='offline'?'<button id="intro">'+icon('message')+'让成员介绍职责</button>':'<p>'+esc(explanation)+'</p>')+'</div>';
+        (isReady()&&reachable(m)?'<button id="intro">'+icon('message')+'让成员介绍职责</button>':m.phase==='offline'?'':'<p>'+esc(explanation)+'</p>')+'</div>';
     if($('intro'))$('intro').onclick=()=>{$('input').value='请简要介绍你的职责，以及你需要哪些输入。';$('input').focus();controls()};
   }else {
     box.innerHTML=list.map(x=>{
@@ -319,7 +353,7 @@ function renderChat(force=false){
     }).join('')
   }
   if(list.some(x=>['team_queued','team_running'].includes(x.route)))box.insertAdjacentHTML('beforeend','<div class="busy"><em class="pulsing"></em>正在处理消息…</div>');
-  box.scrollTop=near||force?box.scrollHeight:prev
+  box.scrollTop=near||restore?box.scrollHeight:prev
 }
 function eventRow(item){
   const fail=item.kind.includes('failed'),ok=['verified','reused','ready','answered'].includes(item.kind);
@@ -341,15 +375,19 @@ function renderHistory(){
 function send(){
   if($('send').disabled)return;
   const body=$('input').value.trim(), role=selected, to=$('relay').value;
-  const args={role,body,revision:data.team.revision,key:crypto.randomUUID()};
+  const id=draftKey(role),previous=submissions.get(id);
+  const key=previous?.body===body&&previous.to===to?previous.key:crypto.randomUUID();
+  submissions.set(id,{body,to,key});
+  const args={role,body,revision:data.team.revision,key};
   if(to)Object.assign(args,{action:'relay',to});
   else Object.assign(args,{action:'send'});
   action(args,result=>{
-    if(selected===role && $('input').value.trim()===body)$('input').value='';
-    if(result.native)toast(routeText(result.route));
-    else if(result.duplicate)toast('这条请求已提交，没有重复发送');
+    const same=selected===role&&draftKey(role)===id&&$('relay').value===to&&$('input').value.trim()===body;
+    if(same)$('input').value='';
+    if(result.duplicate)toast('这条请求已提交，没有重复发送');
+    else if(result.native)toast(routeText(result.route));
     else if(to)toast('转交完成，已收到'+label(to)+'的反馈');
-    if(to && selected===role)$('relay').value=''
+    if(to&&same)$('relay').value=''
   })
 }
 $('send').onclick=send;$('input').oninput=controls;$('relay').onchange=controls;
@@ -436,8 +474,7 @@ function startTeam(confirmStart=false){
   const plan=startSummary();
   if(plan.unbound.length||plan.blocked){
     const member=plan.unbound[0]||plan.blocked;
-    saveInput();selected=member.role;$('input').value=drafts.get(draftKey(selected))||'';$('relay').value='';
-    render();
+    saveInput();selected=member.role;render(true);
     if(plan.unbound.length)showBinding();else $('details').click();
     return
   }
@@ -473,7 +510,7 @@ $('desktopOrigin').onclick=()=>$('details').click();
 $('details').onclick=()=>{
   const m=current();if(!m)return;
   $('bindFromProfile').textContent=m.mode==='native'?'更换或解除绑定':'绑定原会话';
-  $('profileBody').innerHTML=avatar(index(m.role))+'<h2>'+esc(m.title)+'</h2><p>'+provider(m)+' · @'+esc(m.role)+' · '+esc(planLabel(m))+'</p><p>'+esc(m.instructions)+'</p><p class="mono">'+esc(m.address||'尚未分配会话')+'</p><p>'+(m.mode==='native'?'绑定时间 · '+esc(stamp(m.bound_ms,true)):'最后验证 · '+esc(stamp(m.verified_ms,true)||'等待启动'))+'</p>';
+  $('profileBody').innerHTML=avatar(index(m.role))+'<h2>'+esc(m.title)+'</h2><p>'+provider(m)+' · @'+esc(m.role)+' · <span id="profileStatus">'+esc(nativeCaption(m))+'</span></p><p>'+esc(m.instructions)+'</p><p class="mono">'+esc(m.address||'尚未分配会话')+'</p><p>'+(m.mode==='native'?'绑定时间 · '+esc(stamp(m.bound_ms,true)):'最后验证 · '+esc(stamp(m.verified_ms,true)||'等待启动'))+'</p>';
   showRecovery(m);
   $('profile').showModal()
 };

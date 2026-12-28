@@ -464,6 +464,99 @@ fn traffic_events_include_an_unselected_project_before_first_catalog_fetch() {
     assert_eq!(next_event(), "update");
 }
 
+#[cfg(windows)]
+#[test]
+fn writer_changes_refresh_the_bound_role_without_replaying_traffic() {
+    let lab = Bench::new(false);
+    let id = lab.create("休眠测试", "development");
+    let root = lab.path("休眠测试");
+    let home = lab.path(".codex");
+    let directory = home.join("thread-writer-locks");
+    fs::create_dir_all(&directory).unwrap();
+    fs::create_dir_all(home.join("sessions")).unwrap();
+    let thread = uuid::Uuid::new_v4().to_string();
+    let turn = uuid::Uuid::new_v4().to_string();
+    let role = format!("codex:{thread}");
+    let rollout = home
+        .join("sessions")
+        .join(format!("rollout-2026-01-01T12-00-00-{thread}.jsonl"));
+    fs::write(&rollout, b"fixture").unwrap();
+    let state = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    state.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,cwd TEXT,archived INTEGER,archived_at INTEGER,
+        rollout_path TEXT,attached_thread_parent_id TEXT,agent_path TEXT,source TEXT,thread_source TEXT,history_mode TEXT);
+        CREATE TABLE thread_spawn_edges(child_thread_id TEXT PRIMARY KEY);").unwrap();
+    state
+        .execute(
+            "INSERT INTO threads VALUES(?,?,0,NULL,?,NULL,NULL,'vscode','user','paginated')",
+            rusqlite::params![thread, root.to_str(), rollout.to_str()],
+        )
+        .unwrap();
+    let run = |args: &[&str], event: Option<&str>| {
+        let mut command = cli(lab.home.path());
+        command
+            .arg("--project")
+            .arg(&root)
+            .args(args)
+            .env("CODEX_APP_RUNTIME_CLI_PATH", home.join("absent/codex.exe"));
+        let mut p = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(name) = event {
+            let payload =
+                json!({"session_id":thread,"cwd":root,"turn_id":turn,"hook_event_name":name});
+            p.stdin
+                .take()
+                .unwrap()
+                .write_all(payload.to_string().as_bytes())
+                .unwrap();
+        }
+        let out = p.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    };
+    fs::write(root.join("team.toml"),"version=1\n[team]\nname='Test'\n[[members]]\nrole='writer'\nharness='codex'\nmode='existing'\ninstructions='offline fixture'\n").unwrap();
+    run(&["install"], None);
+    run(&["hook", "codex"], Some("UserPromptSubmit"));
+    run(&["team", "bind", "@writer", &role], None);
+    run(&["team", "up"], None);
+    run(&["hook", "codex"], Some("SessionEnd"));
+    let catalog = lab.ok("projects", "", Value::Null);
+    assert_eq!(catalog["projects"][0]["sleeping"], 1);
+    assert_eq!(catalog["projects"][0]["offline"], 0);
+    run(
+        &["send", "@writer", "offline local test", "--no-push"],
+        None,
+    );
+    let first = lab.ok("traffic", &id, Value::Null);
+    assert_eq!(first["members"][0]["phase"], "sleeping");
+    assert_eq!(first["messages"].as_array().unwrap().len(), 1);
+    let h = format!(
+        "X-HIAI-After: {}\r\nX-HIAI-Generation: {}\r\n",
+        first["cursor"],
+        first["generation"].as_str().unwrap()
+    );
+    let lock = directory.join(format!("{thread}.lock"));
+    let mut live = event_stream(&lab);
+    let simulated_writer = fs::File::create(&lock).unwrap();
+    simulated_writer.lock().unwrap();
+    assert_eq!(live(), "update");
+    let (status, loaded) = lab.with_headers("traffic", &id, Value::Null, &h);
+    assert_eq!(status, 200);
+    assert_eq!(loaded["members"][0]["phase"], "ready");
+    assert_eq!(loaded["members"][0]["lifecycle"], "present");
+    assert_eq!(loaded["reset"], false);
+    assert_eq!(loaded["messages"], json!([]));
+    let mut closed = event_stream(&lab);
+    drop(simulated_writer);
+    fs::remove_file(lock).unwrap();
+    assert_eq!(closed(), "update");
+    let final_state = lab.ok("state", &id, Value::Null);
+    assert_eq!(final_state["team"]["members"][0]["phase"], "sleeping");
+    assert_eq!(final_state["team"]["members"][0]["address"], role);
+}
+
 #[test]
 fn traffic_cli_native_peer_edges_wake_other_tabs_before_receipt_and_reply() {
     // Synthetic, local-only members. No team up, account, launcher, or model.

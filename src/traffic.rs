@@ -51,6 +51,12 @@ fn route(s: &str) -> &'static str {
         "codex_queued",
         "steering",
         "codex_steered",
+        "waking",
+        "wake_pending",
+        "wake_queued",
+        "wake_deferred",
+        "codex_resumed",
+        "wake_attention",
         "push_failed",
         "delivery_unknown",
         "team_queued",
@@ -212,6 +218,7 @@ fn page(db: &Store, project: &str, headers: &HeaderMap) -> Result<Value> {
             matches!(
                 phase,
                 "offline"
+                    | "sleeping"
                     | "ready"
                     | "bound"
                     | "needs_binding"
@@ -224,19 +231,33 @@ fn page(db: &Store, project: &str, headers: &HeaderMap) -> Result<Value> {
             ),
             "unknown phase"
         );
-        members
-            .push(json!({"role":role,"title":title,"harness":harness,"phase":phase,"mode":mode}));
+        let mut member =
+            json!({"role":role,"title":title,"harness":harness,"phase":phase,"mode":mode});
+        if mode == "native"
+            && let Some(life @ ("active" | "idle" | "present" | "ended" | "sleeping")) =
+                m["lifecycle"].as_str()
+        {
+            member["lifecycle"] = json!(life);
+        }
+        members.push(member);
+        // A sleeping member retains its address and cut-off. A wake must not
+        // invalidate the traffic cursor or replay historical animation.
+        let topology_phase = if phase == "sleeping" && mode == "native" {
+            "ready"
+        } else {
+            phase
+        };
         (
             role,
             title,
             harness,
             mode,
-            phase,
+            topology_phase,
             m["address"].as_str(),
             m["binding_token"].as_str(),
         )
             .hash(&mut generation);
-        if state != "ready" || phase != "ready" {
+        if state != "ready" || topology_phase != "ready" {
             continue;
         }
         let addr = m["address"].as_str().context("missing peer")?;

@@ -6,10 +6,11 @@ let projectMode='create',formBusy=false;
 const rows=()=>catalog?.projects||[];
 const rowFor=id=>rows().find(x=>x.id===id);
 const enabled=p=>p&&p.state!=='unavailable';
-const phaseLabel=p=>p.busy?'操作中':({empty:'未配置',unavailable:'不可用',invalid:'配置异常',draft:'待启动',stopped:'已停用',ready:'已就绪',changed:'待同步',failed:'启动失败',starting:'握手中'})[p.state]||'待检查';
+const phaseLabel=p=>p.busy?'操作中':p.state==='ready'&&p.offline?p.offline+' 位离线':p.state==='ready'&&p.sleeping?p.sleeping+' 位休眠':
+  ({empty:'未配置',unavailable:'不可用',invalid:'配置异常',draft:'待启动',stopped:'已停用',ready:'已就绪',changed:'待同步',failed:'启动失败',starting:'握手中'})[p.state]||'待检查';
 const routeLabel=s=>({global:'全局钩子',project:'项目钩子',none:'未接入'})[s]||'待检查';
 const folderIcon=p=>'<span class="folder-art '+(p.state==='ready'?'aqua':p.state==='unavailable'||p.state==='invalid'?'coral':p.state==='empty'?'slate':'purple')+'">'+icon('folder')+'</span>';
-const stateTag=p=>'<span class="tag project-phase '+(p.busy?'progress':p.state==='ready'?'live':['unavailable','invalid','failed'].includes(p.state)?'error':['draft','changed'].includes(p.state)?'progress':'')+'"><em></em>'+esc(phaseLabel(p))+'</span>';
+const stateTag=p=>'<span class="tag project-phase '+(p.busy?'progress':p.state==='ready'?(p.offline?'error':p.sleeping?'progress':'live'):['unavailable','invalid','failed'].includes(p.state)?'error':['draft','changed'].includes(p.state)?'progress':'')+'"><em></em>'+esc(phaseLabel(p))+'</span>';
 const configured=p=>enabled(p)&&p.state!=='empty';
 const pathName=p=>p?.path||'';
 const avatarGroup=p=>p.members?'<span class="mini-stack" aria-hidden="true">'+Array.from({length:Math.min(3,p.members)},(_,i)=>avatar(i)).join('')+'</span><span>'+p.members+' 人</span>':'<span class="absent">—</span>';
@@ -40,7 +41,10 @@ async function loadLibrary(){
   }catch(e){if(n===listing)message(e.message)}
 }
 function saveInput(){
-  if(activeProject&&data&&selected)drafts.set(draftKey(selected),$('input').value)
+  if(!activeProject||!data||!selected)return;
+  const id=draftKey(selected),body=$('input').value;
+  if(body||$('relay').value)drafts.set(id,{body,to:$('relay').value});
+  else drafts.delete(id)
 }
 function resetProject(){
   saveInput();++sequence;
@@ -67,9 +71,8 @@ async function openProject(id,tab='team',step='',role=''){
     if(ticket!==opening||result.project_id!==id)return;
     resetProject();activeProject=highlight=id;pending=inFlight.get(id)||'';data=result;
     selected=members().find(m=>m.role===role)?.role||members()[0]?.role;mode='graph';
-    $('input').value=drafts.get(draftKey(selected))||'';
     all('nav [data-tab]').forEach(el=>el.disabled=false);
-    displayTab(tab);setFilter('messages');render();window.scrollTo(0,0);
+    displayTab(tab);setFilter('messages');render(true);window.scrollTo(0,0);
     if(role&&selected===role)chooseMember(role,true);
     if(step==='edit')$('edit').click();
     if(step==='bind')showBinding();
@@ -92,7 +95,7 @@ function renderLibrary(){
   const valid=projects.filter(enabled), registered=valid.filter(p=>p.registered).length;
   const total=valid.filter(p=>p.state==='ready').length;
   $('version').textContent='v'+catalog.version;
-  $('projectStats').innerHTML='<span><b>'+registered+'</b> 已登记</span><span><b>'+valid.filter(configured).length+'</b> 已配置团队</span><span><em class="green"></em><b>'+total+'</b> 已就绪</span>';
+  $('projectStats').innerHTML='<span><b>'+registered+'</b> 已登记</span><span><b>'+valid.filter(configured).length+'</b> 已配置团队</span><span><em class="green"></em><b>'+total+'</b> 已启动</span>';
   const warnings=[];
   if(!catalog.global_installed)warnings.push('尚未安装全局钩子。托管团队可独立工作。');
   if(catalog.invalid)warnings.push(catalog.invalid+' 条登记格式异常，已跳过。');
@@ -129,7 +132,8 @@ function renderInspector(p){
     '<div class="team-summary"><div class="summary-heading"><span>协作团队</span>'+stateTag(p)+'</div>'+
     (configured(p)?'<strong>'+esc(p.team_name||'请检查 team.toml')+'</strong><div class="host-members">'+
     (p.codex?'<span><em></em>Codex × '+p.codex+'</span>':'')+(p.agy?'<span><em></em>AGY × '+p.agy+'</span>':'')+'</div>'+
-    (p.native_count?'<p>'+p.native_count+' 个原会话 · '+(p.members-p.native_count)+' 个托管角色'+(p.offline?' · '+p.offline+' 个原会话离线':'')+'</p>':''):
+    (p.native_count?'<p>'+p.native_count+' 个原会话 · '+(p.members-p.native_count)+' 个托管角色</p>'+
+       (p.state==='ready'&&(p.sleeping||p.offline)?'<p>已就绪 '+p.ready+' · 休眠 '+(p.sleeping||0)+' · 离线 '+(p.offline||0)+'</p>':''):''):
     '<strong>尚未配置团队</strong><p>编辑角色和职责，或使用默认的研发团队。</p>')+
     '</div><div class="inspector-main">'+button('enter','进入协作台','arrow','action primary enter',off)+
     '<div>'+button('edit','团队配置','settings','action',off||p.busy)+
@@ -155,11 +159,10 @@ async function diagnosis(p){
     const result=await request('details',undefined,p.id);
     if(!dlg.open||dlg.dataset.id!==result.id)return;
     const info=result.doctor,peers=result.sessions;
-    const lifecycle={present:'已登记',ended:'已结束',known:'已知',waiting:'等待中',active:'活动中',idle:'空闲',busy:'忙碌'};
     $('diagnosis').innerHTML='<h2>'+esc(p.name)+'</h2><p>'+esc(info.project)+'</p>'+
       '<div class="diag-grid">'+[['项目登记',info.project_authorized?'已授权':'仅当前目录'],['收件箱',info.initialized?'已初始化':'未初始化'],['Codex',routeLabel(info.codex_route)],['AGY',routeLabel(info.agy_route)]].map(([a,b])=>'<div><span>'+a+'</span><b>'+esc(b)+'</b></div>').join('')+
       '</div><h2>原生会话 <span class="count">'+peers.length+'</span></h2><p>仅显示本项目登记过的外部会话。状态来自最近记录，实际在线情况和钩子信任请在宿主中确认。</p>'+
-      peers.map((peer,i)=>'<div class="diag-peer"><div><b>'+esc(lifecycle[peer.lifecycle]||peer.lifecycle)+'</b><span>'+esc(stamp(peer.touched_ms,true))+' · '+Number(peer.unread)+' 未读</span>'+
+      peers.map((peer,i)=>'<div class="diag-peer"><div><b>'+esc(sessionState(peer))+'</b><span>'+esc(stamp(peer.touched_ms,true))+' · '+Number(peer.unread)+' 未读</span>'+
         (peer.role?'<span class="at">@'+esc(peer.role)+'</span>':'')+
         (peer.eligible||peer.role?'<button data-assign-peer="'+i+'" class="link">'+(peer.role?'管理绑定':'分配角色')+'</button>':'')+
         '</div><code>'+esc(peer.address)+'</code><button data-peer="'+i+'" class="icon" title="复制地址" aria-label="复制地址">'+icon('copy')+'</button></div>').join('');

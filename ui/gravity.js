@@ -221,7 +221,8 @@ const Gravity=(()=>{
     else {b.dataset.projectId=t.id;b.dataset.cloudRole=m.role}
     b.classList.toggle('quiet',!ready(m.phase));
     b.classList.toggle('primary-star',m.lead);
-    const state=statusNames[m.phase]||m.phase||'待启动';
+    const member=(detail?members():streams.get(t.id)?.members)?.find(peer=>peer.role===m.role);
+    const state=memberState(member||m)+(sleeping(member)?' · '+wakeHint:'');
     b.title=t.name+' · '+m.title+' @'+m.role+' · '+state;
     descriptions.set(b,b.title);
     b.setAttribute('aria-label',m.title+' @'+m.role+' · '+t.name+' · '+state);
@@ -299,8 +300,8 @@ const Gravity=(()=>{
        index:slot(activeProject),pal:shades(activeProject),alpha:1}]:
        directory.slice(page*pageSize,(page+1)*pageSize);
     const n=edit.length;
-    const sig=JSON.stringify([w,h,available,collectionWarning,detail?1:zoom,page,edit.map(p=>[p.id,p.name,p.alpha,p.project?.state,
-      streams.get(p.id)?.generation,streams.get(p.id)?.cursor,p.members.map(m=>[m.role,m.title,m.phase])])]);
+    const sig=JSON.stringify([w,h,available,collectionWarning,detail?1:zoom,page,edit.map(p=>[p.id,p.name,p.alpha,p.project?.state,p.project?.sleeping,p.project?.offline,
+      streams.get(p.id)?.generation,streams.get(p.id)?.cursor,p.members.map(m=>[m.role,m.title,m.phase,m.mode,m.lifecycle])])]);
     if(detail){
       if(!force&&teamKey===sig&&nodeLayer.querySelector('[data-idx]')){
         nodeLayer.querySelectorAll('[data-idx]').forEach(b=>b.setAttribute('aria-pressed',edit[0].members[Number(b.dataset.idx)]?.role===selected));

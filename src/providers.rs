@@ -185,6 +185,7 @@ pub(crate) fn clear_origin(cmd: &mut Command) {
     for key in [
         "HIAI_MANAGED_SESSION",
         "HIAI_DESKTOP_CREATOR",
+        "HIAI_CODEX_WAKE_ID",
         "CODEX_THREAD_ID",
         "CODEX_SESSION_ID",
         "CODEX_TOOL_CALL_ID",

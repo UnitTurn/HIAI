@@ -107,7 +107,10 @@ function drawOptions(){
         const item=new Option(hint+p.address+' · '+stamp(p.touched_ms,true),p.address);
         item.disabled=!!other;select.add(item)
       }
-      if(m.address&&!matches.some(x=>x.address===m.address))select.add(new Option('当前绑定 · '+m.address,m.address));
+      if(m.address&&!matches.some(x=>x.address===m.address)){
+        const bound=editorPlan.sessions.find(p=>p.address===m.address);
+        select.add(new Option('当前绑定 · '+(bound?sessionState(bound)+' · ':'')+m.address,m.address))
+      }
       select.value=m.address||'';select.disabled=editorPlan.loading;
       select.onchange=()=>{m.address=select.value;markDraft();drawOptions()};
       el.querySelector('small').textContent=editorPlan.error||(m.address?'保留原会话上下文与权限，地址只存本机。':'若暂不选地址，启动前需完成绑定。')

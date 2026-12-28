@@ -51,10 +51,36 @@ struct Panel {
 struct Directories {
     watcher: RecommendedWatcher,
     active: HashSet<PathBuf>,
+    writers: Option<Arc<Mutex<HashSet<Uuid>>>>,
 }
 
 impl Directories {
-    fn sync(&mut self, paths: HashSet<PathBuf>) -> usize {
+    fn sync(&mut self, mut paths: HashSet<PathBuf>) -> usize {
+        // Watch only the existing host lock directory. A change is a hint
+        // to refresh, never proof that the thread belongs to this project.
+        if let Some(writers) = &self.writers
+            && let Some(dir) = crate::codex_presence::writer_directory()
+        {
+            let mut ids = HashSet::new();
+            for path in paths.iter().filter(|p| p.ends_with(".hiai")) {
+                if let Some(root) = path.parent()
+                    && let Ok(db) = Store::inspect(root)
+                    && let Ok(pins) = crate::native_roles::pins(&db.conn)
+                {
+                    ids.extend(
+                        pins.into_iter()
+                            .filter(|p| p.peer.host == crate::identity::Host::Codex)
+                            .map(|p| p.peer.id),
+                    );
+                }
+            }
+            if !ids.is_empty() {
+                paths.insert(dir);
+            }
+            if let Ok(mut previous) = writers.lock() {
+                *previous = ids;
+            }
+        }
         for old in self.active.difference(&paths) {
             let _ = self.watcher.unwatch(old);
         }
@@ -392,7 +418,8 @@ fn execute(root: &Path, action: Action) -> Result<Value> {
             let value = cli::send(&mut db, who, dest, msg, None, wait, None)?;
             if native {
                 return Ok(
-                    json!({"id":value["id"],"native":true,"route":value["route"],"warning":value["warning"]}),
+                    json!({"id":value["id"],"native":true,"duplicate":value["duplicate"],
+                        "route":value["route"],"warning":value["warning"]}),
                 );
             }
             ensure!(
@@ -795,12 +822,25 @@ fn serve_local(
     let library = Arc::new(Library::new(root)?);
     let (events, _) = watch::channel(false);
     let tx = events.clone();
+    let writers = (!board_only).then(|| Arc::new(Mutex::new(HashSet::<Uuid>::new())));
+    let subscribed = writers.clone();
     let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         if event.is_ok_and(|e| {
             !matches!(e.kind, notify::EventKind::Access(_))
                 && e.paths.iter().any(|p| {
                     p.ends_with("team.pulse")
                         || p.ends_with("traffic.pulse")
+                        || (p.extension().is_some_and(|s| s == "lock")
+                            && p.parent()
+                                .is_some_and(|d| d.ends_with("thread-writer-locks"))
+                            && p.file_stem()
+                                .and_then(|s| s.to_str())
+                                .and_then(|s| Uuid::parse_str(s).ok())
+                                .is_some_and(|id| {
+                                    subscribed.as_ref().is_some_and(|l| {
+                                        l.lock().is_ok_and(|set| set.contains(&id))
+                                    })
+                                }))
                         || p.ends_with("team.toml")
                         || p.ends_with("global-id")
                         || p.ends_with(".hiai-user/projects")
@@ -816,6 +856,7 @@ fn serve_local(
     let mut directories = Directories {
         watcher,
         active: HashSet::new(),
+        writers,
     };
     directories.sync(library.watch_paths()?);
     if board_only && directories.active.is_empty() {

@@ -60,17 +60,71 @@ pub fn pins(conn: &Connection) -> Result<Vec<Pin>> {
 // A real hook/CLI registration in this project is required. A remembered
 // managed ID is never eligible, even if an old hook rewrote peers.source.
 pub fn validate_peer(conn: &Connection, member: &Member, peer: Peer) -> Result<()> {
+    validate_registration(conn, member, peer, false)
+}
+
+fn validate_new(
+    root: &std::path::Path,
+    conn: &Connection,
+    member: &Member,
+    peer: Peer,
+) -> Result<()> {
+    validate_peer(conn, member, peer)?;
+    let observed = crate::codex_status::observe(root, conn, peer)?;
+    ensure!(
+        !matches!(
+            observed,
+            crate::codex_status::Observation::Sleeping | crate::codex_status::Observation::Invalid
+        ),
+        "新绑定需要可用的原会话，请先在所属项目中打开它"
+    );
+    Ok(())
+}
+
+/// Only an existing, unchanged pin may survive a native unload. A newly
+/// assigned address still has to satisfy the original live binding check.
+pub(crate) fn validate_bound(
+    root: &std::path::Path,
+    conn: &Connection,
+    member: &Member,
+    peer: Peer,
+) -> Result<()> {
+    let state = crate::codex_status::observe(root, conn, peer)?;
+    validate_observed(conn, member, peer, state)
+}
+
+pub(crate) fn validate_observed(
+    conn: &Connection,
+    member: &Member,
+    peer: Peer,
+    state: crate::codex_status::Observation,
+) -> Result<()> {
+    ensure!(
+        state != crate::codex_status::Observation::Invalid,
+        "原线程不存在、已归档或与本项目不符"
+    );
+    validate_registration(conn, member, peer, state.recoverable())
+}
+
+fn validate_registration(
+    conn: &Connection,
+    member: &Member,
+    peer: Peer,
+    recoverable: bool,
+) -> Result<()> {
     ensure!(
         peer.host != Host::Operator && compatible(member, peer),
         "角色和原会话的宿主不匹配"
     );
     let ok:bool=conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM peers p WHERE p.address=? AND p.host=? AND p.source IN ('hook','cli')
-         AND p.lifecycle IN ('present','active','idle')
+         AND (p.lifecycle IN ('present','active','idle') OR
+            (?3 AND p.host='codex' AND p.source='hook' AND p.lifecycle='ended' AND
+              EXISTS(SELECT 1 FROM hiai_native_roles n WHERE n.role=?4 AND n.address=p.address)))
          AND NOT EXISTS(SELECT 1 FROM hiai_team_owned o WHERE o.address=p.address)
          AND NOT EXISTS(SELECT 1 FROM hiai_team_bindings b WHERE b.address=p.address)
          AND NOT EXISTS(SELECT 1 FROM hiai_team_steps s WHERE s.peer=p.address))",
-        params![peer.to_string(),peer.host.as_str()],|r|r.get(0))?;
+        params![peer.to_string(),peer.host.as_str(),recoverable,member.role],|r|r.get(0))?;
     ensure!(
         ok,
         "只能绑定本项目已登记、尚未结束的原会话，不能选用托管成员"
@@ -109,7 +163,7 @@ pub fn sessions(db: &Store) -> Result<Vec<Value>> {
     let pins = pins(&db.conn)?;
     let current = crate::identity::detect(None).ok().flatten();
     let mut out = Vec::new();
-    for s in db.sessions()? {
+    for s in crate::codex_status::sessions(db)? {
         if !matches!(s.source.as_str(), "hook" | "cli") {
             continue;
         }
@@ -124,10 +178,11 @@ pub fn sessions(db: &Store) -> Result<Vec<Value>> {
         row["role"] = json!(binding.map(|p| p.role.as_str()));
         row["host"] = json!(peer.host.as_str());
         row["current"] = json!(Some(peer) == current);
-        row["eligible"] = json!(matches!(
-            s.lifecycle.as_str(),
-            "active" | "idle" | "present"
-        ));
+        row["sleeping"] = json!(s.lifecycle == "sleeping");
+        row["eligible"] = json!(
+            matches!(s.lifecycle.as_str(), "active" | "idle" | "present")
+                && db.state(peer)?.as_deref() != Some("ended")
+        );
         out.push(row);
     }
     Ok(out)
@@ -203,7 +258,11 @@ pub fn save_plan(
             .transpose()?;
         if let Some(peer) = target {
             let m = member.context("不能绑定不存在的角色")?;
-            validate_peer(&tx, m, peer)?;
+            if previous.is_some_and(|p| p.peer == peer) {
+                validate_bound(root, &tx, m, peer)?;
+            } else {
+                validate_new(root, &tx, m, peer)?;
+            }
         } else {
             ensure!(previous.is_some(), "角色 {role} 没有可解除的绑定");
         }
@@ -332,7 +391,11 @@ pub fn change(
     )?;
     let detail;
     if let Some(peer) = target {
-        validate_peer(&tx, member, peer)?;
+        if old.is_some_and(|p| p.peer == peer) {
+            validate_bound(&db.root, &tx, member, peer)?;
+        } else {
+            validate_new(&db.root, &tx, member, peer)?;
+        }
         ensure!(
             all.iter().all(|p| p.peer != peer || p.role == member.role),
             "这个原会话已分配给其他角色，请先解除原绑定"

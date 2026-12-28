@@ -215,7 +215,7 @@ fn requests_for_native_roles_never_publish_unpinned_managed_peers() -> Result<()
         let spec =
             registry::parse(&PAIR.replacen("harness=", &format!("mode=\"{mode}\"\nharness="), 1))?;
         assert!(
-            registry::publish_with(&db.conn, &spec, &verified, |_| panic!(
+            registry::publish_with(&db.conn, Some(&db.root), &spec, &verified, |_| panic!(
                 "invalid plan reached publish"
             ))
             .is_err()

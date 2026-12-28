@@ -2,9 +2,12 @@ mod agy;
 mod agy_origin;
 mod agy_projects;
 mod cli;
+mod codex_presence;
 mod codex_sidebar;
+mod codex_status;
 mod codex_steer;
 mod codex_turn;
+mod codex_wake;
 mod delivery;
 mod desktop;
 mod desktop_project;
@@ -25,6 +28,7 @@ mod team_registry;
 #[cfg(test)]
 mod team_tests;
 mod transport;
+mod wake;
 mod web;
 
 use clap::Parser;

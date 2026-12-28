@@ -227,6 +227,12 @@ pub(crate) fn boundary(
         } else {
             let key = prior.as_ref().map_or(id, |t| t.id.as_str());
             retire(&tx, peer, key)?;
+            crate::wake::closed(
+                &tx,
+                peer,
+                event,
+                std::env::var("HIAI_CODEX_WAKE_ID").ok().as_deref(),
+            )?;
             Store::register_in(
                 &tx,
                 peer,
