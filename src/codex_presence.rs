@@ -49,6 +49,7 @@ pub(crate) fn inspect_many(root: &Path, peers: &[Peer]) -> Vec<Presence> {
 }
 
 const STATE: &str = "state_5.sqlite";
+const DESKTOP: &str = ".codex-global-state.sqlite";
 const QUEUE: &str = "queue_1.sqlite";
 
 fn sidecar(base: &Path, name: &str, suffix: &str) -> Result<bool> {
@@ -151,21 +152,150 @@ fn inspect_at(base: &Path, root: &Path, peers: &[Peer]) -> Result<Vec<Presence>>
     read_index(base, STATE, |conn| read_threads(conn, base, &root, peers))
 }
 
-/// Return only the exact desktop rollout attested by the local index.
-/// This path lookup never opens the rollout or enumerates session folders.
-pub(crate) fn meter_path(root: &Path, peer: Peer) -> Result<PathBuf> {
-    meter_at(&home().context("missing local Codex home")?, root, peer)
+/// Index evidence only. An ancestor is NEVER a grant. The meter must still
+/// verify the user's exact assignment and file before opening a data stream.
+/// Transport, wake and routing continue to use check() with exact cwd.
+pub(crate) struct MeterSource {
+    pub file: PathBuf,
+    pub ancestor: Option<PathBuf>,
+    pub origin: String,
+    pub base: PathBuf,
 }
 
+/// Use the same read-only WAL/immutable handling as the thread index. Do
+/// not call the sidebar migration adapter, which may initialize sidecars.
+pub(crate) fn meter_settings<T>(
+    base: &Path,
+    read: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    ensure!(home().as_deref() == Some(base), "Codex home changed");
+    meter_read(base, DESKTOP, read)
+}
+
+fn meter_read<T>(
+    base: &Path,
+    name: &str,
+    read: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    unique_file(&base.join(name))?;
+    for suffix in ["-wal", "-shm"] {
+        if sidecar(base, name, suffix)? {
+            unique_file(&base.join(format!("{name}{suffix}")))?;
+        }
+    }
+    read_index(base, name, read)
+}
+
+/// Check link count on an attributes-only handle. No data access requested.
+pub(crate) fn unique_file(path: &Path) -> Result<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+        };
+        let file = fs::File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the borrowed metadata handle and output live through the call.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        ensure!(
+            ok != 0
+                && info.nNumberOfLinks == 1
+                && info.dwFileAttributes
+                    & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                    == 0,
+            "unsupported Codex file"
+        );
+        Ok(format!(
+            "{}-{}-{}",
+            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+        ))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = path.symlink_metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.nlink() == 1,
+            "unsupported Codex file"
+        );
+        Ok(format!("{}-{}", metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(any(windows, unix)))]
+    anyhow::bail!("unsupported file identity")
+}
+
+pub(crate) fn meter_watch_dir() -> Option<PathBuf> {
+    home()
+}
+
+pub(crate) fn meter_index_event(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        [STATE, DESKTOP].iter().any(|key| {
+            n.strip_prefix(key)
+                .is_some_and(|s| matches!(s, "" | "-wal" | "-journal"))
+        })
+    })
+}
+
+pub(crate) fn meter_source(root: &Path, peer: Peer) -> Result<MeterSource> {
+    meter_source_at(&home().context("missing local Codex home")?, root, peer)
+}
+
+#[cfg(test)]
 fn meter_at(base: &Path, root: &Path, peer: Peer) -> Result<PathBuf> {
+    let indexed = meter_source_at(base, root, peer)?;
+    ensure!(indexed.ancestor.is_none(), "no exact project");
+    Ok(indexed.file)
+}
+
+fn meter_source_at(base: &Path, root: &Path, peer: Peer) -> Result<MeterSource> {
     ensure!(
         peer.host == Host::Codex && !peer.id.is_nil(),
         "invalid Codex peer"
     );
     let root = local_root(root).context("invalid local project")?;
-    read_index(base, STATE, |conn| {
+    meter_read(base, STATE, |conn| {
         let mut stmt = thread_statement(conn)?;
-        check(&mut stmt, base, &root, peer, true)?.context("no verified desktop rollout")
+        let id = peer.id.to_string();
+        let (cwd, file, origin) = stmt.query_row(rusqlite::params![id, true], |row| {
+            if row.get::<_, bool>(1)? || row.get::<_, bool>(2)? || !row.get::<_, bool>(3)? {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+        // Compare only against the already validated project and its real
+        // directory components. Never traverse a path supplied by the index.
+        let matched = root
+            .ancestors()
+            .find(|dir| matches_root(dir, Path::new(&cwd)))
+            .context("unrelated desktop project")?;
+        let ancestor = if matched == root {
+            None
+        } else {
+            ensure!(
+                matched.parent().is_some()
+                    && matches!(origin.as_str(), "user" | "agent_created_thread"),
+                "not an existing desktop thread"
+            );
+            Some(matched.to_owned())
+        };
+        let file =
+            rollout_path(base, &id, Path::new(&file))?.context("no verified desktop rollout")?;
+        Ok(MeterSource {
+            file,
+            ancestor,
+            origin,
+            base: base.to_owned(),
+        })
     })
 }
 
@@ -214,7 +344,7 @@ fn thread_statement(conn: &Connection) -> Result<Statement<'_>> {
           source IN ('vscode','cli') AND (NOT ?2 OR source COLLATE BINARY='vscode')
           AND history_mode='paginated' AND
           coalesce(thread_source,'') IN ('user','agent_created_thread','hiai.desktop'),
-          coalesce(rollout_path,'')
+          coalesce(rollout_path,''), thread_source
          FROM threads WHERE id=?1 COLLATE BINARY",
     )?)
 }
@@ -470,6 +600,36 @@ mod tests {
             [p.id.to_string()],
         )?;
         assert!(locate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn meter_candidate_needs_a_real_ancestor_and_cannot_authorize_a_wake() -> Result<()> {
+        let lab = Lab::new()?;
+        let p = peer();
+        lab.add(p)?;
+        let project = lab.root.join("subject");
+        fs::create_dir(&project)?;
+        let candidate = || meter_source_at(&lab.home, &project, p);
+        assert_eq!(candidate()?.ancestor, Some(lab.root.canonicalize()?));
+        assert_eq!(inspect_at(&lab.home, &project, &[p])?, [Presence::Invalid]);
+        let sibling = lab.root.join("sub");
+        fs::create_dir(&sibling)?;
+        for wrong in [
+            sibling,
+            project.join("nested"),
+            PathBuf::from(format!("{}/subject/..", display(&lab.root)?)),
+            PathBuf::from("//invalid/share"),
+        ] {
+            lab.db
+                .execute("UPDATE threads SET cwd=?", [wrong.to_str()])?;
+            assert!(candidate().is_err());
+        }
+        lab.db.execute(
+            "UPDATE threads SET cwd=?, attached_thread_parent_id=?",
+            params![lab.root.to_str(), Uuid::new_v4().to_string()],
+        )?;
+        assert!(candidate().is_err());
         Ok(())
     }
 

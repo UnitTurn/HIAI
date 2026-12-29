@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="/gravity.css">
   <link rel="stylesheet" href="/comms.css">
   <link rel="stylesheet" href="/usage.css">
+  <link rel="stylesheet" href="/workload.css">
   <script defer src="/particles.js"></script>
   <script defer src="/relations.js"></script>
   <script defer src="/app.js"></script>
@@ -19,6 +20,7 @@
   <script defer src="/sessions.js"></script>
   <script defer src="/gravity.js"></script>
   <script defer src="/usage.js"></script>
+  <script defer src="/workload.js"></script>
   <script defer src="/comms.js"></script>
   <script defer src="/projects.js"></script>
 </head>
@@ -30,7 +32,7 @@
           <ellipse rx="18" ry="6"/><ellipse rx="18" ry="6" transform="rotate(60)"/><ellipse rx="18" ry="6" transform="rotate(120)"/>
         </g><circle r="3.2" fill="currentColor"/><circle cx="14.5" cy="-10" r="2.3" fill="#fff"/>
       </svg>
-      <b>HIAI</b><span id="version">v0.8.4</span>
+      <b>HIAI</b><span id="version">v0.8.5</span>
     </div>
     <nav aria-label="工作区">
       <button data-tab="space" class="active" aria-pressed="true"><i data-icon="orbit"></i>引力场</button>
@@ -213,6 +215,7 @@
       <div class="report-tabs" role="tablist" aria-label="统计类别">
         <button id="statsTab" role="tab" aria-selected="true" aria-controls="statsPanel"><i data-icon="chart"></i>通信统计</button>
         <button id="usageTab" role="tab" aria-selected="false" aria-controls="usagePanel" tabindex="-1"><i data-icon="monitor"></i>桌面用量</button>
+        <button id="workloadTab" role="tab" aria-selected="false" aria-controls="workloadPanel" tabindex="-1"><i data-icon="network"></i>角色参与</button>
       </div>
       <select id="statsProject" aria-label="统计项目"></select>
       <button id="statsRefresh" class="icon" title="刷新统计" aria-label="刷新统计"><i data-icon="retry"></i></button>
@@ -222,8 +225,7 @@
       <div id="statsFeedback" role="status"></div>
       <div id="statsReport"></div>
     </div>
-    <div id="usagePanel" role="tabpanel" aria-labelledby="usageTab" hidden>
-      <div class="usage-tools">
+      <div class="usage-tools" id="usageTools" hidden>
         <div class="usage-switch" id="usageRange" role="group" aria-label="用量时段">
           <label><input type="radio" name="usageHours" value="24">近 24 小时</label>
           <label><input type="radio" name="usageHours" value="168" checked>近 7 天</label>
@@ -233,6 +235,7 @@
         <div id="usageFeedback" role="status"></div>
         <button id="usageRetry" class="link" hidden><i data-icon="retry"></i>重新读取</button>
       </div>
+    <div id="usagePanel" role="tabpanel" aria-labelledby="usageTab" hidden>
       <p class="usage-scope">仅统计本项目当前桌面原会话自绑定后的用量。调用和轮次包含用户主动操作，无法单独归因于 HIAI 通信。</p>
       <div id="usageReport">
         <div id="usageOverview"></div>
@@ -254,6 +257,27 @@
         </div>
       </div>
       <p class="stats-note">Codex 按独立响应 ID 计次，AGY 按已完成的模型步骤计次。输入不含缓存，推理已计入输出。费用按参考费率和已计价调用估算，各单位分列，不代表订阅实际扣费。</p>
+    </div>
+    <div id="workloadPanel" role="tabpanel" aria-labelledby="workloadTab" hidden>
+      <div class="work-controls">
+        <div class="usage-switch" id="workScope" role="group" aria-label="参与统计起点">
+          <label><input type="radio" name="workStart" value="window" checked>各自绑定后</label>
+          <label><input type="radio" name="workStart" value="common">全员绑定后</label>
+        </div>
+        <button id="workCompare" class="action" aria-controls="workComparison" aria-expanded="false" title="一次性读取已登记的就绪项目"><i data-icon="list"></i><span>比较项目</span></button>
+      </div>
+      <p id="workPeriod"></p>
+      <div id="workReport"></div>
+      <section id="workComparison" aria-label="项目比较" hidden>
+        <p id="workProgress" role="status"></p>
+        <div id="workProjects"></div>
+      </section>
+      <details class="work-guide">
+        <summary>统计口径与覆盖说明</summary>
+        <p>仅统计本项目当前绑定的桌面原会话。多根项目的绑定原会话包括绑定后在其他目录中的活动。活动量包含用户主动操作，不用于衡量绩效或工时。</p>
+        <p>Codex 按独立响应、AGY 按已完成的模型步骤计次。仅展示有记录的轮次。活跃小时段按有计量记录的不同 UTC 小时段去重。缓存输入单列，推理已计入输出。</p>
+        <p>协作消息限当前角色之间符合绑定时间和消息序号条件的 HIAI 通信。宿主直接派工不计入 HIAI 通信。收发量含回复和静默消息，发起仅计非静默且非回复的消息。横向协作指没有 @lead 参与的消息。缺失数据保留为未知。</p>
+      </details>
     </div>
   </dialog>
   <dialog id="projectDialog">

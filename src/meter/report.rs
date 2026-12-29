@@ -4,6 +4,7 @@ use super::{
     Host, MAX_SAFE, Member, Result,
     ledger::{Loaded, Row},
     prices::{Rates, Unit},
+    workload::{self, Communication, Span},
 };
 use anyhow::ensure;
 use serde_json::{Value, json};
@@ -119,20 +120,74 @@ impl Total {
     }
 }
 
+// Keep only counters and distinct bucket/turn keys while folding one
+// member's ledger rows. Both views share the same host normalization.
+#[derive(Default)]
+struct Measurements<'a> {
+    counts: Total,
+    turns: HashSet<&'a [u8]>,
+    hours: HashSet<i64>,
+    first: Option<i64>,
+    last: Option<i64>,
+}
+
+impl<'a> Measurements<'a> {
+    fn record(&mut self, host: Host, row: &'a Row, rates: &Rates) -> Result<()> {
+        self.counts.record(host, row, rates)?;
+        if let Some(turn) = row.turn.as_deref() {
+            self.turns.insert(turn);
+        }
+        self.hours.insert(row.at.div_euclid(HOUR));
+        self.first = Some(row.at.min(self.first.unwrap_or(row.at)));
+        self.last = Some(row.at.max(self.last.unwrap_or(row.at)));
+        Ok(())
+    }
+
+    fn role(mut self, member: &Member, source: Option<&Loaded>, coverage: &str) -> Value {
+        let counts = &mut self.counts;
+        let status = if let Some(data) = source {
+            counts.available |= data.has_evidence || !data.rows.is_empty();
+            counts.partial = data.partial || !counts.available;
+            if data.partial || counts.reported_cache < counts.records {
+                "partial"
+            } else if counts.records == 0 {
+                "empty"
+            } else {
+                "ok"
+            }
+        } else {
+            counts.partial = true;
+            "unavailable"
+        };
+        let mut row = counts.value();
+        row["role"] = json!(member.role);
+        row["title"] = json!(member.title);
+        row["host"] = json!(member.peer.host.as_str());
+        row["bound_ms"] = json!(member.bound);
+        row["status"] = json!(status);
+        row["coverage"] = json!(coverage);
+        row["first_ms"] = json!(self.first);
+        row["last_ms"] = json!(self.last);
+        row["observed_turns"] = json!((!self.turns.is_empty()).then_some(self.turns.len()));
+        row["active_hours"] = json!(row["calls"].as_u64().map(|_| self.hours.len()));
+        row
+    }
+}
+
 pub(super) struct Report<'a> {
-    pub after: i64,
-    clock: i64,
+    pub span: Span,
     hours: Option<u64>,
     rates: &'a Rates,
     width: i64,
     totals: Total,
     roles: Vec<Value>,
+    common: Vec<Value>,
     models: BTreeMap<(&'static str, String), Total>,
     trend: BTreeMap<i64, Total>,
 }
 impl<'a> Report<'a> {
-    pub fn new(at: i64, hours: Option<u64>, rates: &'a Rates) -> Self {
-        let after = hours.map_or(0, |n| at.saturating_sub(n as i64 * HOUR));
+    pub fn new(at: i64, hours: Option<u64>, rates: &'a Rates, roster: &[Member]) -> Self {
+        let after = hours.map(|n| at.saturating_sub(n as i64 * HOUR));
         let width = match hours {
             Some(1..=48) => HOUR,
             Some(49..=168) => HOUR * 6,
@@ -140,32 +195,33 @@ impl<'a> Report<'a> {
             _ => 7 * DAY,
         };
         Self {
-            clock: at,
-            after,
+            span: Span::new(after, at, roster),
             hours,
             rates,
             width,
             totals: Total::default(),
             roles: Vec::new(),
+            common: Vec::new(),
             models: BTreeMap::new(),
             trend: BTreeMap::new(),
         }
     }
-    pub fn member(&mut self, m: &Member, loaded: Option<Loaded>) -> Result<()> {
-        let mut counts = Total::default();
-        let mut turns = HashSet::new();
-        let mut since = None;
-        let mut last = None;
-        let status = if let Some(data) = loaded {
-            counts.available = data.has_evidence || !data.rows.is_empty();
-            self.totals.available |= counts.available;
-            counts.partial = data.partial;
-            self.totals.partial |= data.partial || !counts.available;
+    pub fn member(&mut self, m: &Member, loaded: Option<Loaded>, coverage: &str) -> Result<()> {
+        let mut selected = Measurements::default();
+        let mut common = Measurements::default();
+        let shared = self.span.common > self.span.from.max(m.bound);
+        if let Some(data) = &loaded {
+            let available = data.has_evidence || !data.rows.is_empty();
+            self.totals.available |= available;
+            self.totals.partial |= data.partial || !available;
             for r in &data.rows {
-                if r.at < self.after.max(m.bound) || r.at > self.clock {
+                if r.at < self.span.from.max(m.bound) || r.at > self.span.to {
                     continue;
                 }
-                counts.record(m.peer.host, r, self.rates)?;
+                selected.record(m.peer.host, r, self.rates)?;
+                if shared && r.at >= self.span.common {
+                    common.record(m.peer.host, r, self.rates)?;
+                }
                 self.totals.record(m.peer.host, r, self.rates)?;
                 let group = self
                     .models
@@ -178,36 +234,20 @@ impl<'a> Report<'a> {
                     .entry(bucket)
                     .or_default()
                     .record(m.peer.host, r, self.rates)?;
-                if let Some(t) = &r.turn {
-                    turns.insert(t.clone());
-                }
-                since = Some(r.at.min(since.unwrap_or(r.at)));
-                last = Some(r.at.max(last.unwrap_or(r.at)));
-            }
-            if data.partial || counts.reported_cache < counts.records {
-                "partial"
-            } else if counts.records == 0 {
-                "empty"
-            } else {
-                "ok"
             }
         } else {
             self.totals.partial = true;
-            counts.partial = true;
-            "unavailable"
-        };
-        let mut row = counts.value();
-        row["role"] = json!(m.role);
-        row["title"] = json!(m.title);
-        row["host"] = json!(m.peer.host.as_str());
-        row["status"] = json!(status);
-        row["first_ms"] = json!(since);
-        row["last_ms"] = json!(last);
-        row["observed_turns"] = json!((!turns.is_empty()).then_some(turns.len()));
+        }
+        let row = selected.role(m, loaded.as_ref(), coverage);
+        self.common.push(if shared {
+            common.role(m, loaded.as_ref(), coverage)
+        } else {
+            row.clone()
+        });
         self.roles.push(row);
         Ok(())
     }
-    pub fn finish(self) -> Result<Value> {
+    pub fn finish(self, communication: Option<[Communication; 2]>) -> Result<Value> {
         let mut models = Vec::with_capacity(self.models.len());
         for ((host, model), stats) in self.models {
             let mut info = stats.value();
@@ -223,11 +263,11 @@ impl<'a> Report<'a> {
         let first = self.trend.keys().next().copied();
         if let Some(start) = self
             .hours
-            .map(|_| self.after.div_euclid(self.width) * self.width)
+            .map(|_| self.span.from.div_euclid(self.width) * self.width)
             .or(first)
         {
             let mut ms = start;
-            while ms <= self.clock {
+            while ms <= self.span.to {
                 let mut value = match self.trend.get(&ms) {
                     Some(known) => known.value(),
                     None => Total {
@@ -245,9 +285,22 @@ impl<'a> Report<'a> {
                 ms += self.width;
             }
         }
+        let window = workload::window(
+            self.span.from,
+            self.span.to,
+            &self.roles,
+            communication.as_ref().map(|v| &v[0]),
+        );
+        let common = workload::window(
+            self.span.common,
+            self.span.to,
+            &self.common,
+            communication.as_ref().map(|v| &v[1]),
+        );
         Ok(
-            json!({"version":1,"as_of_ms":self.clock,"hours":self.hours,"bucket_ms":self.width,
+            json!({"version":1,"as_of_ms":self.span.to,"hours":self.hours,"bucket_ms":self.width,
             "roles":self.roles,"totals":self.totals.value(),"models":models,"trend":trend,
+            "workload":{"window":window,"common":common},
             "pricing_basis":"reference","standard_rates_date":"2026-12-29"}),
         )
     }

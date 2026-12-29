@@ -241,7 +241,8 @@ function renderInspector(p){
     '<div>'+button('edit','团队配置','settings','action',off||p.busy)+
     (p.state==='ready'?button('stop','停用团队','stop','action',off||p.busy):button('start','启动团队','play','action',off||p.busy||p.state==='invalid'))+'</div>'+
     '<div class="inspector-links">'+button('bind','给已有会话分配角色','person','link bind-link',off||p.busy)+
-      button('stats','通信统计','chart','link',off)+button('usage','桌面用量','monitor','link',off)+'</div></div>'+
+      button('stats','通信统计','chart','link',off)+button('usage','桌面用量','monitor','link',off)+
+      button('workload','角色参与','network','link',off)+'</div></div>'+
     '<div class="access"><span>会话接入</span><div><span>Codex</span>'+esc(routeLabel(p.codex_route))+'</div><div><span>AGY</span>'+esc(routeLabel(p.agy_route))+'</div></div>':
     '<p class="project-issue">'+esc(p.issue||'项目不可用，请重新接入')+'</p>';
   pane.innerHTML='<div class="inspector-top"><div class="selected-label"><span>项目详情</span><span class="scope-mark">'+(p.registered?(enabled(p)?'已登记':'登记失效'):'本地项目')+'</span></div>'+
@@ -309,6 +310,7 @@ $('inspector').onclick=async e=>{
   if(cmd==='copy')return copyText(p.path);
   if(cmd==='stats')return CommsStats.open(p.id);
   if(cmd==='usage')return CommsStats.open(p.id,true);
+  if(cmd==='workload')return CommsStats.open(p.id,'workload');
   if(cmd==='details')return diagnosis(p);
   if(cmd==='attach')return showProjectForm('attach',p.path);
   if(cmd==='detach')return ask('取消登记「'+p.name+'」？',p.path+'\n将移除这条登记并停止对应的全局路由。项目文件、消息和本地钩子保留。以后可重新接入。',()=>detach(p));

@@ -1,6 +1,5 @@
-//! Passive desktop metering. The only join to a mailbox is the currently
-//! authorized role binding. A communication is not proof of inference, and
-//! an inference in the same thread is not necessarily caused by HIAI.
+//! Passive desktop metering and aggregate role participation. Communication
+//! and inference are independent observations, scoped by the same assignment.
 mod agy;
 mod codex;
 mod ledger;
@@ -9,6 +8,7 @@ mod report;
 #[cfg(test)]
 mod tests;
 mod watch;
+mod workload;
 
 use crate::{
     global::{self, Profile},
@@ -72,6 +72,7 @@ struct Member {
     peer: Peer,
     token: String,
     bound: i64,
+    after_seq: i64,
     registered: bool,
 }
 
@@ -108,6 +109,11 @@ struct Scope {
     grant: String,
 }
 
+// An idle multi-root thread can fail the ordinary communication check.
+// Preserve the metering-only lookup (including a typed denial) for the
+// initial report pass. This cache never crosses a roster snapshot.
+type InitialSources = std::collections::HashMap<String, Result<PathBuf>>;
+
 impl Scope {
     fn open(path: &Path) -> Result<Self> {
         let profile = Profile::discover()?;
@@ -127,14 +133,32 @@ impl Scope {
         Ok(())
     }
     fn roster(&self) -> Result<Vec<Member>> {
+        self.with_roster(None, |_, members| Ok(members))
+    }
+
+    // The final roster check and the communication aggregate must share
+    // a read snapshot. Never keep this transaction open while ingesting logs.
+    fn with_roster<T>(
+        &self,
+        sources: Option<&mut InitialSources>,
+        read: impl FnOnce(&Store, Vec<Member>) -> Result<T>,
+    ) -> Result<T> {
         self.validate()?;
         let db = Store::inspect(&self.root)?;
         let tx = db.conn.unchecked_transaction()?;
-        if !team::present(&db.conn)? || team::raw_revision(&db)?.is_none() {
+        let members = self.members(&db, sources)?;
+        let result = read(&db, members)?;
+        tx.commit()?;
+        self.validate()?;
+        Ok(result)
+    }
+
+    fn members(&self, db: &Store, mut sources: Option<&mut InitialSources>) -> Result<Vec<Member>> {
+        if !team::present(&db.conn)? || team::raw_revision(db)?.is_none() {
             return Ok(vec![]);
         }
-        let (spec, _) = team::require_active(&db)?;
-        let pins = native_roles::pins(&tx)?;
+        let (spec, _) = team::require_active(db)?;
+        let pins = native_roles::pins(&db.conn)?;
         let mut result = Vec::new();
         for role in spec.members {
             let Some(pin) = native_roles::matching(&pins, &role) else {
@@ -144,19 +168,34 @@ impl Scope {
             if !matches!(peer.host, Host::Codex | Host::Agy) {
                 continue;
             }
+            let (after_seq, hooked): (i64, bool) = db.conn.query_row(
+                "SELECT after_seq, EXISTS(SELECT 1 FROM peers
+                   WHERE address=n.address AND host=?3 AND source='hook')
+                 FROM hiai_native_roles n WHERE role=?1 AND address=?2",
+                rusqlite::params![pin.role, peer.to_string(), peer.host.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let ancestor = |sources: Option<&mut InitialSources>| {
+                let Some(cache) = sources else {
+                    return codex::verified_ancestor(&self.root, peer);
+                };
+                let source = codex::verified_source(&self.root, peer).and_then(|(file, proof)| {
+                    ensure!(proof.is_some(), "缺少多根项目归属");
+                    Ok(file)
+                });
+                let valid = source.is_ok();
+                cache.insert(role.role.clone(), source);
+                valid
+            };
             let registered = Uuid::parse_str(&pin.token).is_ok_and(|u| !u.is_nil())
                 && pin.bound > 0
-                && !team::managed(&db, peer)?
-                && tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM peers
-                    WHERE address=? AND host=? AND source='hook')",
-                    [peer.to_string(), peer.host.as_str().to_owned()],
-                    |r| r.get::<_, bool>(0),
-                )?
-                && native_roles::validate_bound(&self.root, &tx, &role, peer).is_ok()
+                && !team::managed(db, peer)?
+                && hooked
+                && (native_roles::validate_bound(&self.root, &db.conn, &role, peer).is_ok()
+                    || (peer.host == Host::Codex && ancestor(sources.as_deref_mut())))
                 && (peer.host != Host::Agy
                     || agy_membership(
-                        &db,
+                        db,
                         peer,
                         role.provision == crate::team_registry::Provision::Desktop,
                     )?);
@@ -166,11 +205,10 @@ impl Scope {
                 peer,
                 token: pin.token.clone(),
                 bound: pin.bound,
+                after_seq,
                 registered,
             });
         }
-        tx.commit()?;
-        self.validate()?;
         Ok(result)
     }
     fn directory(&self) -> Result<PathBuf> {
@@ -210,10 +248,26 @@ fn agy_membership(db: &Store, peer: Peer, desktop: bool) -> Result<bool> {
     Ok((!bound && !desktop) || crate::desktop::association(db, peer)?.is_some())
 }
 
+// An aggregate already contains this source's counts. If the proof expires
+// before publication, discard it instead of relabeling the same data exact.
+fn confirm_sources(
+    proofs: &[(Peer, [u8; 32])],
+    verify: impl Fn(Peer) -> Option<[u8; 32]>,
+) -> Result<()> {
+    ensure!(
+        proofs
+            .iter()
+            .all(|&(peer, proof)| verify(peer) == Some(proof)),
+        "多根项目归属已变化，请刷新后再查看"
+    );
+    Ok(())
+}
+
 pub(crate) fn report(path: &Path, hours: Option<u64>) -> Result<Value> {
     ensure!(hours.is_none_or(|n| (1..=87600).contains(&n)), "时段无效");
     let scope = Scope::open(path)?;
-    let roster = scope.roster()?;
+    let mut sources = InitialSources::new();
+    let roster = scope.with_roster(Some(&mut sources), |_, members| Ok(members))?;
     let clock = now();
     // A bad rate file must never hide usage or silently substitute a
     // different reference price than the user requested.
@@ -221,16 +275,47 @@ pub(crate) fn report(path: &Path, hours: Option<u64>) -> Result<Value> {
         Ok(rates) => (rates, false),
         Err(_) => (prices::Rates::unpriced(), true),
     };
-    let mut data = report::Report::new(clock, hours, &rates);
+    let mut data = report::Report::new(clock, hours, &rates, &roster);
+    let mut proofs = Vec::new();
     for member in &roster {
-        let found = member
-            .source(&scope.root)
-            .and_then(|source| ledger::collect(&scope, member, &source, Some((data.after, clock))));
-        data.member(member, found.ok())?;
+        let source = sources
+            .remove(&member.role)
+            .unwrap_or_else(|| member.source(&scope.root));
+        let found = source.and_then(|source| {
+            ledger::collect(&scope, member, &source, Some((data.span.from, clock)))
+        });
+        let coverage = match (&found, member.peer.host) {
+            (
+                Ok(ledger::Loaded {
+                    proof: Some(proof), ..
+                }),
+                Host::Codex,
+            ) => {
+                proofs.push((member.peer, *proof));
+                "bound_session"
+            }
+            (Ok(_), _) => "exact",
+            (Err(error), Host::Codex) => match codex::coverage(error) {
+                code @ ("membership_unverified" | "binding_conflict") => code,
+                _ => "unavailable",
+            },
+            (Err(_), _) => "unavailable",
+        };
+        data.member(member, found.ok(), coverage)?;
     }
-    ensure!(scope.roster()? == roster, "桌面角色已变化，请刷新后再查看");
-    let mut result = data.finish()?;
+    let communication = scope.with_roster(None, |db, current| {
+        ensure!(current == roster, "桌面角色已变化，请刷新后再查看");
+        // A missing message counter cannot erase verified usage. Grant and
+        // roster errors above always fail the entire report.
+        Ok(workload::read(&db.conn, &current, data.span).ok())
+    })?;
+    let mut result = data.finish(communication)?;
     result["pricing_error"] = json!(pricing_error);
     result["sources"] = json!({"codex":"token_usage_record","agy":"completed_planner_step"});
+    confirm_sources(&proofs, |peer| {
+        codex::verified_source(&scope.root, peer)
+            .ok()
+            .and_then(|(_, proof)| proof)
+    })?;
     Ok(result)
 }

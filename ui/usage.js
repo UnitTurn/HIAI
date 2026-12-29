@@ -28,6 +28,15 @@ const DesktopUsage=(()=>{
     return s.partial===true&&!onlyReasoning
   }
   const host=h=>h==='agy'?'AGY':h==='codex'?'Codex':'未知宿主';
+  function source(r){
+    if(r.coverage==='bound_session')return ['多根项目 · 绑定原会话','包括该原会话绑定后在其他目录中的活动，不能全部归因于本项目。'];
+    if(r.status!=='unavailable')return ['',''];
+    switch(r.coverage){
+      case 'membership_unverified':return ['项目归属未核实','暂未核实该原会话在多根项目中的归属。'];
+      case 'binding_conflict':return ['多项目冲突','该原会话存在多项目绑定冲突，请核对项目绑定。'];
+      default:return ['不可用','当前无法读取该角色的用量。']
+    }
+  }
   const unitValue=(s,unit,field='amount')=>{
     const value=s.costs?.find(c=>c.unit===unit)?.[field];
     return Number.isFinite(value)&&value>=0?value:null
@@ -133,6 +142,7 @@ const DesktopUsage=(()=>{
       (info?'<div class="usage-coverage">'+info+'</div>':'')+
       (expenses?'<details class="usage-costs"'+(expanded?' open':'')+'><summary id="usageCostTitle">'+icon('right')+'估算费用构成</summary>'+expenses+'</details>':'')+'</section>'+
       (limited?'<p class="usage-limit">部分数据缺失'+(unavailable?'，'+unavailable+' 个角色不可用':'')+'。未知项未按零计入。</p>':'')+
+      (roles.some(r=>r.coverage==='bound_session')?'<p class="usage-limit">多根项目 · 绑定原会话。'+source({coverage:'bound_session'})[1]+'</p>':'')+
       (pricing_error===true?'<p class="usage-limit">本机 usage-rates.toml 不可用，已暂停估价。调用和 Token 仍正常统计。</p>':'');
     if(expenses&&focused)$('usageCostTitle').focus({preventScroll:true})
   }
@@ -149,13 +159,14 @@ const DesktopUsage=(()=>{
       const model=unknownCodex?'未识别的 Codex 型号':r.model;
       const name=group==='roles'?r.title||r.role:group==='models'?model||'未知模型':host(r.host);
       const meta=group==='hosts'?'':host(r.host)+(group==='roles'?' · @'+r.role:'');
-      const status=r.status==='unavailable'?'不可用':r.status==='empty'?'无记录':partial(r)?'部分数据':'';
+      const [badge,hint]=group==='roles'?source(r):['',''];
+      const status=[badge,r.status==='unavailable'?(badge?'':'不可用'):partial(r)?'部分数据':r.status==='empty'?'无记录':''].filter(Boolean).join(' · ');
       const width=max>0&&value(r)!==null?100*value(r)/max:0;
       const s=r.status==='unavailable'?{}:r;
       const description=[name,meta,status,'调用 '+count(s.calls),'总 Token '+count(s.total_tokens),'估算费用 '+costs(s,true)].filter(Boolean).join('，');
       const identity=esc(JSON.stringify([group,r.host,r.role,r.model]));
       const detailNote=[coverage(s),context(s),group==='models'?rateText(s.rate):''].filter(Boolean).join(' · ');
-      let config='';
+      let config=hint?'<small>'+hint+'</small>':'';
       if(group==='models'&&!s.rate&&s.priced_calls===0&&s.calls>0){
         config=unknownCodex?'<small>此分组包含未识别的型号，仅统计用量，暂不支持估价。</small>':
           '<small>可在用户目录 <code>.hiai-user/usage-rates.toml</code> 配置参考费率。</small>'
@@ -242,7 +253,7 @@ const DesktopUsage=(()=>{
        !valid(data.as_of_ms)||points.length&&(!valid(data.bucket_ms)||data.bucket_ms===0||points.some(p=>!valid(p.start_ms))))throw Error();
     const time='截至 '+local.format(data.as_of_ms)+' · 本机时间';
     if(feedback.textContent!==time)feedback.textContent=time;
-    if(!roles.length||roles.every(r=>r.status==='empty')){
+    if(!roles.length||roles.every(r=>r.status==='empty'&&!partial(r))){
       snapshot=null;analysis.hidden=true;trend.replaceChildren();rows.replaceChildren();metric.replaceChildren();
       overview.innerHTML='<div class="usage-empty">'+icon('monitor')+(roles.length?'此时段没有桌面调用记录，可切换时段查看。':'本项目暂无绑定的 Codex 或 AGY 桌面原会话。')+'</div>';
       return
@@ -272,8 +283,21 @@ const DesktopUsage=(()=>{
     analysis.hidden=true;report.removeAttribute('aria-busy');
     feedback.textContent=message;$('usageRetry').hidden=true
   }
+  const period=()=>Number($('usageRange').querySelector(':checked').value)||null;
+  async function read(id,hours,signal){
+    const h={...headers,'X-HIAI-Project':id};
+    if(hours!==null){
+      if(![24,168,720].includes(hours))throw Error();
+      h['X-HIAI-Hours']=String(hours)
+    }
+    const res=await fetch('/api/usage',{method:'GET',headers:h,cache:'no-store',signal});
+    if(!res.ok)throw Error();
+    const value=await res.json();
+    if(value.version!==1||value.hours!==hours||('project_id' in value&&value.project_id!==id))throw Error();
+    return value
+  }
   async function load(id,current,background=false){
-    const hours=Number($('usageRange').querySelector(':checked').value)||null;
+    const hours=period();
     if(!background||!snapshot){
       clear('正在读取桌面用量…');
       report.setAttribute('aria-busy','true')
@@ -281,16 +305,8 @@ const DesktopUsage=(()=>{
     const controller=pending=new AbortController();
     const active=()=>pending===controller&&current();
     try{
-      const h={...headers,'X-HIAI-Project':id};
-      if(hours!==null){
-        if(![24,168,720].includes(hours))throw Error();
-        h['X-HIAI-Hours']=String(hours)
-      }
-      const res=await fetch('/api/usage',{method:'GET',headers:h,cache:'no-store',signal:controller.signal});
-      if(!res.ok)throw Error();
-      const value=await res.json();
+      const value=await read(id,hours,controller.signal);
       if(!active())return;
-      if(value.version!==1||value.hours!==hours||('project_id' in value&&value.project_id!==id))throw Error();
       draw(value)
     }catch{
       if(active()){
@@ -302,5 +318,5 @@ const DesktopUsage=(()=>{
   }
   metric.onchange=()=>{if(snapshot){preferredMetric=metric.value;drawTrend();compare()}};
   $('usageGroup').onchange=()=>{if(snapshot)compare()};
-  return {load,clear}
+  return {load,clear,read,period,source}
 })();

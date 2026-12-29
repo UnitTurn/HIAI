@@ -51,6 +51,7 @@ pub(super) struct Loaded {
     pub partial: bool,
     pub changed: bool,
     pub has_evidence: bool,
+    pub proof: Option<[u8; 32]>,
 }
 
 #[cfg(windows)]
@@ -323,6 +324,7 @@ fn rows(db: &Connection, after: i64, through: i64) -> Result<Loaded> {
         partial,
         changed: false,
         has_evidence,
+        proof: None,
     })
 }
 
@@ -332,25 +334,61 @@ pub(super) fn collect(
     path: &Path,
     window: Option<(i64, i64)>,
 ) -> Result<Loaded> {
+    // The watch map is a scheduling hint. Reacquire the exact assignment
+    // and source before reading any bytes, even for a previously valid path.
+    ensure!(
+        member.registered && scope.roster()?.contains(member),
+        "用量角色登记已变化"
+    );
+    let check_path = || -> Result<(Option<[u8; 32]>, Option<String>)> {
+        if member.peer.host == Host::Codex {
+            let (current, proof, id) = super::codex::checked_source(&scope.root, member.peer)?;
+            ensure!(current == path, "用量来源已变化");
+            Ok((proof, Some(id)))
+        } else {
+            ensure!(member.source(&scope.root)? == path, "用量来源已变化");
+            Ok((None, None))
+        }
+    };
+    let expected = check_path()?;
+    let proof = expected.0;
     let (mut file, file_id) = source(path)?;
+    ensure!(
+        expected.1.as_ref().is_none_or(|id| id == &file_id),
+        "计量文件已变化"
+    );
     let dir = scope.directory()?;
-    let key = member.namespace(&scope.grant);
+    let mut key = member.namespace(&scope.grant);
+    if let Some(evidence) = proof {
+        // Separate this assignment's multi-root provenance from exact-cwd
+        // history and from any replacement of the indexed file.
+        let mut hash = Sha256::new();
+        hash.update(key.as_bytes());
+        hash.update(evidence);
+        key = format!("{:x}", hash.finalize());
+    }
     let mut db = ledger(&dir.join(format!("{key}.sqlite3")))?;
-    let changed = ingest(&mut db, &mut file, member, &file_id, || {
-        scope.validate()?;
+    let valid = || {
         ensure!(
             scope.roster()?.contains(member)
-                && member.source(&scope.root)? == path
-                && source(path)?.1 == file_id,
+                && check_path()? == expected
+                && (expected.1.is_some() || source(path)?.1 == file_id),
             "用量来源或角色已变化"
         );
         Ok(())
-    })?;
+    };
+    let changed = ingest(&mut db, &mut file, member, &file_id, valid)?;
     let mut ret = if let Some((from, until)) = window {
-        rows(&db, from.max(member.bound), until)?
+        let result = rows(&db, from.max(member.bound), until)?;
+        // An unchanged cursor may have bypassed the ingest commit check.
+        if proof.is_some() {
+            valid()?;
+        }
+        result
     } else {
         Loaded::default()
     };
     ret.changed = changed;
+    ret.proof = proof;
     Ok(ret)
 }

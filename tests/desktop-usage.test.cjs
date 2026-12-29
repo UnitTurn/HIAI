@@ -95,6 +95,26 @@ test('empty periods, missing coverage, unpriced calls, and failures stay distinc
   await load(sample());assert.equal($('usageRetry').hidden,true)
 });
 
+test('multi-root sessions and unavailable roles have scoped labels, without exposing evidence',async()=>{
+  const {$,load}=fixture(),sample085=require('./ui/workload-fixture.cjs');
+  const report=sample085();
+  report.roles[1].unrelated='excluded';
+  await load(report);
+  assert.match($('usageOverview').innerHTML,/多根项目 · 绑定原会话/);
+  assert.match($('usageRows').innerHTML,/绑定后在其他目录中的活动/);
+  assert.doesNotMatch($('usageRows').innerHTML,/excluded/);
+  await load(sample085(168,'partial'));
+  assert.match($('usageRows').innerHTML,/项目归属未核实/);
+  assert.match($('usageRows').innerHTML,/多项目冲突/);
+  assert.doesNotMatch($('usageRows').innerHTML,/membership_unverified|binding_conflict|授权/);
+  const missing=sample(168,'empty');
+  Object.assign(missing.roles[0],{partial:true,calls:null});
+  Object.assign(missing.totals,{partial:true,calls:null});
+  await load(missing);
+  assert.match($('usageOverview').innerHTML,/部分数据缺失/);
+  assert.doesNotMatch($('usageRows').innerHTML,/无记录/)
+});
+
 test('missing reasoning alone leaves the total intact and only observed turns are shown',async()=>{
   const {$,load,select}=fixture();
   await load(sample(168,'reasoning'));

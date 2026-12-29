@@ -5,7 +5,7 @@ use crate::{
     codex_presence,
     identity::{Host, Peer},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use serde::{
     Deserialize, Deserializer,
     de::{MapAccess, Visitor, value::MapAccessDeserializer},
@@ -17,48 +17,62 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(super) fn path(root: &Path, peer: Peer) -> Result<PathBuf> {
-    let file = codex_presence::meter_path(root, peer)?;
-    single_link(&file)?;
-    Ok(file)
+mod membership;
+
+use codex_presence::unique_file as single_link;
+
+#[derive(Debug)]
+enum Issue {
+    Membership,
+    Conflict,
 }
 
-// A filename matching the thread is not sufficient if it is another link
-// to an unrelated file. Do not request any data access during discovery.
-fn single_link(path: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
-        };
-        let file = std::fs::File::options()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the borrowed metadata handle and output remain live for the call.
-        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-        ensure!(
-            ok != 0
-                && info.nNumberOfLinks == 1
-                && info.dwFileAttributes
-                    & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
-                    == 0,
-            "unverified Codex rollout"
-        );
+impl fmt::Display for Issue {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::Membership => "桌面项目归属未核实",
+            Self::Conflict => "原会话存在其他项目登记",
+        })
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = path.symlink_metadata()?;
-        ensure!(
-            meta.is_file() && meta.nlink() == 1,
-            "unverified Codex rollout"
-        );
+}
+
+impl std::error::Error for Issue {}
+
+pub(super) fn coverage(error: &anyhow::Error) -> &'static str {
+    match error.downcast_ref::<Issue>() {
+        Some(Issue::Membership) => "membership_unverified",
+        Some(Issue::Conflict) => "binding_conflict",
+        None => "unavailable",
     }
-    Ok(())
+}
+
+pub(super) fn path(root: &Path, peer: Peer) -> Result<PathBuf> {
+    verified_source(root, peer).map(|s| s.0)
+}
+
+pub(super) fn verified_ancestor(root: &Path, peer: Peer) -> bool {
+    verified_source(root, peer).is_ok_and(|(_, proof)| proof.is_some())
+}
+
+/// An extra proof is deliberately private to metering. Never feed this
+/// back into desktop presence, project selection, delivery or wake.
+pub(super) fn verified_source(root: &Path, peer: Peer) -> Result<(PathBuf, Option<[u8; 32]>)> {
+    let (path, proof, _) = checked_source(root, peer)?;
+    Ok((path, proof))
+}
+
+pub(super) fn checked_source(
+    root: &Path,
+    peer: Peer,
+) -> Result<(PathBuf, Option<[u8; 32]>, String)> {
+    let source = codex_presence::meter_source(root, peer)?;
+    let id = single_link(&source.file)?;
+    let proof = source
+        .ancestor
+        .as_ref()
+        .map(|cwd| membership::verify(root, peer, &source, cwd, &id))
+        .transpose()?;
+    Ok((source.file, proof, id))
 }
 
 // A derived struct normally also accepts a positional JSON array. Require

@@ -1,5 +1,5 @@
 'use strict';
-// node tests/ui/gravity.cjs [--shots] [--case=usage|daemon|focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|kinds|stats|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
+// node tests/ui/gravity.cjs [--shots] [--case=workload|usage|daemon|focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|kinds|stats|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
 // Real HTML, CSS, JS and SSE. Only the API is a deterministic in-memory fixture.
 // No HIAI process, user profile, persistent browser, credentials or model required.
 const assert = require('node:assert/strict');
@@ -11,9 +11,11 @@ const crypto = require('node:crypto');
 const { once } = require('node:events');
 const { chromium } = require('playwright-core');
 const usageSample = require('./usage-fixture.cjs');
+const workloadSample = require('./workload-fixture.cjs');
 const ui = path.resolve(__dirname, '../../ui');
 const shots = process.argv.includes('--shots');
-if(shots)fs.mkdirSync(path.join(__dirname,'../../target/ui-shots'),{recursive:true});
+const shotDir=process.env.HIAI_QA_SHOTS||path.join(__dirname,'../../target/ui-shots');
+if(shots)fs.mkdirSync(shotDir,{recursive:true});
 const mode = process.argv.find(x=>x.startsWith('--case='))?.slice(7);
 const ids = { a:'qa-aurora', b:'qa-borealis', c:'qa-draft', d:'qa-empty', e:'qa-missing' };
 const { a, b, c, d, e } = ids;
@@ -59,6 +61,13 @@ function fixture(scenario) {
   insert(c,'待办组','draft',fixtureMembers);
   insert(d,'新目录','empty',[]);
   insert(e,'已失效目录','unavailable',[]);
+  if(scenario==='workload'){
+    for(const [id,name] of [['limited','春山'],['broken','远航'],['local','未登记样本']])insert(id,name,'ready',fixtureMembers);
+    projects.find(p=>p.id==='local').registered=false;
+    states.get(b).variant='noLead';
+    states.get('limited').variant='partial';
+    states.get('broken').invalidUsage=true
+  }
   const submitted=new Map();
   function nativePhase(role,phase,lifecycle){
     const {team}=states.get(a).snap;
@@ -73,7 +82,7 @@ function fixture(scenario) {
     nativePhase('lead','sleeping','ended');
     nativePhase('dev','ready','idle')
   }
-  if(scenario==='stats'||scenario==='usage'){
+  if(scenario==='stats'||scenario==='usage'||scenario==='workload'){
     const metrics={messages:10,silent:3,requests:4,completed:3,failed:1,pending:1,unknown:2,preflight_failed:2,
       model_calls:7,reported_calls:2,input_tokens:12650,output_tokens:1730,reported_tokens:1,cached_tokens:920,
       reasoning_tokens:null,native_notifications:5,wakes:1,reported_cached:1,reported_reasoning:0,
@@ -166,9 +175,14 @@ function fixture(scenario) {
     }
     if(!s || s.snap.team.state==='unavailable')return json({error:'测试项目不可访问'},400);
     if(route==='/api/usage'){
-      assert.equal(scenario,'usage');assert.equal(req.method,'GET');
+      assert.ok(['usage','workload'].includes(scenario));assert.equal(req.method,'GET');
       const range=req.headers['x-hiai-hours'];
       assert.ok([undefined,'24','168','720'].includes(range));
+      if(scenario==='workload'){
+        const data=workloadSample(range===undefined?null:Number(range),s.variant);
+        if(s.waitUsage)await s.waitUsage;
+        return json(s.invalidUsage?{version:0}:{...data,project_id:project})
+      }
       const result=usageSample(range===undefined?null:Number(range),project===b?'solo':project===c?'empty':project===d?'unavailable':'mixed');
       if(deferred?.id===project&&deferred.route===route){const wait=deferred.waiting;deferred=null;await wait}
       return json(s.invalidUsage?{version:0}:result)
@@ -305,7 +319,7 @@ async function geometry(page,width,height=width<600?844:900){
   })
 }
 async function capture(page,name){
-  if(shots)await page.screenshot({path:path.join(__dirname,'../../target/ui-shots/gravity07-'+name+'.png'),fullPage:true,animations:'disabled'})
+  if(shots)await page.screenshot({path:path.join(shotDir,'gravity07-'+name+'.png'),fullPage:true,animations:'disabled'})
 }
 async function trafficAfter(f,page,id,cb){
   const awaiting=page.waitForResponse(r=>r.url().endsWith('/api/traffic')&&r.request().headers()['x-hiai-project']===id,{timeout:5000});
@@ -1017,7 +1031,122 @@ async function checkUsage(page,f){
   assert.equal(f.actions.length,0,'usage analysis is read-only')
 }
 
+async function checkWorkload(page,f){
+  const panel=page.locator('#workloadPanel'),picker=page.locator('#statsProject');
+  const report=page.locator('#workReport'),comparison=page.locator('#workComparison');
+  const reads=()=>f.requests.filter(r=>r.route==='/api/usage');
+  const waitRead=()=>page.waitForRequest(r=>r.url().endsWith('/api/usage'));
+  const person=role=>report.locator('details[data-member="'+role+'"]');
+  const share=()=>report.locator('.work-metrics b').first().textContent();
+  const fit=async()=>{
+    await frames(page);
+    assert.ok(await page.locator('#commsStats').evaluate(el=>el.scrollWidth<=el.clientWidth+1),'horizontal overflow');
+    assert.ok(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'workload overflow');
+    assert.doesNotMatch(await panel.innerText(),/Q:\\|00000000-|membership_unverified|binding_conflict|usage-rates/)
+  };
+  const shot=async name=>{
+    if(shots)await page.locator('#commsStats').screenshot({path:path.join(shotDir,'workload-'+name+'.png'),animations:'disabled'})
+  };
+  const choose=async (id,selector)=>{
+    await picker.selectOption(id);
+    await visible(page,selector)
+  };
+  await openSpace(page);await click(page,nav('library'));await click(page,byId(a));
+  assert.equal(reads().length,0);
+  await click(page,'#inspector [data-cmd=workload]');await visible(page,'#workReport summary');
+  assert.equal(await page.locator('#workloadTab').getAttribute('aria-selected'),'true');
+  assert.equal(reads().length,1);assert.equal(await share(),'48%');
+  assert.match(await report.innerText(),/多根项目 · 绑定原会话/);
+  await fit();await shot('desktop');
+  assert.match(await person('lead').locator('summary').getAttribute('aria-label'),/模型调用 96，占 48%/);
+  await person('lead').locator('summary').focus();await page.keyboard.press('Enter');
+  assert.match(await person('lead').innerText(),/每轮调用\s+3\.56/);
+  assert.match(await person('lead').innerText(),/非静默发起/);
+  await shot('expanded');
+  await page.locator('#workScope input[value=common]').check();
+  assert.equal(await share(),'31.6%');
+  assert.equal(reads().length,1);assert.ok(await person('lead').evaluate(el=>el.open));
+  await page.locator('#workScope input[value=window]').check();
+  await page.locator('#workloadTab').focus();await page.keyboard.press('ArrowLeft');
+  await visible(page,'#usageRows summary');
+  assert.match(await page.locator('#usageRows').innerText(),/多根项目 · 绑定原会话/);
+  await click(page,'#workloadTab');await visible(page,'#workReport summary');
+  for(const value of ['24','720','','168']){
+    const next=waitRead();
+    await page.locator('#usageRange input[value="'+value+'"]').check();
+    assert.equal((await next).headers()['x-hiai-hours'],value||undefined);
+    await visible(page,'#workReport summary')
+  }
+  const before=reads().length;
+  await click(page,'#workCompare');
+  await page.locator('#workProgress').filter({hasText:'已结束'}).waitFor();
+  assert.deepEqual(reads().slice(before).map(x=>x.project).sort(),[a,b,'limited','broken'].sort());
+  assert.match(await comparison.innerText(),/读取失败/);
+  assert.match(await comparison.innerText(),/无 @lead/);
+  assert.match(await comparison.innerText(),/覆盖不足/);
+  assert.match(await comparison.innerText(),/统计起点/);
+  await fit();await shot('comparison-failure');
+  await trafficAfter(f,page,a);
+  assert.equal(reads().length,before+4,'passive event restarted the comparison');
+  await click(page,'#workCompare');await hidden(page,'#workComparison');
+  Object.assign(f.states.get('broken'),{invalidUsage:false,variant:'short'});
+  await click(page,'#workCompare');
+  await page.locator('#workProgress').filter({hasText:'已结束'}).waitFor();
+  const count=reads().length;
+  await page.locator('#workScope input[value=common]').check();
+  const short=comparison.locator('.work-project').filter({hasText:'远航'});
+  assert.match(await short.innerText(),/共同起点/);
+  assert.match(await short.innerText(),/30 分钟/);
+  assert.match(await comparison.innerText(),/48 小时/);
+  assert.deepEqual(await short.locator('.work-slice b').allTextContents(),['20%','75%','10%']);
+  assert.deepEqual(await short.locator('.work-slice small').allTextContents(),['共 20 次','共 800,000','共 4,000']);
+  assert.doesNotMatch(await comparison.locator('.work-project').filter({hasText:'无 @lead'}).innerText(),/%/);
+  assert.doesNotMatch(await comparison.locator('.work-project').filter({hasText:'覆盖不足'}).innerText(),/%/);
+  assert.equal(reads().length,count,'scope switch must reuse the comparison snapshot');
+  await fit();await shot('comparison');
+  await click(page,'#workCompare');
+  const hold=()=>{
+    let release;const wait=new Promise(resolve=>{release=resolve});
+    for(const id of [a,b])f.states.get(id).waitUsage=wait;
+    return ()=>{release();for(const id of [a,b])delete f.states.get(id).waitUsage}
+  };
+  const resume=hold(),n=reads().length;
+  try{
+    const first=waitRead();
+    await click(page,'#workCompare');await first;await frames(page);
+    assert.equal(reads().length,n+2,'bounded parallelism');
+    await click(page,'#workCompare');await hidden(page,'#workComparison')
+  }finally{resume()}
+  await frames(page);assert.equal(reads().length,n+2,'queued requests ran after cancel');
+  const held=hold();
+  try{
+    const first=waitRead();
+    await click(page,'#workCompare');await first;
+    await choose('limited','#workReport .work-warn')
+  }finally{held()}
+  await hidden(page,'#workComparison');await frames(page);
+  assert.doesNotMatch(await report.innerText(),/%/);
+  assert.match(await report.innerText(),/项目归属未核实/);
+  assert.match(await report.innerText(),/多项目冲突/);
+  await person('dev').locator('summary').click();
+  await shot('partial');
+  await choose(b,'#workReport .work-messages p');
+  assert.doesNotMatch(await report.innerText(),/负责人占比/);
+  await choose(a,'#workReport .work-metrics b');
+  await page.setViewportSize({width:360,height:812});
+  await fit();await shot('mobile');
+  await click(page,'#workCompare');
+  await page.locator('#workProgress').filter({hasText:'已结束'}).waitFor();
+  await fit();await shot('mobile-compare');await click(page,'#workCompare');
+  await person('design').locator('summary').click();
+  assert.match(await person('design').innerText(),/可确认轮次\s+未知/);
+  await fit();await shot('mobile-detail');
+  await page.keyboard.press('Escape');await hidden(page,'#commsStats');
+  assert.equal(f.actions.length,0)
+}
+
 const cases={
+  async workload(page,f){await checkWorkload(page,f)},
   async usage(page,f){await checkUsage(page,f)},
   async daemon(page,f){await checkDaemon(page,f)},
   async kinds(page,f){await checkKinds(page,f)},

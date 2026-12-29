@@ -17,6 +17,7 @@ For changes to interaction, layout, the board, or animation, install Node.js 22.
 
 ```powershell
 node --test tests/relations.test.cjs tests/role-motion.test.cjs tests/board-fps.test.cjs
+node --test tests/desktop-usage.test.cjs tests/workload.test.cjs
 ```
 
 For integration tests, install Chrome or Edge. The following commands keep browser test dependencies out of the source tree.
@@ -26,10 +27,13 @@ npm install --prefix .local/uiqa --no-save --package-lock=false playwright-core
 $env:NODE_PATH = (Resolve-Path .local/uiqa/node_modules).Path
 $env:HIAI_QA_BIN = (Resolve-Path target/release/hiai.exe).Path
 node tests/ui/gravity.cjs --case=proximity
+node tests/ui/gravity.cjs --case=workload
 node tests/ui/board.cjs
 ```
 
 Set `HIAI_QA_CHROME` to the browser executable if it is in a nonstandard location. Run `node tests/ui/gravity.cjs` without a case selector for all workbench scenarios.
+
+For desktop metering, `cargo test --locked --test usage --test usage_coverage --test workload` exercises synthetic usage records, multi-root checks and both time windows. The coverage tests create hard links inside disposable test directories. Run them on a filesystem that permits this operation. A setup permission error leaves the link checks unverified. Never use a real conversation or account directory as a fixture.
 
 For the per-user daemon, run `cargo test --locked --test daemon` and `node --test tests/daemon-ui.test.cjs`. Use `node tests/ui/gravity.cjs --case=daemon` for the UI fixtures and `node tests/ui/daemon-live.cjs` for two real local workbench processes in an isolated test home. Both browser tests accept `--shots`. They do not register a Windows login item.
 

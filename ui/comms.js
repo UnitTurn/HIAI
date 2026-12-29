@@ -75,7 +75,9 @@ const CommsStats=(()=>{
   const coverage=(s,key)=>valid(s.requests)&&valid(s[key])?count(s[key])+'/'+count(s.requests):'未知';
   const partial=(s,key)=>valid(s.requests)&&valid(s[key])&&s[key]<s.requests;
   const colors=['#9da9ff','#74c8fb','#ff9d91','#6fdfc0','#bf9cf8','#a2b4ca','#efbd73'];
-  let chosen='',sequence=0,refreshTimer=0,desktop=false;
+  const views=['stats','usage','workload'];
+  let chosen='',sequence=0,refreshTimer=0,view='stats';
+  const desktop=()=>view==='workload'?Workload:DesktopUsage;
   let reading=null,dirty=false;
 
   function metric(key,name,value,foot=''){
@@ -152,20 +154,21 @@ const CommsStats=(()=>{
     const ticket=++sequence;
     const changed=id!==chosen;
     chosen=id;updatePicker();
-    const current=()=>dialog.open&&ticket===sequence&&id===chosen;
+    const requested=view;
+    const current=()=>dialog.open&&ticket===sequence&&id===chosen&&view===requested;
     if(changed){report.replaceChildren();dialog.scrollTop=0}
     if(!streamReady||!id||!enabled(rowFor(id))){
       const text='这个项目暂不可用，请选择其他项目。';
-      if(desktop)return DesktopUsage.clear(text);
+      if(view!=='stats')return desktop().clear(text);
       report.replaceChildren();note.textContent=text;
       report.removeAttribute('aria-busy');return
     }
-    if(desktop){
-      const job=reading=DesktopUsage.load(id,()=>current()&&desktop&&streamReady&&enabled(rowFor(id)),background);
+    if(view!=='stats'){
+      const job=reading=desktop().load(id,()=>current()&&streamReady&&enabled(rowFor(id)),background);
       try{await job}finally{
         if(reading===job){
           reading=null;
-          if(dirty&&desktop)invalidate()
+          if(dirty&&view!=='stats')invalidate()
         }
       }
       return
@@ -185,29 +188,33 @@ const CommsStats=(()=>{
   }
   function open(id,usage=false){
     if(!streamReady||!enabled(rowFor(id)))return;
-    selectTab(usage);
+    selectTab(usage==='workload'?'workload':usage?'usage':'stats');
     dialog.showModal();sync(id)
   }
-  function selectTab(usage){
-    if(usage===desktop)return;
-    desktop=usage;
-    for(const [name,selected] of [['stats',!usage],['usage',usage]]){
+  function selectTab(next){
+    if(next===view)return;
+    if(view!=='stats')desktop().clear();
+    view=next;
+    $('usageTools').hidden=view==='stats';
+    for(const name of views){
+      const selected=name===view;
       const tab=$(name+'Tab');
       tab.setAttribute('aria-selected',selected);tab.tabIndex=selected?0:-1;
       $(name+'Panel').hidden=!selected
     }
     dialog.scrollTop=0;
     report.replaceChildren();note.textContent='';report.removeAttribute('aria-busy');
-    if(!desktop)DesktopUsage.clear();
     if(dialog.open)sync()
   }
-  for(const tab of [$('statsTab'),$('usageTab')]){
-    tab.onclick=()=>selectTab(tab===$('usageTab'));
+  for(const name of views){
+    const tab=$(name+'Tab');
+    tab.onclick=()=>selectTab(name);
     tab.onkeydown=e=>{
       if(!['ArrowRight','ArrowLeft','Home','End'].includes(e.key))return;
       e.preventDefault();
-      const next=e.key==='Home'?false:e.key==='End'?true:!desktop;
-      selectTab(next);$(next?'usageTab':'statsTab').focus()
+      const i=views.indexOf(name)+(e.key==='ArrowRight'?1:-1);
+      const next=e.key==='Home'?views[0]:e.key==='End'?views.at(-1):views[(i+views.length)%views.length];
+      selectTab(next);$(next+'Tab').focus()
     }
   }
   // Only an actual invalidation can schedule a read. Coalesce bursts of
@@ -215,22 +222,25 @@ const CommsStats=(()=>{
   function invalidate(){
     if(!dialog.open)return;
     if(!streamReady||!enabled(rowFor(chosen))){sync();return}
+    if(view==='workload'&&Workload.comparing()){
+      updatePicker();Workload.reconcile();return
+    }
     // Usage pulses share the workbench stream. Coalesce bursts and let an
     // outstanding read finish before scheduling one trailing refresh.
-    if(desktop&&reading){dirty=true;return}
-    if(!refreshTimer)refreshTimer=setTimeout(()=>sync(chosen,true),desktop?800:200);
+    if(view!=='stats'&&reading){dirty=true;return}
+    if(!refreshTimer)refreshTimer=setTimeout(()=>sync(chosen,true),view==='stats'?200:800);
   }
   function close(){if(dialog.open)dialog.close()}
   dialog.onclose=()=>{
     if(dialog.open)return;
     clearTimeout(refreshTimer);refreshTimer=0;
     ++sequence;chosen='';report.replaceChildren();note.textContent='';report.removeAttribute('aria-busy');
-    selectTab(false)
+    selectTab('stats')
   };
   picker.onchange=()=>sync(picker.value);
   $('statsRefresh').onclick=()=>sync();
   $('usageRange').onchange=$('usageRetry').onclick=()=>sync();
   $('statsClose').onclick=close;
   $('teamStats').onclick=$('logStats').onclick=()=>open(activeProject);
-  return {open,close,invalidate,usageChanged(){if(desktop&&dialog.open)invalidate()}}
+  return {open,close,invalidate,usageChanged(){if(view!=='stats'&&dialog.open)invalidate()}}
 })();

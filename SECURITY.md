@@ -11,6 +11,7 @@ HIAI assumes a trusted local operating-system account, a trusted executable, and
 - Use local filesystems for the SQLite mailbox and file notifications. Network shares and sync tools can break delivery or expose messages.
 
 - Desktop metering reads structured usage fields from the currently bound native sessions of enrolled projects. The per-user `.hiai-user/desktop-usage/` ledgers contain model labels, timestamps, counts, source cursors and deduplication digests. Keep these, local rate files and real usage screenshots private. The read-only board cannot query usage. See [desktop metering](docs/usage.md).
+- A Codex conversation can work across several roots. For verified multi-root bindings, `bound_session` includes activity across those roots within that conversation after binding. This check applies only to metering. It does not authorize notifications, wake-ups or routing. Role participation counts use message metadata only. Treat aggregate activity and relationships as private. See [coverage](docs/usage-coverage.md).
 
 ## Before connecting an agent
 
