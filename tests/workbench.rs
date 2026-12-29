@@ -441,10 +441,12 @@ fn event_stream(lab: &Bench) -> impl FnMut() -> String {
 }
 
 fn events_at(addr: &str, key: &str) -> impl FnMut() -> String {
+    events_with_timeout(addr, key, Duration::from_secs(5))
+}
+
+fn events_with_timeout(addr: &str, key: &str, timeout: Duration) -> impl FnMut() -> String {
     let mut socket = TcpStream::connect(addr).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    socket.set_read_timeout(Some(timeout)).unwrap();
     write!(socket,"GET /api/events HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nAuthorization: Bearer {key}\r\n\r\n").unwrap();
     let mut reader = BufReader::new(socket);
     let mut next_event = move || {
@@ -1057,4 +1059,205 @@ fn classified_notes_refresh_the_workbench_without_notifying_a_host_or_disclosing
     assert_eq!(inbox["messages"][0]["id"], receipt["id"]);
     assert!(inbox["messages"][0]["reply_command"].is_null());
     assert!(bench.ok("state", &project, Value::Null)["messages"][0]["read_at"].is_number());
+}
+
+// An authenticated console runs outside the failing sender process. Two
+// managers compete for a single notice. No real desktop, user profile,
+// browser, model, shell callback or second message is involved.
+#[test]
+fn native_failure_recovers_without_new_mail_and_updates_the_existing_edge() {
+    let home = Arc::new(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap());
+    let stub = home.path().join("codex.exe");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/notify.rs");
+    let built = Command::new("rustc")
+        .arg("--edition=2024")
+        .arg(source)
+        .arg("-o")
+        .arg(&stub)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let start = || {
+        let mut c = cli(home.path());
+        c.args(["ui", "--all"])
+            .env("CODEX_APP_RUNTIME_CLI_PATH", &stub);
+        Bench::start(home.clone(), c)
+    };
+    let lab = start();
+    let id = lab.create("runtime-test", "development");
+    let root = lab.path("runtime-test");
+    let peer = uuid::Uuid::new_v4().to_string();
+    let sql = rusqlite::Connection::open(root.join(".hiai/mail.sqlite3")).unwrap();
+    let call = |as_peer: bool, args: &[&str]| {
+        let mut c = cli(home.path());
+        if as_peer {
+            c.env("CODEX_THREAD_ID", &peer);
+        }
+        let out = c
+            .env(
+                "CODEX_APP_RUNTIME_CLI_PATH",
+                home.path().join("absent/codex.exe"),
+            )
+            .arg("--project")
+            .arg(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    fs::write(root.join("team.toml"),
+        "version=1\n[team]\nname='runtime'\n[[members]]\nrole='audit'\nharness='codex'\nmode='existing'\ninstructions='fixture'\n").unwrap();
+    call(true, &["whoami"]);
+    call(true, &["team", "bind", "@audit"]);
+    assert_eq!(call(false, &["team", "up"])["state"], "ready");
+    // Active legacy desktop with no turn listener uses the native path.
+    sql.execute(
+        "UPDATE peers SET lifecycle='active' WHERE address=?",
+        [format!("codex:{peer}")],
+    )
+    .unwrap();
+    let other = start();
+    let mut event = event_stream(&lab);
+    let request = [
+        "send",
+        "@audit",
+        "private-test-body",
+        "--key",
+        "notice-test",
+    ];
+    let queued = call(false, &request);
+    assert_eq!(queued["route"], "retry_pending", "{queued}");
+    let message = queued["id"].as_str().unwrap();
+    let snapshot = lab.ok("traffic", &id, Value::Null);
+    assert_eq!(snapshot["messages"][0]["route"], "retry_pending");
+    let cursor = format!(
+        "X-HIAI-After: {}\r\nX-HIAI-Generation: {}\r\n",
+        snapshot["cursor"],
+        snapshot["generation"].as_str().unwrap()
+    );
+    let current = || {
+        let (status, delta) = lab.with_headers("traffic", &id, Value::Null, &cursor);
+        assert_eq!(status, 200);
+        assert_eq!(delta["reset"], false);
+        assert_eq!(delta["messages"], json!([]));
+        assert_eq!(delta["cursor"], snapshot["cursor"]);
+        assert_eq!(delta["updates"][0]["seq"], snapshot["cursor"]);
+        assert!(!delta.to_string().contains("private-test-body"));
+        delta["updates"][0]["route"].as_str().unwrap().to_owned()
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        assert_eq!(event(), "update");
+        if current() == "codex_queued" {
+            break;
+        }
+        assert!(std::time::Instant::now() < until);
+    }
+    // No reread of the inbox and no second message caused the change.
+    let log = home.path().join("notice-count.txt");
+    let expected = format!("{peer} {message}\n");
+    assert_eq!(fs::read_to_string(&log).unwrap(), expected);
+    let saved = call(false, &["status", message]);
+    assert_eq!(saved["route"], "codex_queued");
+    assert!(saved["read_ms"].is_null());
+    let same = call(false, &request);
+    assert_eq!(same["duplicate"], true);
+    assert_eq!(same["id"], message);
+    assert_eq!(call(true, &["read", message])["acknowledged"], true);
+    assert_eq!(event(), "update");
+    assert_eq!(current(), "read");
+    assert_eq!(
+        sql.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        sql.query_row("SELECT COUNT(*) FROM hiai_push_recovery", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), expected);
+    drop(event);
+    drop(other);
+    drop(lab);
+
+    // No management listener is present for the next enqueue. A restart
+    // must discover the durable ticket even though it missed both pulses.
+    let orphan = call(
+        false,
+        &[
+            "send",
+            "@audit",
+            "private-test-body",
+            "--key",
+            "restart-test",
+        ],
+    );
+    assert_eq!(orphan["route"], "retry_pending");
+    let pending_id = orphan["id"].as_str().unwrap();
+    let retired = call(
+        false,
+        &[
+            "send",
+            "@audit",
+            "private-test-body",
+            "--key",
+            "already-read",
+        ],
+    );
+    let signed = retired["id"].as_str().unwrap();
+    assert_eq!(call(true, &["read", signed])["acknowledged"], true);
+    // Optional wall-clock test crosses the full 63.5 s local lock backoff.
+    // This switch exists only in the disposable test, never in HIAI.
+    let long = std::env::var_os("HIAI_QA_LONG_LOCK").is_some();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join(".hiai/team.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let started = std::time::Instant::now();
+    let reopened = start();
+    let mut received = events_with_timeout(&reopened.addr, &reopened.key, Duration::from_secs(45));
+    std::thread::sleep(if long {
+        Duration::from_secs(70)
+    } else {
+        Duration::from_millis(2300)
+    });
+    assert_eq!(
+        sql.query_row(
+            "SELECT attempt FROM hiai_push_recovery WHERE message_id=? AND claimed_at IS NULL",
+            [pending_id],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), expected);
+    drop(lock);
+    let until = std::time::Instant::now() + Duration::from_secs(45);
+    while sql
+        .query_row("SELECT COUNT(*) FROM hiai_push_recovery", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+        != 0
+    {
+        assert_eq!(received(), "update");
+        assert!(std::time::Instant::now() < until);
+    }
+    assert_eq!(
+        call(false, &["status", pending_id])["route"],
+        "codex_queued"
+    );
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        format!("{expected}{peer} {pending_id}\n")
+    );
+    eprintln!(
+        "recovered after restart and lock release in {:?}, one notification",
+        started.elapsed()
+    );
 }

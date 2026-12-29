@@ -301,7 +301,7 @@ const Gravity=(()=>{
        directory.slice(page*pageSize,(page+1)*pageSize);
     const n=edit.length;
     const sig=JSON.stringify([w,h,available,collectionWarning,detail?1:zoom,page,edit.map(p=>[p.id,p.name,p.alpha,p.project?.state,p.project?.sleeping,p.project?.offline,
-      streams.get(p.id)?.generation,streams.get(p.id)?.cursor,p.members.map(m=>[m.role,m.title,m.phase,m.mode,m.lifecycle])])]);
+      streams.get(p.id)?.generation,streams.get(p.id)?.cursor,streams.get(p.id)?.revision,p.members.map(m=>[m.role,m.title,m.phase,m.mode,m.lifecycle])])]);
     if(detail){
       if(!force&&teamKey===sig&&nodeLayer.querySelector('[data-idx]')){
         nodeLayer.querySelectorAll('[data-idx]').forEach(b=>b.setAttribute('aria-pressed',edit[0].members[Number(b.dataset.idx)]?.role===selected));
@@ -425,32 +425,56 @@ const Gravity=(()=>{
     const filter=$('spaceFilter').value;
     return collection.filter(m=>filter==='all'||(filter==='mine')===(m.from==='operator'||m.to==='operator'))
   }
+  const feedLabels={
+    retry_pending:'恢复中',push_failed:'通知失败',delivery_unknown:'结果待确认',team_failed:'托管失败',
+    agentapi_accepted:'已通知',hook_signal:'已通知',hook_notice:'已通知',peer_signal:'已通知',
+    codex_queued:'已入队',codex_steered:'已提交',codex_resumed:'已恢复',
+    read:'已签收',replied:'已回复',silent:'静默',team_receipt:'已签收',team_replied:'已回复',
+    team_queued:'排队中',team_running:'处理中'
+  };
+  function updateLine(line,m){
+    const route=m.route||'unknown';
+    if(line.dataset.route===route)return;
+    line.dataset.route=route;
+    const label=Object.hasOwn(feedLabels,route)?feedLabels[route]:m.reply?'回复':'发送';
+    const [sender,dest]=edgeCaption(m);
+    line.querySelector('span').textContent=label;
+    line.style.setProperty('--ink',m.fail?'#ff866c':shades(m.projectId)[3]);
+    line.title=m.title+' · '+stamp(m.ts,true)+(m.reply&&label!=='回复'?' · 回复':'')+' · '+label+' · 回放这条通信';
+    line.setAttribute('aria-label',line.title+' '+sender+' → '+dest)
+  }
   function renderFeed(){
     $('spaceTraffic').classList.toggle('folded',collapsed);
     $('spaceFold').setAttribute('aria-expanded',!collapsed);
     const visible=timeline();
-    const key=JSON.stringify([focusId,$('spaceFilter').value,visible.slice(0,4).map(x=>[x.projectId,x.seq,x.ts,x.title,x.generation,x.fail,x.reply])]);
-    if(feedKey===key)return;
+    const rows=visible.slice(0,4),node=$('spaceFeed');
+    const key=JSON.stringify([focusId,$('spaceFilter').value,rows.map(x=>[x.projectId,x.seq,x.ts,x.title,x.generation,x.reply])]);
+    // A receipt changes only the label and ink. Keep keyboard focus and
+    // any manual replay highlight on the original button.
+    if(feedKey===key){
+      rows.forEach((m,i)=>updateLine(node.children[i],m));
+      return
+    }
     feedKey=key;
-    const node=$('spaceFeed');node.replaceChildren();
+    node.replaceChildren();
     $('spaceReplay').disabled=!visible.length;
     if(!visible.length){
       const empty=document.createElement('p');empty.textContent=collection.length?'尚无此类通信':'等待团队通信';node.append(empty)
     }
-    for(const m of visible.slice(0,4)){
+    for(const m of rows){
       const line=document.createElement('button');
       line.dataset.replay=m.seq;line.dataset.projectId=m.projectId;
-      line.title=m.title+' · '+stamp(m.ts,true)+' · 回放这条通信';
       const [sender,dest]=edgeCaption(m);
-      line.setAttribute('aria-label',line.title+' '+sender+' → '+dest);
-      line.style.setProperty('--ink',m.fail?'#ff866c':shades(m.projectId)[3]);
-      line.innerHTML='<time>'+esc(clock(m.ts))+'</time><i></i><b>'+esc(sender)+'</b>'+icon(dest==='内部通信'?'relay':m.reply?'sendBack':'flight')+'<b>'+esc(dest)+'</b><span>'+(m.fail?'未送达':m.reply?'回复':'发送')+'</span>'+icon('play');
+      line.innerHTML='<time>'+esc(clock(m.ts))+'</time><i></i><b>'+esc(sender)+'</b>'+icon(dest==='内部通信'?'relay':m.reply?'sendBack':'flight')+'<b>'+esc(dest)+'</b><span></span>'+icon('play');
+      updateLine(line,m);
       line.onclick=()=>{cancelReplay();sendLight(m,true);hint('回放 · '+clock(m.ts)+'   '+edgeCaption(m).join(' → '))};
       node.append(line)
     }
   }
   function sendLight(m,replay=false){
-    if(streams.get(m.projectId)?.generation!==m.generation)return;
+    const stream=streams.get(m.projectId);
+    if(!stream||stream.generation!==m.generation)return;
+    if(replay)m=stream.latest.find(edge=>edge.seq===m.seq)||m;
     const key=shownTab==='space'?'space':shownTab==='team'&&mode==='graph'&&activeProject===m.projectId?'team':null;
     window.dispatchEvent(new CustomEvent('hiai:signal',{detail:{projectId:m.projectId,seq:m.seq,from:m.from,to:m.to,replay}}));
     if(!key||document.hidden)return;
@@ -506,29 +530,18 @@ const Gravity=(()=>{
     }
   }
   async function edgePage(p,prev){
-    let state=prev,delta=[];
+    let state=prev;
+    const {accept,arrivals:delta}=Relations.traffic(p.id,prev,{
+      status:m=>typeof m.route==='string'?{route:m.route,fail:failed(m.route)}:null,
+      details:m=>({title:teamName(p),reply:m.reply===true})
+    });
     for(let batch=0;batch<32;batch++){
       const h={...headers,'X-HIAI-Project':p.id};
       if(state){h['X-HIAI-After']=String(state.cursor);h['X-HIAI-Generation']=state.generation}
       const res=await fetch('/api/traffic',{headers:h});
       if(!res.ok)throw Error('通信元数据暂不可用');
       const next=await res.json();
-      if(next.project_id!==p.id||!Array.isArray(next.messages)||!Array.isArray(next.members)||!Number.isSafeInteger(next.cursor))throw Error('团队通信快照无效');
-      const snapshot=!state||next.reset||next.generation!==state.generation;
-      if(snapshot)delta=[];
-      const cache=snapshot?[]:state.latest.slice();
-      const begin=cache.length;
-      let last=snapshot?0:state.cursor;
-      for(const m of next.messages){
-        if(!Number.isSafeInteger(m.seq)||m.seq<=last||m.seq>next.cursor)continue;
-        last=m.seq;
-        const edge={projectId:p.id,generation:next.generation,title:teamName(p),seq:m.seq,ts:m.ts,
-          from:m.from,to:m.to,reply:m.reply===true,fail:failed(m.route)};
-        cache.push(edge);if(!snapshot)delta.push(edge)
-      }
-      if(!snapshot&&next.cursor<state.cursor||next.more&&next.cursor<=(state?.cursor||0))throw Error('团队通信游标无效');
-      const links=Relations.weights(cache.slice(begin),Date.now(),snapshot?null:state.links,snapshot?next.gravity:null);
-      state={members:next.members,cursor:next.cursor,generation:next.generation,latest:cache.slice(-64),links};
+      state=accept(next);
       if(!next.more)return {state,delta};
     }
     throw Error('增量跨度过大，已停止读取')
@@ -555,9 +568,9 @@ const Gravity=(()=>{
     }
     await Promise.all(Array.from({length:Math.min(5,queue.length)},worker));
     if(oldGeneration.some(([id,g])=>streams.get(id)?.generation!==g)){
-      closeDirectory();cancelReplay();hint('');activate('');
-      for(const f of Object.values(canvases))f.pulses=f.pulses.filter(m=>streams.get(m.projectId)?.generation===m.generation)
+      closeDirectory();cancelReplay();hint('');activate('')
     }
+    for(const f of Object.values(canvases))if(f.pulses.length)f.pulses=Relations.syncPulses(f.pulses,streams);
     directory=list.filter(p=>p.members||p.team_name||streams.get(p.id)?.members.length).map(theTeam).sort((a,b)=>a.index-b.index);
     collection=directory.flatMap(p=>streams.get(p.id)?.latest||[]).sort((a,b)=>b.ts-a.ts||b.seq-a.seq);
     const missing=projects.filter(p=>!enabled(p)).length;

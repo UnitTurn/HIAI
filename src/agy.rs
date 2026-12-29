@@ -435,18 +435,30 @@ fn explicit_project_mismatch_cannot_be_overridden_by_a_roster() {
     }
 }
 
-fn confirmed(result: &[u8], metadata: bool) -> bool {
+fn confirmed_metadata(result: &[u8]) -> bool {
     let Ok(obj) = serde_json::from_slice::<serde_json::Value>(result) else {
         return false;
     };
     if obj.get("error").is_some_and(|v| !v.is_null() && v != "") {
         return false;
     }
-    if metadata {
-        obj["response"]["conversationMetadata"]["metadata"].is_object()
-    } else {
-        true
-    }
+    obj["response"]["conversationMetadata"]["metadata"].is_object()
+}
+
+/// A successful CLI exit alone does not confirm which conversation accepted the notice.
+pub(crate) fn send_confirmed(result: &[u8], to: Peer) -> bool {
+    let Ok(obj) = json_response(result) else {
+        return false;
+    };
+    let sent = &obj["response"]["sendMessage"];
+    sent["recipientId"] == to.id.to_string()
+        && (sent["error"].is_null() || sent["error"] == "")
+        && [&obj, &obj["response"], sent].into_iter().all(|part| {
+            ["accepted", "success"].iter().all(|field| {
+                part.get(*field)
+                    .is_none_or(|flag| flag.as_bool() == Some(true))
+            })
+        })
 }
 
 #[cfg(test)]
@@ -606,7 +618,8 @@ fn metadata_query(hub: &Command, to: Peer) -> Command {
     query
 }
 
-pub fn invoke(to: Peer, notice: &str, project_id: Option<&str>) -> Result<()> {
+/// Discovery and metadata lookups are read-only. Only the returned command can send.
+pub(crate) fn send_command(to: Peer, notice: &str, project_id: Option<&str>) -> Result<Command> {
     let hubs = local(project_id)?;
     let mut cmd = if hubs.len() == 1 {
         hubs.into_iter().next().unwrap()
@@ -615,7 +628,7 @@ pub fn invoke(to: Peer, notice: &str, project_id: Option<&str>) -> Result<()> {
         for hub in hubs {
             let query = metadata_query(&hub, to);
             if let Ok(out) = crate::transport::run_child(query, "AgentAPI metadata")
-                && confirmed(&out, true)
+                && confirmed_metadata(&out)
             {
                 hits.push(hub)
             }
@@ -626,12 +639,5 @@ pub fn invoke(to: Peer, notice: &str, project_id: Option<&str>) -> Result<()> {
         hits.pop().unwrap()
     };
     cmd.args(["send-message", &to.id.to_string(), notice]);
-    let out = crate::transport::run_child(cmd, "Antigravity AgentAPI")?;
-    if !out.is_empty()
-        && serde_json::from_slice::<serde_json::Value>(&out).is_ok()
-        && !confirmed(&out, false)
-    {
-        bail!("AgentAPI 未接受消息");
-    }
-    Ok(())
+    Ok(cmd)
 }

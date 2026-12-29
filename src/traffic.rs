@@ -41,6 +41,8 @@ fn route(s: &str) -> &'static str {
         "silent",
         "stored_offline",
         "read",
+        "replied",
+        "retry_pending",
         "hook_notice",
         "reply_signal",
         "peer_signal",
@@ -86,22 +88,34 @@ struct Endpoint {
 
 type Masses = BTreeMap<(usize, usize), f64>;
 
+#[derive(Clone, Copy)]
+enum Window {
+    History,
+    Newer(i64),
+    Receipts(i64),
+}
+
 /// SQL selects only the edge shape. The chain walk rejects late replies to
 /// mail from before either role was bound, including replies to replies.
 /// Stream a complete snapshot once, retaining only the latest page and one
-/// scalar per unordered pair. Deltas still read at most PAGE + 1 edges.
+/// scalar per unordered pair. A delta reads at most PAGE + 1 new edges
+/// and at most SNAPSHOT previous states. Both use the same grant, binding
+/// boundaries, reply ancestry, and SQLite snapshot.
 fn edges(
     db: &Store,
     nodes: &[Endpoint],
-    after: Option<i64>,
+    window: Window,
     at: i64,
 ) -> Result<(Vec<Edge>, bool, Masses)> {
     let mut masses = Masses::new();
     if nodes.len() < 2 {
         return Ok((Vec::new(), false, masses));
     }
-    let page = if after.is_some() { PAGE } else { SNAPSHOT };
-    let order = if after.is_some() { "ASC" } else { "DESC" };
+    let (bound, cursor, order, page, limit) = match window {
+        Window::History => (">", 0, "DESC", SNAPSHOT, -1_i64),
+        Window::Newer(n) => (">", n, "ASC", PAGE, (PAGE + 1) as i64),
+        Window::Receipts(n) => ("<=", n, "DESC", SNAPSHOT, SNAPSHOT as i64),
+    };
     let rows = vec!["(?,?,?,?)"; nodes.len()].join(",");
     let mut args: Vec<Sql> = Vec::new();
     for (index, n) in nodes.iter().enumerate() {
@@ -112,19 +126,21 @@ fn edges(
             n.verified_ms.into(),
         ]);
     }
-    let limit = if after.is_some() {
-        (PAGE + 1) as i64
-    } else {
-        -1
-    };
-    args.extend([after.unwrap_or(0).into(), limit.into()]);
+    args.extend([cursor.into(), limit.into()]);
     let sql = format!(
         "WITH visible(address,idx,cutoff,since) AS (VALUES {rows})
-         SELECT m.seq,m.created,a.idx,b.idx,substr(m.route,1,32),m.parent IS NOT NULL
+         SELECT m.seq,m.created,a.idx,b.idx,
+           CASE WHEN m.route='silent' THEN 'silent'
+                WHEN m.read_at IS NOT NULL AND EXISTS(
+                    SELECT 1 FROM messages r WHERE r.parent=m.id AND r.seq>m.seq AND r.seq<={MAX_SAFE}
+                      AND r.sender=m.dest AND r.dest=m.sender
+                      AND r.created BETWEEN MAX(a.since,b.since) AND {MAX_SAFE}) THEN 'replied'
+                WHEN m.read_at IS NOT NULL THEN 'read'
+                ELSE substr(m.route,1,32) END,m.parent IS NOT NULL
            FROM messages m
            CROSS JOIN visible a ON a.address=m.sender
            CROSS JOIN visible b ON b.address=m.dest
-           WHERE a.address<>b.address AND m.seq>? AND m.seq<={MAX_SAFE} AND m.created BETWEEN 0 AND {MAX_SAFE}
+           WHERE a.address<>b.address AND m.seq>0 AND m.seq{bound}? AND m.seq<={MAX_SAFE} AND m.created BETWEEN 0 AND {MAX_SAFE}
              AND m.seq>MAX(a.cutoff,b.cutoff) AND m.created>=MAX(a.since,b.since)
              AND (m.parent IS NULL OR EXISTS (
                  WITH RECURSIVE lineage(seq,parent,sender,dest) AS (
@@ -146,7 +162,7 @@ fn edges(
     let mut found = Vec::with_capacity(page);
     let mut more = false;
     while let Some(r) = rows.next()? {
-        if after.is_some() && found.len() == page {
+        if matches!(window, Window::Newer(_)) && found.len() == page {
             more = true;
             break;
         }
@@ -155,7 +171,7 @@ fn edges(
         let to = usize::try_from(r.get::<_, i64>(3)?)?;
         ensure!(from < nodes.len() && to < nodes.len(), "invalid endpoint");
         let route = route(r.get_ref(4)?.as_str()?);
-        if after.is_none() && !failed(route) {
+        if matches!(window, Window::History) && !failed(route) {
             let hours = (at - ts).max(0) as f64 / HOUR_MS as f64;
             let mass = 0.9_f64.powf(hours);
             if mass > 0.0 {
@@ -173,7 +189,7 @@ fn edges(
             });
         }
     }
-    if after.is_none() {
+    if !matches!(window, Window::Newer(_)) {
         found.reverse();
     }
     Ok((found, more, masses))
@@ -305,11 +321,26 @@ fn page(db: &Store, project: &str, headers: &HeaderMap) -> Result<Value> {
                 .is_some_and(|v| v.as_bytes() == generation.as_bytes())
         });
     let at = crate::store::now();
-    let (messages, more, masses) = edges(db, &endpoints, after, at)?;
+    let (messages, more, masses) = edges(
+        db,
+        &endpoints,
+        after.map_or(Window::History, Window::Newer),
+        at,
+    )?;
     let cursor = messages.last().map(|e| e.seq).or(after).unwrap_or(0);
     let mut result = json!({"project_id":project,"state":state,"members":members,"messages":messages,
         "cursor":cursor,"more":more,"reset":after.is_none(),"generation":generation});
-    if after.is_none() {
+    if let Some(n) = after {
+        // The message cursor is append-only. An acknowledgement, failed
+        // push or recovery changes an existing row without advancing it.
+        let (older, _, _) = edges(db, &endpoints, Window::Receipts(n), at)?;
+        result["updates"] = Value::Array(
+            older
+                .into_iter()
+                .map(|e| json!({"seq":e.seq,"route":e.route}))
+                .collect(),
+        );
+    } else {
         let pairs = masses.into_iter().map(|((from, to), mass)| {
             json!({"from":endpoints[from].role,"to":endpoints[to].role,"mass":mass})
         }).collect::<Vec<_>>();
@@ -602,6 +633,43 @@ mod tests {
     }
 
     #[test]
+    fn receipt_changes_replace_old_routes_without_replaying_private_or_visible_edges() -> Result<()>
+    {
+        let f = Lab::create()?;
+        f.edge(2, &f.lead, &f.review, None)?;
+        f.edge(3, &f.stranger, &f.review, None)?;
+        f.db.conn
+            .execute("UPDATE messages SET route='push_failed'", [])?;
+        let failed = f.get(&Value::Null)?;
+        assert_eq!(failed["cursor"], 2);
+        assert_eq!(failed["messages"][0]["route"], "push_failed");
+        assert_eq!(failed["gravity"]["pairs"], json!([]));
+        for expected in ["retry_pending", "agentapi_accepted", "read"] {
+            if expected == "read" {
+                f.db.conn.execute(
+                    "UPDATE messages SET route='push_failed',read_at=17 WHERE seq=2",
+                    [],
+                )?;
+            } else {
+                f.db.conn
+                    .execute("UPDATE messages SET route=? WHERE seq=2", [expected])?;
+            }
+            let delta = f.get(&failed)?;
+            assert_eq!(delta["messages"], json!([]));
+            assert_eq!(delta["cursor"], 2);
+            assert_eq!(delta["updates"], json!([{"seq":2,"route":expected}]));
+            assert!(!delta.to_string().contains("private-"));
+        }
+        f.edge(4, &f.review, &f.lead, Some(2))?;
+        let replied = f.get(&failed)?;
+        assert_eq!(replied["updates"], json!([{"seq":2,"route":"replied"}]));
+        assert_eq!(replied["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(replied["messages"][0]["seq"], 4);
+        assert_eq!(f.get(&Value::Null)?["messages"][0]["route"], "replied");
+        Ok(())
+    }
+
+    #[test]
     fn bounded_snapshot_catches_up_bursts_without_replaying_route_updates() -> Result<()> {
         let f = Lab::create()?;
         let tx = f.db.conn.unchecked_transaction()?;
@@ -635,6 +703,11 @@ mod tests {
         let same = f.get(&c)?;
         assert_eq!(same["generation"], initial["generation"]);
         assert_eq!(same["messages"], json!([]));
+        assert_eq!(same["updates"].as_array().unwrap().len(), SNAPSHOT);
+        assert_eq!(
+            same["updates"][SNAPSHOT - 1],
+            json!({"seq":360,"route":"team_replied"})
+        );
         assert_eq!(same["reset"], false);
         f.db.conn
             .execute("UPDATE hiai_team_runtime SET revision=NULL", [])?;

@@ -878,6 +878,11 @@ fn serve_local(
     key: Option<String>,
     fps: Option<u8>,
 ) -> Result<Value> {
+    let monitor_global = !board_only && root.is_none();
+    let recovery = crate::recovery::Signals::default();
+    let recovery_signal = recovery.clone();
+    let health_changed = Arc::new(Notify::new());
+    let health_signal = health_changed.clone();
     let library = Arc::new(Library::new(root)?);
     let (events, _) = watch::channel(false);
     let tx = events.clone();
@@ -885,6 +890,20 @@ fn serve_local(
     let subscribed = writers.clone();
     let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         if event.is_ok_and(|e| {
+            if monitor_global && !matches!(e.kind, notify::EventKind::Access(_)) {
+                for path in &e.paths {
+                    recovery_signal.changed(path);
+                }
+            }
+            if monitor_global
+                && !matches!(e.kind, notify::EventKind::Access(_))
+                && e.paths.iter().any(|p| {
+                    p.ends_with(".hiai-user/projects/health.pulse")
+                        || p.ends_with(".hiai-user/health.pulse")
+                })
+            {
+                health_signal.notify_one();
+            }
             !matches!(e.kind, notify::EventKind::Access(_))
                 && e.paths.iter().any(|p| {
                     p.ends_with("team.pulse")
@@ -940,6 +959,25 @@ fn serve_local(
                 .unwrap_or(&listener)
                 .local_addr()?
                 .to_string();
+            if monitor_global && let Some(board) = extra.as_ref() {
+                let watched = Arc::downgrade(&directories);
+                let scoped = library.clone();
+                recovery.start(library.clone(), move || {
+                    if let Some(dirs) = watched.upgrade()
+                        && let Ok(mut dirs) = dirs.lock()
+                        && let Ok(paths) = scoped.watch_paths()
+                    {
+                        dirs.sync(paths);
+                    }
+                });
+                crate::health::start(
+                    crate::health::Ports {
+                        ui: listener.local_addr()?.port(),
+                        board: board.local_addr()?.port(),
+                    },
+                    health_changed,
+                );
+            }
             let board_key = key.unwrap_or_else(|| Uuid::new_v4().simple().to_string());
             let board_url = format!("http://{board_host}/#{board_key}");
             let board = board::site(

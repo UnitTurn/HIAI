@@ -116,7 +116,10 @@
   };
 
   async function pull(id,abort){
-    let previous=cached.get(id), arrivals=[];
+    let previous=cached.get(id);
+    const {accept,arrivals}=Relations.traffic(id,previous,{
+      status:m=>typeof m.fail==='boolean'?{fail:m.fail}:null,limit:512
+    });
     for(let batch=0;batch<32;batch++){
       const headers={'X-HIAI-Project':id};
       if(previous){
@@ -126,20 +129,7 @@
       const response=await api('/api/board/traffic',abort,headers);
       if(!response)return null;
       const data=await response.json();
-      if(data.project_id!==id||!Number.isSafeInteger(data.cursor)||!Array.isArray(data.members)||!Array.isArray(data.messages))throw Error('invalid snapshot');
-      const reset=!previous||data.reset||data.generation!==previous.generation;
-      if(reset)arrivals=[];
-      let last=reset?0:previous.cursor;
-      const edges=[];
-      for(const m of data.messages){
-        if(!Number.isSafeInteger(m.seq)||m.seq<=last||m.seq>data.cursor)continue;
-        const edge={from:m.from,to:m.to,ts:m.ts,fail:m.fail===true};
-        last=m.seq;edges.push(edge);
-        if(!reset&&arrivals.length<512)arrivals.push({...edge,projectId:id,generation:data.generation})
-      }
-      if(!reset&&data.cursor<previous.cursor||data.more&&data.cursor<=(previous?.cursor||0))throw Error('invalid cursor');
-      const links=Relations.weights(edges,Date.now(),reset?null:previous.links,reset?data.gravity:null);
-      previous={cursor:data.cursor,generation:data.generation,members:data.members,links};
+      previous=accept(data);
       if(!data.more)return {previous,arrivals}
     }
     return null
@@ -170,9 +160,9 @@
     }
     teams=current.sort((a,b)=>aliases.get(a.id)-aliases.get(b.id));
     cached=new Map(teams.map(({id})=>[id,results.get(id).previous]));
-    const signature=JSON.stringify(teams.map(({id})=>[id,cached.get(id).generation,cached.get(id).cursor]));
+    const signature=JSON.stringify(teams.map(({id})=>[id,cached.get(id).generation,cached.get(id).cursor,cached.get(id).revision]));
     if(signature!==version){
-      field.pulses=field.pulses.filter(m=>cached.get(m.projectId)?.generation===m.generation);
+      field.pulses=Relations.syncPulses(field.pulses,cached);
       version=signature;paint()
     }
     state('live');backoff=750;

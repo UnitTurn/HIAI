@@ -169,8 +169,9 @@ function fixture(scenario) {
       const reset=after===undefined || gen!==s.generation;
       const visible=s.traffic.filter(m=>reset||m.seq>Number(after));
       const messages=reset?visible:visible.slice(0,scenario==='signals'?1:32);
+      const updates=reset?[]:s.traffic.filter(m=>m.seq<=Number(after)).slice(-64).map(({seq,route})=>({seq,route}));
       const members=s.snap.team.members.map(({role,title,harness,phase,mode,lifecycle})=>({role,title,harness,phase,mode,lifecycle}));
-      return json({project_id:project,state:s.snap.team.state,generation:s.generation,members,messages,
+      return json({project_id:project,state:s.snap.team.state,generation:s.generation,members,messages,updates,
         cursor:messages.at(-1)?.seq||s.traffic.at(-1)?.seq||0,more:messages.length<visible.length,reset})
     }
     if(route==='/api/action'){
@@ -491,10 +492,17 @@ async function checkSignals(page,f){
   assert.equal(f.requests.find(r=>r.route==='/api/traffic'&&r.project===a&&r.after==='102')?.gen,'gen-'+a);
   const feed=await page.locator('#spaceFeed').innerText();
   assert.ok(!feed.includes('仅限对话区')&&!feed.includes('新增内容')&&!feed.includes('data-nonmarkup'));
-  f.states.get(a).snap.messages.at(-1).read_at=Date.now();
-  f.states.get(a).traffic.at(-1).route='team_completed';
-  await trafficAfter(f,page,a);
+  const record=page.locator('#spaceFeed [data-project-id="'+a+'"][data-replay="'+msg.seq+'"]');
+  await record.focus();
+  for(const [route,label] of [['retry_pending','恢复中'],['push_failed','通知失败'],['delivery_unknown','结果待确认'],['read','已签收']]){
+    const pageData=await trafficAfter(f,page,a,()=>{f.states.get(a).traffic.at(-1).route=route});
+    assert.equal(pageData.messages.length,0);
+    assert.equal(await record.locator('span').textContent(),label);
+    assert.ok((await record.getAttribute('aria-label')).includes(label));
+    assert.ok(await record.evaluate(el=>el===document.activeElement),'receipt replaced the focused row')
+  }
   assert.equal((await status(page)).events.length,1,'receipt update replayed an existing ID');
+  f.states.get(a).traffic.at(-1).route='replied';
   const other=f.append(b,'dev','review','不同项目同序号');
   const second=f.append(a,'dev','operator','第一条回复',{parent:msg.mid});
   const third=f.append(a,'lead','review','第二条转交');
@@ -504,6 +512,7 @@ async function checkSignals(page,f){
   const live=(await status(page)).events.filter(s=>!s.replay);
   assert.equal(live.length,4,'unexpected duplicate or missing pages');
   assert.equal(new Set(live.map(s=>s.projectId+':'+s.seq)).size,4);
+  assert.equal(await record.locator('span').textContent(),'已回复');
   await page.locator('#spaceFeed [data-replay]').first().click();
   await page.waitForFunction(()=>window.__gravityQA.events.some(ev=>ev.replay));
   const replay=(await status(page)).events.filter(s=>s.replay);
@@ -658,7 +667,8 @@ async function checkWake(page,f){
   const request=s.snap.messages.at(-1);
   for(const [route,label] of [
     ['wake_queued','已进入原生队列，等待唤醒'],['wake_pending','等待唤醒确认'],
-    ['wake_deferred','已保存，等待原会话接收'],['delivery_unknown','已保存消息，通知状态未知，请勿重复发送'],
+    ['wake_deferred','已保存，等待原会话接收'],['retry_pending','已保存消息，通知自动恢复中，请勿重复发送'],
+    ['push_failed','已保存消息，原会话通知失败'],['delivery_unknown','已保存消息，通知结果待确认，请勿重复发送'],
     ['wake_attention','已唤醒，需在原会话确认'],['codex_resumed','原会话已恢复，等待签收']
   ]){
     await trafficAfter(f,page,a,()=>{request.route=route});

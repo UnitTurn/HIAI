@@ -1,0 +1,454 @@
+//! Optional local health checks for the global workbench. No model is
+//! involved in collecting counters or deciding whether an incident is new.
+mod scan;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    cli::{self, Text},
+    global::Profile,
+    identity::{Host, Peer},
+    intent::Kind,
+    native_roles,
+    projects::Library,
+    store::{Store, now},
+    team,
+};
+use anyhow::{Context, Result, ensure};
+use clap::Subcommand;
+use rusqlite::{OptionalExtension, params};
+use scan::{Issue, Snapshot};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{path::Path, sync::Arc, time::Duration};
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+const HOUR: i64 = 3_600_000;
+const INTERVAL: Duration = Duration::from_secs(3600);
+
+#[derive(Subcommand)]
+pub(crate) enum Command {
+    /// 只读检查已登记项目，不发送消息，不改变告警状态。
+    Check,
+    /// 查询上一次工作台巡检、下次时间及告警投递记录。
+    Status,
+    /// 由全局工作台每小时巡检，异常只发给当前项目指定的桌面原会话。
+    Enable {
+        #[arg(long)]
+        to: String,
+        /// 如需检查独立壁纸看板，指定该用户已有的本机固定端口。
+        #[arg(long,value_parser=clap::value_parser!(u16).range(1..))]
+        board_port: Option<u16>,
+    },
+    /// 关闭本用户的工作台巡检，不删除任何消息或会话。
+    Disable,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Ports {
+    pub ui: u16,
+    pub board: u16,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
+struct Target {
+    project: String,
+    role: String,
+    address: String,
+    binding: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    id: String,
+    issues: Vec<Issue>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    at_ms: i64,
+    message_id: String,
+    route: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    version: u8,
+    target: Target,
+    from_ms: i64,
+    board_port: Option<u16>,
+    last: Option<Snapshot>,
+    pending: Option<Pending>,
+    receipt: Option<Receipt>,
+    blocked: bool,
+}
+
+fn read(p: &Profile) -> Result<Option<State>> {
+    let Some(bytes) = p.health_bytes()? else {
+        return Ok(None);
+    };
+    let state: Option<State> = serde_json::from_slice(&bytes).context("巡检设置格式无效")?;
+    if let Some(ref s) = state {
+        ensure!(
+            s.version == 1
+                && Uuid::parse_str(&s.target.project).is_ok()
+                && Uuid::parse_str(&s.target.binding).is_ok()
+                && s.from_ms > 0,
+            "不兼容的巡检设置"
+        );
+    }
+    Ok(state)
+}
+
+fn resolve_target(profile: &Profile, root: &Path, role: &str) -> Result<Target> {
+    let root = profile.checked_root(root)?;
+    let id = profile
+        .registered_id(&root)
+        .context("运维角色必须在已授权项目中")?;
+    let library = Library::new(None)?;
+    ensure!(library.resolve(&id)? == root, "项目授权已变化");
+    let db = Store::inspect(&root)?;
+    let peer = team::lookup(&db, role)?;
+    let member =
+        native_roles::active_member(&db, peer)?.context("只允许已绑定的桌面原会话接收巡检告警")?;
+    ensure!(
+        matches!(peer.host, Host::Codex | Host::Agy) && profile.hooks_ok(&root, peer.host),
+        "接收角色缺少可用的桌面钩子"
+    );
+    let pins = native_roles::pins(&db.conn)?;
+    let pin = native_roles::matching(&pins, &member).context("接收角色未绑定")?;
+    ensure!(peer == pin.peer, "接收角色身份变化");
+    Ok(Target {
+        project: id,
+        role: member.role,
+        address: peer.to_string(),
+        binding: pin.token.clone(),
+    })
+}
+
+fn show(state: Option<&State>) -> Value {
+    let Some(s) = state else {
+        return json!({"enabled":false});
+    };
+    json!({"enabled":true,"runner":"ui --all","interval_minutes":60,
+       "recipient":format!("@{}",s.target.role),"board_port":s.board_port,
+       "monitoring_from_ms":s.from_ms,
+       "last":s.last,"next_due_ms":s.last.as_ref().map(|scan|scan.checked_ms.saturating_add(HOUR)),
+       "last_alert":s.receipt,"recipient_unavailable":s.blocked,
+       "pending_alert":s.pending.is_some()})
+}
+
+pub(crate) fn command(c: Option<Command>, project: Option<&Path>) -> Result<Value> {
+    let profile = Profile::discover()?;
+    let root = || -> Result<_> {
+        Ok(if let Some(p) = project {
+            p.to_owned()
+        } else {
+            std::env::current_dir()?
+        })
+    };
+    match c.unwrap_or(Command::Check) {
+        Command::Status => {
+            let state = read(&profile)?;
+            let mut view = show(state.as_ref());
+            if let Some(s) = state {
+                let current = target_store(&profile, &s.target);
+                view["binding_valid"] = json!(current.is_ok());
+                if let (Ok(db), Some(receipt)) = (current, &s.receipt)
+                    && let Ok(Some((read, route))) = alert_status(&db, &s.target, receipt)
+                {
+                    view["last_alert_read"] = json!(read);
+                    if valid_route(&route) {
+                        view["last_alert"]["route"] = json!(route);
+                    }
+                }
+            }
+            Ok(view)
+        }
+        Command::Check => {
+            let state = read(&profile)?;
+            let at = now();
+            let from = state.as_ref().map_or(at - HOUR, |s| s.from_ms);
+            let report = scan::collect(&profile, from, at, None, state.and_then(|s| s.board_port))?;
+            Ok(json!({"mode":"read_only","report":report}))
+        }
+        Command::Enable { to, board_port } => {
+            let _lock = profile.lock_health()?;
+            if let Some(port) = board_port {
+                ensure!(
+                    profile.has_board(port),
+                    "只允许本用户已初始化的独立看板端口"
+                );
+            }
+            let target = resolve_target(&profile, &root()?, &to)?;
+            if let Some(s) = read(&profile)? {
+                ensure!(
+                    target == s.target && s.board_port == board_port,
+                    "已有不同的运维接收设置，需先显式关闭原配置"
+                );
+                return Ok(show(Some(&s)));
+            }
+            let state = State {
+                version: 1,
+                target,
+                board_port,
+                from_ms: now() - HOUR,
+                last: None,
+                receipt: None,
+                pending: None,
+                blocked: false,
+            };
+            profile.save_health(&serde_json::to_vec(&state)?, true)?;
+            Ok(show(Some(&state)))
+        }
+        Command::Disable => {
+            if profile.health_bytes()?.is_none() {
+                return Ok(show(None));
+            }
+            let _lock = profile.lock_health()?;
+            profile.save_health(b"null", true)?;
+            Ok(show(None))
+        }
+    }
+}
+
+fn body(issues: &[Issue]) -> String {
+    let mut s = String::from(
+        "[HIAI Rust 自动巡检] 发现新增或加重的异常。以下仅为脱敏运行数据。请在本运维会话按需只读核对并报告，不重启服务、不代收或重发业务消息。\n",
+    );
+    for issue in issues.iter().take(24) {
+        let label = issue
+            .project
+            .as_deref()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .map(|id| format!("项目 {}", &id.simple().to_string()[..8]))
+            .unwrap_or_else(|| "本机".into());
+        s.push_str(&format!(
+            "{label} · {} × {}\n",
+            issue.code.label(),
+            issue.count
+        ));
+    }
+    if issues.len() > 24 {
+        s.push_str(&format!(
+            "另有 {} 项，详见本机巡检状态。\n",
+            issues.len() - 24
+        ));
+    }
+    s
+}
+
+// Inspect a pinned project again before using an old ticket or displaying
+// its acknowledgement. No mailbox body or error text is needed.
+fn target_store(profile: &Profile, target: &Target) -> Result<Store> {
+    let root = Library::new(None)?.resolve(&target.project)?;
+    ensure!(
+        resolve_target(profile, &root, &target.role)? == *target,
+        "接收绑定已变化"
+    );
+    Store::inspect(&root)
+}
+
+fn valid_route(route: &str) -> bool {
+    !route.is_empty()
+        && route.len() <= 48
+        && route.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+}
+
+fn alert_status(db: &Store, target: &Target, receipt: &Receipt) -> Result<Option<(bool, String)>> {
+    let op = team::operator_id(db)?.context("缺少操作员")?;
+    Ok(db
+        .conn
+        .query_row(
+            "SELECT read_at IS NOT NULL,route FROM messages WHERE sender=?1 AND dest=?2 AND id=?3
+           AND request_key GLOB 'hiai-health-*'",
+            params![op.to_string(), target.address, receipt.message_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+fn ticket(id: &str) -> Result<String> {
+    Ok(format!("hiai-health-{}", Uuid::parse_str(id)?))
+}
+
+// A process can exit after the mailbox commits and before the receipt is
+// saved. Resolve that ticket *before* combining new incidents with old ones.
+// Otherwise an already-used key could be paired with a different payload.
+fn reconcile(profile: &Profile, state: &mut State) -> Result<()> {
+    let Some(pending) = &state.pending else {
+        return Ok(());
+    };
+    let db = target_store(profile, &state.target)?;
+    let op = team::operator_id(&db)?.context("缺少操作员")?;
+    let prior = db
+        .conn
+        .query_row(
+            "SELECT created,id,route FROM messages WHERE sender=?1 AND dest=?2 AND request_key=?3",
+            params![op.to_string(), state.target.address, ticket(&pending.id)?],
+            |r| {
+                Ok(Receipt {
+                    at_ms: r.get(0)?,
+                    message_id: r.get(1)?,
+                    route: r.get(2)?,
+                })
+            },
+        )
+        .optional()?;
+    if let Some(receipt) = prior {
+        Uuid::parse_str(&receipt.message_id)?;
+        ensure!(valid_route(&receipt.route), "告警状态异常");
+        state.receipt = Some(receipt);
+        state.pending = None;
+        state.blocked = false;
+    }
+    Ok(())
+}
+
+fn deliver(profile: &Profile, target: &Target, notice: &Pending, at: i64) -> Result<Receipt> {
+    let library = Library::new(None)?;
+    let root = library.resolve(&target.project)?;
+    let _gate = team::gate(&root, false)?;
+    let recipient: Peer = target.address.parse()?;
+    ensure!(
+        resolve_target(profile, &root, &target.role)? == *target,
+        "运维原会话或绑定发生变化"
+    );
+    let mut db = Store::open_registered(&root)?;
+    let from = team::operator_id(&db)?.context("运维项目没有本机操作员")?;
+    ensure!(library.resolve(&target.project)? == root, "项目已撤销");
+    // One local operator channel, no impersonation of a native team member.
+    // The immutable ticket lets the mailbox handle a crash after insertion.
+    let key = ticket(&notice.id)?;
+    let r = cli::send(
+        &mut db,
+        from,
+        recipient,
+        Text {
+            text: body(&notice.issues),
+            key: Some(key),
+            kind: Some(Kind::Alert),
+            ..Default::default()
+        },
+        None,
+        0,
+        None,
+    )?;
+    Ok(Receipt {
+        at_ms: at,
+        message_id: r["id"].as_str().context("缺少告警 ID")?.to_owned(),
+        route: r["route"].as_str().context("缺少告警回执")?.to_owned(),
+    })
+}
+
+fn due(state: &State, at: i64) -> i64 {
+    state.last.as_ref().map_or(0, |r| {
+        if at < r.checked_ms {
+            0
+        } else {
+            (r.checked_ms.saturating_add(HOUR) - at).max(0)
+        }
+    })
+}
+
+// Save the ticket before dispatch. On ambiguous outcomes keep the mailbox's
+// existing key. Never send a second copy to a fallback recipient.
+fn apply(
+    state: &mut State,
+    report: Snapshot,
+    mut save: impl FnMut(&State) -> Result<()>,
+    send: impl FnOnce(&Target, &Pending, i64) -> Result<Receipt>,
+) -> Result<()> {
+    let at = report.checked_ms;
+    let previous = state
+        .last
+        .as_ref()
+        .map(|r| r.issues.as_slice())
+        .unwrap_or_default();
+    let mut changes = report.new_issues(previous);
+    if let Some(old) = state.pending.take() {
+        for old_item in old.issues {
+            if let Some(current) = report
+                .issues
+                .iter()
+                .find(|i| i.project == old_item.project && i.code == old_item.code)
+                && !changes.contains(current)
+            {
+                changes.push(current.clone());
+            }
+        }
+        changes.sort_by(|a, b| (&a.project, a.code).cmp(&(&b.project, b.code)));
+        if !changes.is_empty() {
+            state.pending = Some(Pending {
+                id: old.id,
+                issues: changes.clone(),
+            })
+        }
+    }
+    if !changes.is_empty() && state.pending.is_none() {
+        state.pending = Some(Pending {
+            id: Uuid::new_v4().to_string(),
+            issues: changes,
+        });
+    }
+    state.last = Some(report);
+    state.blocked = false;
+    if let Some(ref item) = state.pending {
+        save(state)?;
+        match send(&state.target, item, at) {
+            Ok(receipt) => {
+                state.receipt = Some(receipt);
+                state.pending = None;
+            }
+            Err(_) => state.blocked = true,
+        }
+    }
+    save(state)
+}
+
+fn tick(ports: Ports, at: i64) -> Result<Duration> {
+    let profile = Profile::discover()?;
+    if profile.health_bytes()?.is_none() {
+        return Ok(INTERVAL);
+    }
+    let Ok(_guard) = profile.lock_health() else {
+        return Ok(Duration::from_secs(30));
+    };
+    let Some(mut s) = read(&profile)? else {
+        return Ok(INTERVAL);
+    };
+    let left = due(&s, at);
+    if left > 0 {
+        return Ok(Duration::from_millis(left as u64));
+    }
+    let snapshot = scan::collect(&profile, s.from_ms, at, Some(ports), s.board_port)?;
+    let prior = reconcile(&profile, &mut s);
+    apply(
+        &mut s,
+        snapshot,
+        |state| profile.save_health(&serde_json::to_vec(state)?, false),
+        |target, item, at| {
+            prior?;
+            deliver(&profile, target, item, at)
+        },
+    )?;
+    Ok(Duration::from_millis(due(&s, now()).max(1000) as u64))
+}
+
+pub(crate) fn start(ports: Ports, changed: Arc<Notify>) {
+    tokio::spawn(async move {
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let _ = tokio::time::timeout(delay, changed.notified()).await;
+            delay = match tokio::task::spawn_blocking(move || tick(ports, now())).await {
+                Ok(Ok(next)) => next,
+                _ => {
+                    eprintln!("HIAI 巡检未完成，请在本机检查 health status");
+                    INTERVAL
+                }
+            };
+        }
+    });
+}

@@ -141,6 +141,11 @@ pub enum Action {
     },
     /// 列出本机已登记的项目与团队摘要，不打开会话。
     Projects,
+    /// 本机 HIAI 的只读健康检查及异常通知配置。
+    Health {
+        #[command(subcommand)]
+        command: Option<crate::health::Command>,
+    },
     /// 只读查看当前项目自 0.8 起记录的分类、宿主调用和已报告模型用量。
     Stats {
         /// 仅统计最近 N 小时。
@@ -548,6 +553,19 @@ pub(crate) fn send(
         let response = received?;
         result["request_id"] = json!(request.id);
         result["elapsed_ms"] = json!(started.elapsed().as_millis());
+        // A background recovery may have completed while ask was waiting.
+        // Preserve the original disposition for diagnostics, but do not tell
+        // the caller to keep waiting for a push that already succeeded.
+        if route == "retry_pending"
+            && let Ok(current) = db.get(who, &row.id)
+            && current.route != route
+        {
+            result["initial_route"] = json!(route);
+            result["route"] = json!(current.route);
+            if let Some(obj) = result.as_object_mut() {
+                obj.remove("warning");
+            }
+        }
         if let Some(reply) = response {
             if reply.reply_to.as_deref() == Some(request.id.as_str()) {
                 result["reply"] = view(db, who, &reply, true)?;
@@ -624,6 +642,10 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
     }
     if matches!(cli.cmd, Action::Projects) {
         return Ok(crate::projects::Library::new(None)?.catalog()?.0);
+    }
+    if let Action::Health { command } = cli.cmd {
+        ensure!(cli.as_peer.is_none(), "巡检不接受 --as 指定身份");
+        return crate::health::command(command, cli.project.as_deref());
     }
     if let Action::Board { port, no_open, fps } = cli.cmd {
         let key = if port == 0 {

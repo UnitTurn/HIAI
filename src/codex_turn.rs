@@ -246,6 +246,9 @@ pub(crate) fn boundary(
         }
     }
     tx.commit()?;
+    if !ids.is_empty() {
+        db.traffic_changed();
+    }
     Ok(Some(ids))
 }
 

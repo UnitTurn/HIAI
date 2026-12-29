@@ -6,9 +6,9 @@ const Relations=(()=>{
   const key=(a,b)=>JSON.stringify(a<b?[a,b]:[b,a]);
   const decay=ms=>.90**(Math.max(0,ms)/3600000);
   // A snapshot includes the current bindings' entire history as pair totals.
-  // A delta contributes only new events; no accumulation from rendered frames
-  // or from the 64-row replay buffer. At most 36 pairs for eight roles + core.
-  function weights(history=[],now=Date.now(),previous=null,gravity=null){
+  // Deltas add new edges and adjust only edges whose failure flag flipped.
+  // The replay buffer is never added to a snapshot's pair totals.
+  function weights(history=[],now=Date.now(),previous=null,gravity=null,corrections=[]){
     if(!Number.isFinite(now))now=Date.now();
     const pairs=new Map();
     if(gravity){
@@ -23,13 +23,65 @@ const Relations=(()=>{
         const cool=decay(now-previous.now);
         for(const [k,v] of previous.pairs)pairs.set(k,v*cool)
       }
-      for(const m of history){
-        if(m.fail||m.from===m.to||!Number.isFinite(m.ts))continue;
+      function adjust(m,sign){
+        if(m.from===m.to||!Number.isFinite(m.ts))return;
         const id=key(m.from,m.to);
-        pairs.set(id,(pairs.get(id)||0)+decay(now-m.ts))
+        pairs.set(id,Math.max(0,(pairs.get(id)||0)+sign*decay(now-m.ts)))
       }
+      for(const m of corrections)adjust(m,m.fail?-1:1);
+      for(const m of history)if(!m.fail)adjust(m,1)
     }
     return {now,pairs,pair:(a,b)=>pairs.get(key(a,b))||0}
+  }
+  // Stage one pull privately. A later page can correct an earlier arrival
+  // before it animates, without mutating the last committed frame on abort.
+  function traffic(id,previous,{status,details,limit=Infinity}){
+    const arrivals=[];
+    let latest=previous?previous.latest.map(m=>({...m})):[];
+    function accept(page){
+      const {generation,cursor,members,messages}=page;
+      if(page.project_id!==id||!Number.isSafeInteger(cursor)||!Array.isArray(members)||!Array.isArray(messages))throw Error('invalid traffic snapshot');
+      const reset=!previous||page.reset||generation!==previous.generation;
+      let last=reset?0:previous.cursor;
+      if(cursor<last||page.more&&cursor===last)throw Error('invalid traffic cursor');
+      const corrections=[],fresh=[];
+      if(reset){latest=[];arrivals.length=0}
+      else if(Array.isArray(page.updates)&&page.updates.length){
+        const updates=new Map(page.updates.map(u=>[u.seq,u]));
+        for(const edge of latest){
+          const row=updates.get(edge.seq);
+          if(!row)continue;
+          const patch=status(row);
+          if(!patch)continue;
+          if(patch.fail!==edge.fail)corrections.push(edge);
+          Object.assign(edge,patch)
+        }
+      }
+      for(const m of messages){
+        const {seq,ts,from,to}=m;
+        if(!Number.isSafeInteger(seq)||seq<=last||seq>cursor)continue;
+        last=seq;
+        const edge={projectId:id,generation,seq,ts,from,to,fail:false,...details?.(m),...status(m)};
+        fresh.push(edge);
+        if(!reset&&arrivals.length<limit)arrivals.push(edge)
+      }
+      const links=weights(fresh,Date.now(),reset?null:previous.links,reset?page.gravity:null,corrections);
+      // A correction can change the layout even at an unchanged cursor.
+      const revision=(previous?.revision||0)+Number(reset||corrections.length>0);
+      latest=latest.concat(fresh).slice(-64);
+      previous={members,cursor,generation,latest,links,revision};
+      return previous
+    }
+    return {accept,arrivals}
+  }
+  function syncPulses(pulses,streams){
+    return pulses.filter(pulse=>{
+      const stream=streams.get(pulse.projectId);
+      if(!stream||stream.generation!==pulse.generation)return false;
+      const edge=stream.latest.find(m=>m.seq===pulse.seq);
+      if(edge)pulse.fail=edge.fail;
+      return true
+    })
   }
   function leader(members){
     const marked=members.findIndex(m=>m.lead===true);
@@ -167,5 +219,5 @@ const Relations=(()=>{
     }
     return nodes
   }
-  return {weights,arrange,leader}
+  return {weights,traffic,syncPulses,arrange,leader}
 })();

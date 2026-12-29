@@ -12,7 +12,9 @@ function routeText(route){
     steering:'正在通知当前轮次',codex_steered:'已提交至当前轮次，等待签收',
     agentapi_accepted:'AGY 已接收通知，等待回复',hook_pending:'已保存，等待原会话在安全点接收',
     stored_offline:'会话离线，已保存消息',push_failed:'已保存消息，原会话通知失败',
-    delivery_unknown:'已保存消息，通知状态未知，请勿重复发送',read:'已签收'
+    retry_pending:'已保存消息，通知自动恢复中，请勿重复发送',
+    delivery_unknown:'已保存消息，通知结果待确认，请勿重复发送',
+    team_failed:'托管处理失败',read:'已签收',replied:'已回复'
   })[route]||'已存入原会话收件箱'
 }
 function sessionState(p){

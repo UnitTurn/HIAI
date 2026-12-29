@@ -1,0 +1,329 @@
+//! Only counters and stable issue codes cross project boundaries. No prompt,
+//! message body, reply text, command output, session ID or error text is read
+//! from the message and job tables for health checks.
+use super::{HOUR, Ports};
+use crate::{global::Profile, identity::Host, projects::Library, store::Store, team};
+use anyhow::{Result, ensure};
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+    net::{Ipv4Addr, SocketAddrV4, TcpStream},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Code {
+    Registry,
+    Project,
+    Team,
+    CodexHooks,
+    AgyHooks,
+    Offline,
+    Delivery,
+    Backlog,
+    Stuck,
+    Duplicate,
+    Workbench,
+    Board,
+    Wallpaper,
+}
+
+impl Code {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Registry => "项目登记不可用",
+            Self::Project => "项目收件箱或授权异常",
+            Self::Team => "团队配置或握手异常",
+            Self::CodexHooks => "Codex 钩子异常",
+            Self::AgyHooks => "AGY 钩子异常",
+            Self::Offline => "原会话离线",
+            Self::Delivery => "未解决的投递异常",
+            Self::Backlog => "普通消息积压超过一小时",
+            Self::Stuck => "投递任务长时间未结束",
+            Self::Duplicate => "幂等键或回复关系重复",
+            Self::Workbench => "工作台无响应",
+            Self::Board => "配套看板无响应",
+            Self::Wallpaper => "独立看板无响应",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub(super) struct Issue {
+    pub project: Option<String>,
+    pub code: Code,
+    pub count: u64,
+    /// Detect a new failed item even when another one cleared in the same hour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_seq: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct Snapshot {
+    pub checked_ms: i64,
+    pub projects: usize,
+    pub teams: usize,
+    pub ready: usize,
+    pub sleeping: usize,
+    pub offline: usize,
+    pub unread: u64,
+    pub silent_unread: u64,
+    pub services: BTreeMap<String, bool>,
+    pub issues: Vec<Issue>,
+}
+
+impl Snapshot {
+    pub(super) fn issue(&mut self, project: Option<&str>, code: Code, count: u64) {
+        if count > 0 {
+            self.issues.push(Issue {
+                project: project.map(str::to_owned),
+                code,
+                count,
+                latest_seq: None,
+            });
+        }
+    }
+
+    pub(super) fn new_issues(&self, previous: &[Issue]) -> Vec<Issue> {
+        self.issues
+            .iter()
+            .filter(|i| {
+                !previous.iter().any(|p| {
+                    i.project == p.project
+                        && i.code == p.code
+                        && i.count <= p.count
+                        && i.latest_seq <= p.latest_seq
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn service(&mut self, name: &str, port: u16, code: Code, marker: &str) {
+        let ok = http(port, marker);
+        self.services.insert(name.to_owned(), ok);
+        if !ok {
+            self.issue(None, code, 1)
+        }
+    }
+}
+
+// Probe only HIAI's own loopback document. No credentials, redirects, DNS,
+// proxy, cross-host discovery or browser actions.
+pub(super) fn http(port: u16, marker: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let Ok(mut s) = TcpStream::connect_timeout(&addr.into(), Duration::from_secs(1)) else {
+        return false;
+    };
+    let timeout = Some(Duration::from_secs(1));
+    if s.set_write_timeout(timeout).is_err()
+        || s.set_read_timeout(timeout).is_err()
+        || write!(
+            s,
+            "GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 8192];
+    while bytes.len() < 128 * 1024 && Instant::now() < deadline {
+        let Ok(n) = s.read(&mut buf) else {
+            return false;
+        };
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        if !bytes.starts_with(b"HTTP/1.1 200 ") && bytes.len() >= 13 {
+            return false;
+        }
+        if let Some(body) = bytes.windows(4).position(|x| x == b"\r\n\r\n")
+            && bytes[body + 4..]
+                .windows(marker.len())
+                .any(|x| x == marker.as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct Project {
+    ready: usize,
+    sleeping: usize,
+    offline: usize,
+    unread: u64,
+    quiet: u64,
+    issues: Vec<(Code, u64, Option<i64>)>,
+    team: bool,
+}
+
+fn project(db: &Store, profile: &Profile, from: i64, at: i64) -> Result<Project> {
+    let mut issues = Vec::new();
+    let info = team::status(db);
+    let (mut ready, mut sleeping, mut offline, mut is_team) = (0, 0, 0, false);
+    match info {
+        Ok(data) if data["state"] == "ready" => {
+            is_team = true;
+            let mut codex = false;
+            let mut agy = false;
+            for member in data["members"].as_array().into_iter().flatten() {
+                match member["phase"].as_str() {
+                    Some("ready") => ready += 1,
+                    Some("sleeping") => sleeping += 1,
+                    Some("offline") => offline += 1,
+                    _ => {}
+                }
+                if member["mode"] == "native" {
+                    codex |= member["native_host"] == "codex";
+                    agy |= member["native_host"] == "agy" || member["native_host"] == "agy-cli";
+                }
+            }
+            if codex && !profile.hooks_ok(&db.root, Host::Codex) {
+                issues.push((Code::CodexHooks, 1, None));
+            }
+            if agy && !profile.hooks_ok(&db.root, Host::Agy) {
+                issues.push((Code::AgyHooks, 1, None));
+            }
+            if offline > 0 {
+                issues.push((Code::Offline, offline as u64, None));
+            }
+        }
+        Ok(d)
+            if matches!(
+                d["state"].as_str(),
+                Some("draft" | "stopped" | "empty" | "starting")
+            ) => {}
+        _ => issues.push((Code::Team, 1, None)),
+    }
+    // Existing unread history is counted for the local status display.
+    // Alert only for new, unresolved actionable mail. Never feed back a
+    // monitor delivery failure into a second alert to the same recipient.
+    let (unread, quiet): (i64, i64) = db.conn.query_row(
+        "SELECT count(*) FILTER(WHERE route<>'silent'),count(*) FILTER(WHERE route='silent')
+         FROM messages WHERE read_at IS NULL",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut incidents = db.conn.prepare(
+        "WITH open AS (
+           SELECT seq,CASE
+             WHEN route IN ('delivery_unknown','push_failed','team_failed','stored_offline','wake_attention') THEN 1
+             WHEN created<=?2 AND route IN ('wake_pending','wake_queued','wake_deferred','retry_pending',
+               'codex_queued','codex_resumed','agentapi_accepted','hook_signal','hook_notice','hook_pending','codex_steered') THEN 2
+             WHEN (route IN ('team_queued','team_running') AND created<=?3)
+               OR (route IN ('pushing','waking','steering') AND created<=?4) THEN 3
+             END incident
+           FROM messages WHERE read_at IS NULL AND created BETWEEN ?1 AND ?5
+             AND NOT (sender GLOB 'operator:*' AND coalesce(request_key,'') GLOB 'hiai-health-*')
+         ) SELECT incident,count(*),max(seq) FROM open WHERE incident IS NOT NULL GROUP BY incident")?;
+    let rows = incidents.query_map(
+        params![from, at - HOUR, at - 2 * HOUR, at - 600_000, at],
+        |r| {
+            let code = match r.get::<_, i64>(0)? {
+                1 => Code::Delivery,
+                2 => Code::Backlog,
+                _ => Code::Stuck,
+            };
+            Ok((
+                code,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        },
+    )?;
+    for row in rows {
+        issues.push(row?);
+    }
+    let duplicate:i64=db.conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE created>=?1 AND request_key IS NOT NULL
+           GROUP BY sender,request_key HAVING COUNT(*)>1)) +
+         (SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE created>=?1 AND parent IS NOT NULL
+           GROUP BY parent HAVING COUNT(*)>1))",[from],|r|r.get(0))?;
+    if duplicate > 0 {
+        issues.push((Code::Duplicate, duplicate as u64, None));
+    }
+    Ok(Project {
+        ready,
+        sleeping,
+        offline,
+        unread: unread as u64,
+        quiet: quiet as u64,
+        issues,
+        team: is_team,
+    })
+}
+
+pub(super) fn collect(
+    profile: &Profile,
+    from: i64,
+    at: i64,
+    services: Option<Ports>,
+    wallpaper: Option<u16>,
+) -> Result<Snapshot> {
+    let library = Library::new(None)?;
+    let mut summary = Snapshot {
+        checked_ms: at,
+        ..Default::default()
+    };
+    if let Some(ports) = services {
+        summary.service("workbench", ports.ui, Code::Workbench, "id=\"version\"");
+        summary.service("board", ports.board, Code::Board, "id=\"boardCanvas\"");
+    }
+    if let Some(port) = wallpaper {
+        if profile.has_board(port) {
+            summary.service("wallpaper", port, Code::Wallpaper, "id=\"boardCanvas\"");
+        } else {
+            summary.services.insert("wallpaper".into(), false);
+            summary.issue(None, Code::Wallpaper, 1)
+        }
+    }
+    let Ok((entries, bad)) = profile.registrations() else {
+        summary.issue(None, Code::Registry, 1);
+        return Ok(summary);
+    };
+    summary.issue(None, Code::Registry, bad as u64);
+    summary.projects = entries.len();
+    for entry in entries {
+        let id = &entry.id;
+        let read = || -> Result<Project> {
+            let root = library.resolve(id)?;
+            let db = Store::inspect(&root)?;
+            db.conn.busy_timeout(Duration::from_millis(800))?;
+            let tx = db.conn.unchecked_transaction()?;
+            let view = project(&db, profile, from, at)?;
+            tx.commit()?;
+            ensure!(library.resolve(id)? == root, "项目已撤销");
+            Ok(view)
+        };
+        match read() {
+            Ok(p) => {
+                summary.teams += usize::from(p.team);
+                summary.ready += p.ready;
+                summary.sleeping += p.sleeping;
+                summary.offline += p.offline;
+                summary.unread += p.unread;
+                summary.silent_unread += p.quiet;
+                for (code, count, latest_seq) in p.issues {
+                    summary.issues.push(Issue {
+                        project: Some(id.clone()),
+                        code,
+                        count,
+                        latest_seq,
+                    });
+                }
+            }
+            Err(_) => summary.issue(Some(id), Code::Project, 1),
+        }
+    }
+    summary
+        .issues
+        .sort_by(|a, b| (&a.project, a.code).cmp(&(&b.project, b.code)));
+    Ok(summary)
+}

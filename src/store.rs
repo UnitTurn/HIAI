@@ -502,13 +502,18 @@ impl Store {
             ).unwrap_or(false);
         tx.commit()?;
         if announce {
-            let dir = self.root.join(".hiai");
-            // Replace an empty marker, not message contents or an append-only log.
-            if let Ok(tmp) = tempfile::NamedTempFile::new_in(&dir) {
-                let _ = tmp.persist(dir.join("traffic.pulse"));
-            }
+            self.traffic_changed();
         }
         Ok((msg, fresh))
+    }
+
+    // Wake local views only after a successful commit. Never publish mail
+    // contents or let a failed UI notification roll back a mailbox receipt.
+    pub(crate) fn traffic_changed(&self) {
+        let dir = self.root.join(".hiai");
+        if let Ok(tmp) = tempfile::NamedTempFile::new_in(&dir) {
+            let _ = tmp.persist(dir.join("traffic.pulse"));
+        }
     }
 
     pub fn get(&self, me: Peer, id: &str) -> Result<Message> {
@@ -532,6 +537,9 @@ impl Store {
             )? == 1,
             "本会话不能签收此消息"
         );
+        if self.conn.is_autocommit() {
+            self.traffic_changed();
+        }
         Ok(())
     }
     pub fn inbox(&self, me: Peer, all: bool) -> Result<Vec<Message>> {
@@ -584,6 +592,9 @@ impl Store {
             self.mark_read(me, &row.id)?;
         }
         tx.commit()?;
+        if rows.iter().any(|m| m.read_ms.is_none()) {
+            self.traffic_changed();
+        }
         Ok(rows)
     }
     fn noticed(&self, me: Peer, ids: &[Uuid]) -> Result<Vec<Message>> {
@@ -602,7 +613,9 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
     pub fn finish_push(&self, id: &str, route: &str) -> Result<()> {
-        self.conn.execute("UPDATE messages SET route=?1,notice_at=CASE WHEN ?1='push_failed' THEN NULL ELSE notice_at END WHERE id=?2 AND route='pushing'",params![route,id])?;
+        if self.conn.execute("UPDATE messages SET route=?1,notice_at=CASE WHEN ?1='push_failed' THEN NULL ELSE notice_at END WHERE id=?2 AND route='pushing'",params![route,id])? == 1 {
+            self.traffic_changed();
+        }
         Ok(())
     }
 
@@ -802,6 +815,9 @@ impl Store {
             tx.execute("DELETE FROM receivers WHERE nonce=?", [&lease.nonce])?;
         }
         tx.commit()?;
+        if hit.is_some() {
+            self.traffic_changed();
+        }
         Ok(hit)
     }
 
@@ -835,6 +851,9 @@ impl Store {
             tx.execute("DELETE FROM receivers WHERE nonce=?", [&lease.nonce])?;
         }
         tx.commit()?;
+        if !ids.is_empty() {
+            self.traffic_changed();
+        }
         Ok((!ids.is_empty() || last).then_some(ids))
     }
     /// Called only under an IMMEDIATE transaction, shared by foreground and
@@ -850,7 +869,7 @@ impl Store {
         let ts = now();
         for id in &ids {
             tx.execute("UPDATE messages SET notice_at=?,route=CASE
-                WHEN route IN ('hook_pending','stored','push_failed','wake_pending','wake_deferred') THEN 'hook_notice' ELSE route END
+                WHEN route IN ('hook_pending','stored','push_failed','retry_pending','wake_pending','wake_deferred') THEN 'hook_notice' ELSE route END
                 WHERE id=? AND notice_at IS NULL", params![ts,id])?;
         }
         Ok(ids)

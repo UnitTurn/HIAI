@@ -8,39 +8,55 @@ use anyhow::{Context, Result, ensure};
 use std::{
     io::{self, Read},
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
 };
 use wait_timeout::ChildExt;
 
+const CHILD_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[cfg(test)]
+mod native_tests;
+
 /// Capture bounded stdout for protocol validation, never dump a command or credentials.
 pub fn run_child(command: Command, kind: &'static str) -> Result<Vec<u8>> {
-    run_child_with_timeout(command, kind, Duration::from_secs(20))
+    run_child_with_timeout(command, kind, CHILD_TIMEOUT)
 }
 
 pub fn run_child_with_timeout(
-    mut command: Command,
+    command: Command,
     kind: &'static str,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
-    const LIMIT: u64 = 4 * 1024 * 1024;
-    let deadline = Instant::now() + timeout.min(Duration::from_secs(20));
-    let expired = || io::Error::new(io::ErrorKind::TimedOut, format!("{kind} 通知结果不确定"));
+    let deadline = Instant::now() + timeout.min(CHILD_TIMEOUT);
+    let child = spawn_child(command, kind, deadline)?;
+    child_output(child, kind, deadline)
+}
+
+fn expired(kind: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, format!("{kind} 通知结果不确定"))
+}
+
+fn spawn_child(mut command: Command, kind: &'static str, deadline: Instant) -> Result<Child> {
     if Instant::now() >= deadline {
-        return Err(expired().into());
+        return Err(expired(kind).into());
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("{kind} 启动失败"))?;
+        .with_context(|| format!("{kind} 启动失败"))
+}
+
+fn child_output(mut child: Child, kind: &'static str, deadline: Instant) -> Result<Vec<u8>> {
+    const LIMIT: u64 = 4 * 1024 * 1024;
     let stdout = child.stdout.take().context("宿主没有输出流")?;
     let (tx, rx) = mpsc::sync_channel(1);
     let reader = std::thread::Builder::new().spawn(move || {
@@ -48,7 +64,7 @@ pub fn run_child_with_timeout(
         let read = stdout.take(LIMIT + 1).read_to_end(&mut buf).map(|_| buf);
         let _ = tx.send(read);
     });
-    let stop = |child: &mut std::process::Child| {
+    let stop = |child: &mut Child| {
         let _ = child.kill();
         let _ = child.wait_timeout(
             deadline
@@ -64,7 +80,7 @@ pub fn run_child_with_timeout(
         Ok(Some(status)) => status,
         Ok(None) => {
             stop(&mut child);
-            return Err(expired().into());
+            return Err(expired(kind).into());
         }
         Err(e) => {
             stop(&mut child);
@@ -80,7 +96,7 @@ pub fn run_child_with_timeout(
     let bytes = rx
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|e| match e {
-            mpsc::RecvTimeoutError::Timeout => expired(),
+            mpsc::RecvTimeoutError::Timeout => expired(kind),
             mpsc::RecvTimeoutError::Disconnected => io::Error::other("无法读取宿主结果"),
         })??;
     ensure!(bytes.len() as u64 <= LIMIT, "宿主返回数据超出限制");
@@ -324,24 +340,99 @@ pub fn hint(root: &Path, peer: Peer, ids: &[String]) -> Result<String> {
     ))
 }
 
-fn native(db: &Store, m: &Message, to: Peer) -> Result<&'static str> {
-    let cue = hint(&db.root, to, std::slice::from_ref(&m.id))?;
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum NativeOutcome {
+    Accepted(&'static str),
+    NotSent(String),
+    Unknown(String),
+}
+
+fn native_command(db: &Store, id: &str, to: Peer) -> Result<(Command, &'static str)> {
+    let cue = hint(&db.root, to, &[id.to_owned()])?;
     match to.host {
         Host::Agy => {
             let project = crate::desktop::association(db, to)?;
-            agy::invoke(to, &cue, project.as_ref().and_then(|p| p["id"].as_str()))?;
-            Ok("agentapi_accepted")
+            let cmd = agy::send_command(to, &cue, project.as_ref().and_then(|p| p["id"].as_str()))?;
+            Ok((cmd, "Antigravity AgentAPI"))
         }
         Host::Codex => {
             let mut cmd = codex()?;
             isolate_codex(&mut cmd);
             cmd.args(["queue", "--thread", &to.id.to_string(), "--message", &cue]);
-            run_child(cmd, "Codex queue")?;
-            Ok("codex_queued")
+            Ok((cmd, "Codex queue"))
         }
         Host::AgyCli => anyhow::bail!("独立 CLI 等待下一次宿主事件"),
         Host::Operator => anyhow::bail!("本地操作员无需唤醒"),
     }
+}
+
+// Match the queue receipt used by codex_wake, without requesting a resume.
+fn codex_queued(bytes: &[u8], to: Peer) -> bool {
+    let suffix = format!(" for thread {}.", to.id);
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| s.trim().strip_prefix("Queued message "))
+        .and_then(|s| s.strip_suffix(&suffix))
+        .is_some_and(|id| {
+            uuid::Uuid::parse_str(id).is_ok_and(|u| !u.is_nil() && u.to_string() == id)
+        })
+}
+
+fn native_receipt(to: Peer, output: Result<Vec<u8>>) -> NativeOutcome {
+    match output {
+        Ok(bytes) if to.host == Host::Agy && agy::send_confirmed(&bytes, to) => {
+            NativeOutcome::Accepted("agentapi_accepted")
+        }
+        Ok(bytes) if to.host == Host::Codex && codex_queued(&bytes, to) => {
+            NativeOutcome::Accepted("codex_queued")
+        }
+        Ok(_) => NativeOutcome::Unknown("宿主未返回与目标会话匹配的通知回执".into()),
+        Err(e) => NativeOutcome::Unknown(format!("{e:#}")),
+    }
+}
+
+fn submit_native(to: Peer, cmd: Command, kind: &'static str) -> NativeOutcome {
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    let child = match spawn_child(cmd, kind, deadline) {
+        Ok(child) => child,
+        Err(e) => return NativeOutcome::NotSent(format!("{e:#}")),
+    };
+    // Even an immediate non-zero exit can follow a durable host write.
+    native_receipt(to, child_output(child, kind, deadline))
+}
+
+pub(crate) fn attempt_native(db: &Store, id: &str, to: Peer) -> NativeOutcome {
+    match native_command(db, id, to) {
+        Ok((cmd, kind)) => submit_native(to, cmd, kind),
+        Err(e) => NativeOutcome::NotSent(format!("{e:#}")),
+    }
+}
+
+fn finish_native(
+    db: &Store,
+    id: &str,
+    outcome: NativeOutcome,
+    enqueue: impl FnOnce(&Store) -> Result<bool>,
+) -> Result<(&'static str, Option<String>)> {
+    let (route, warning) = match outcome {
+        NativeOutcome::Accepted(route) => (route, None),
+        NativeOutcome::Unknown(reason) => (
+            "delivery_unknown",
+            Some(format!("{reason}。宿主可能已收到通知，不会自动重投")),
+        ),
+        NativeOutcome::NotSent(reason) => {
+            // Only a successful enqueue takes ownership of the pushing reservation.
+            if matches!(enqueue(db), Ok(true)) {
+                return Ok((
+                    "retry_pending",
+                    Some(format!("{reason}。消息已保存，将自动重试通知")),
+                ));
+            }
+            ("push_failed", Some(reason))
+        }
+    };
+    db.finish_push(id, route)?;
+    Ok((route, warning))
 }
 
 pub fn dispatch(
@@ -400,24 +491,8 @@ pub fn dispatch(
             Ok((s, None))
         }
         Route::Native => {
-            let (route, err) = match native(db, m, to) {
-                Ok(s) => (s, None),
-                Err(e) => {
-                    let timeout = e
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut);
-                    (
-                        if timeout {
-                            "delivery_unknown"
-                        } else {
-                            "push_failed"
-                        },
-                        Some(format!("{e:#}")),
-                    )
-                }
-            };
-            db.finish_push(&m.id, route)?;
-            Ok((route, err))
+            let outcome = attempt_native(db, &m.id, to);
+            finish_native(db, &m.id, outcome, |db| crate::recovery::enqueue(db, m, to))
         }
     }
 }

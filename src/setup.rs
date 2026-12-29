@@ -322,6 +322,81 @@ pub fn has_project_handlers(root: &Path, host: Host) -> bool {
     config["hiai"]["enabled"] != false && agy_handlers(&config["hiai"]).any(belongs)
 }
 
+/// Compare installed handlers without executing them or inspecting trust
+/// databases. The hosts retain their own independent approval decisions.
+pub(crate) fn healthy(dir: &Path, host: Host, global: Option<&str>) -> bool {
+    let marker;
+    let (dir, base, scope) = if let Some(base) = global {
+        (dir.to_owned(), base, Scope::Global)
+    } else {
+        let Ok(Some(bytes)) = snapshot(&dir.join(".hiai/hook-origin.txt")) else {
+            return false;
+        };
+        marker = bytes;
+        let Some(base) = std::str::from_utf8(&marker)
+            .ok()
+            .and_then(|s| s.lines().next())
+        else {
+            return false;
+        };
+        (
+            dir.join(if host == Host::Codex {
+                ".codex"
+            } else {
+                ".agents"
+            }),
+            base,
+            Scope::Project,
+        )
+    };
+    let Ok(Some(raw)) = snapshot(&dir.join("hooks.json")) else {
+        return false;
+    };
+    if raw.len() > 4 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(config) = decode(&raw) else {
+        return false;
+    };
+    let good = |h: &Value, expected: &Value| {
+        h["enabled"] != false
+            && h["type"] == "command"
+            && h["command"] == expected["command"]
+            && h["async"].as_bool().unwrap_or(false) == expected["async"].as_bool().unwrap_or(false)
+    };
+    if host == Host::Codex {
+        return EVENTS.iter().all(|&event| {
+            let expected = commands(base, scope, event);
+            expected["hooks"].as_array().is_some_and(|handlers| {
+                handlers.iter().all(|expected| {
+                    config["hooks"][event]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|g| g["enabled"] != false)
+                        .flat_map(|g| g["hooks"].as_array().into_iter().flatten())
+                        .filter(|h| good(h, expected))
+                        .count()
+                        == 1
+                })
+            })
+        });
+    }
+    let actual = &config[scope.group()];
+    actual["enabled"] != false
+        && agy_spec(base, scope).as_object().is_some_and(|events| {
+            events.iter().all(|(event, expected)| {
+                actual[event]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|h| good(h, &expected[0]))
+                    .count()
+                    == 1
+            })
+        })
+}
+
 struct Change {
     path: PathBuf,
     before: Option<Vec<u8>>,

@@ -347,11 +347,11 @@ function renderChat(restore=false){
         (isReady()&&reachable(m)?'<button id="intro">'+icon('message')+'让成员介绍职责</button>':m.phase==='offline'?'':'<p>'+esc(explanation)+'</p>')+'</div>';
     if($('intro'))$('intro').onclick=()=>{$('input').value='请简要介绍你的职责，以及你需要哪些输入。';$('input').focus();controls()};
   }else {
+    const answered=new Set(list.filter(x=>x.parent).map(x=>x.parent));
     box.innerHTML=list.map(x=>{
       const mine=x.from==='operator',other=!mine&&x.to!=='operator';
       const native=members().find(peer=>peer.role===x.to)?.mode==='native';
-      const quiet=Comms.silent(x);
-      const progress=(native||quiet)&&!x.parent?(list.some(reply=>reply.parent===x.id)?'已回复':x.read_at?'已签收':routeText(quiet?'silent':x.route)):'';
+      const progress=Comms.progress(x,native,answered.has(x.id));
       return '<div class="bubble t'+Math.max(0,index(x.from))%4+(mine?' mine':'')+'">'+
         '<div class="by"><strong>'+esc(label(x.from))+(other?' → '+esc(label(x.to)):'')+'</strong>'+Comms.badge(x)+asTime(x.time)+'</div>'+
         '<div class="content">'+esc(x.body)+'</div>'+(progress?'<div class="native-status">'+esc(progress)+'</div>':'')+(x.error?'<div class="failed">'+esc(x.error)+'</div>':'')+'</div>'

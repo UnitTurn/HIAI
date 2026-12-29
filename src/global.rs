@@ -82,7 +82,7 @@ fn check_existing(path: &Path, dir: bool) -> Result<()> {
     Ok(())
 }
 
-fn enrollment_lock(root: &Path) -> Result<File> {
+pub(crate) fn enrollment_lock(root: &Path) -> Result<File> {
     let path = root.join(".hiai/enroll.lock");
     check_existing(&path, false)?;
     let f = File::options()
@@ -110,6 +110,93 @@ fn write(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     Ok(())
 }
 impl Profile {
+    // Health routing belongs to this user, outside every checkout. Projects
+    // cannot enable alerts simply by containing a configuration file.
+    pub(crate) fn health_bytes(&self) -> Result<Option<Vec<u8>>> {
+        check_existing(&self.state, true)?;
+        let file = self.state.join("health.json");
+        check_existing(&file, false)?;
+        if !file.try_exists()? {
+            return Ok(None);
+        }
+        Ok(Some(
+            small(&file, 1024 * 1024).context("巡检状态不可读或超过限制")?,
+        ))
+    }
+
+    pub(crate) fn save_health(&self, data: &[u8], changed: bool) -> Result<()> {
+        let file = self.state.join("health.json");
+        check_existing(&self.state, true)?;
+        check_existing(&file, false)?;
+        ensure!(data.len() <= 1024 * 1024, "巡检记录超过限制");
+        write(&file, data, true)?;
+        if changed {
+            // The workbench watches the existing registry or, before the
+            // first enrollment, its parent. Do not depend on an open tab to
+            // re-register the watcher when the first project appears.
+            for dir in [self.state.clone(), self.grants()] {
+                if plain_dir(&dir)
+                    && let Ok(file) = NamedTempFile::new_in(&dir)
+                {
+                    let _ = file.persist(dir.join("health.pulse"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lock_health(&self) -> Result<File> {
+        ensure!(
+            plain_dir(&self.state),
+            "请先在接收运维通知的项目执行 hiai init"
+        );
+        let path = self.state.join("health.lock");
+        check_existing(&path, false)?;
+        let guard = File::options()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?;
+        guard.try_lock().context("另一工作台正在更新巡检状态")?;
+        Ok(guard)
+    }
+
+    pub(crate) fn has_board(&self, port: u16) -> bool {
+        port > 0
+            && plain_dir(&self.state)
+            && self
+                .state
+                .join(format!("board-{port}.key"))
+                .symlink_metadata()
+                .is_ok_and(|m| plain(&m) && m.is_file() && m.len() == 64)
+    }
+
+    pub(crate) fn hooks_ok(&self, root: &Path, host: Host) -> bool {
+        if setup::has_project_handlers(root, host) {
+            return setup::healthy(root, host, None);
+        }
+        let Ok(Some(bytes)) = self.origin_for_health() else {
+            return false;
+        };
+        let Some(base) = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|s| s.lines().next())
+        else {
+            return false;
+        };
+        let dir = if host == Host::Codex {
+            &self.codex_dir
+        } else {
+            &self.agy_dir
+        };
+        self.current(root).is_some() && setup::healthy(dir, host, Some(base))
+    }
+    fn origin_for_health(&self) -> Result<Option<Vec<u8>>> {
+        check_existing(&self.state, true)?;
+        Ok(small(&self.state.join(ORIGIN), 65536))
+    }
+
     pub fn discover() -> Result<Self> {
         let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .map(PathBuf::from)

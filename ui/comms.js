@@ -46,6 +46,14 @@ const Comms=(()=>{
     return quiet
   }
   const silent=m=>m.silent===true||m.route==='silent';
+  function progress(m,native,answered){
+    if(m.parent)return '';
+    if(answered||m.route==='replied'||m.route==='team_replied')return routeText('replied');
+    if(m.read_at!=null||m.route==='read'||m.route==='team_receipt')return routeText('read');
+    if(silent(m))return routeText('silent');
+    if(native||['retry_pending','push_failed','team_failed','delivery_unknown'].includes(m.route))return routeText(m.route);
+    return ''
+  }
   function badge(x){
     const name=Object.hasOwn(kinds,x.kind)?kinds[x.kind]:'';
     const quiet=silent(x);
@@ -53,7 +61,7 @@ const Comms=(()=>{
     return '<span class="message-kind'+(quiet?' silent':'')+'">'+name+
       (quiet?(name?' · ':'')+'静默':x.kind==='result'&&!x.parent?' · 主动':'')+'</span>'
   }
-  return {kinds,draft,restore,intent,same,controlsFor,silent,badge}
+  return {kinds,draft,restore,intent,same,controlsFor,silent,progress,badge}
 })();
 
 // Only the project-scoped aggregate projection enters this dialog.
@@ -123,7 +131,7 @@ const CommsStats=(()=>{
       '</div>'+breakdown(v.by_kind)+detail(t)+'</section>'+
       '<section class="role-stats"><h3>角色明细</h3><div class="role-usage role-head"><span>收件角色</span><span>消息</span><span>静默</span><span>请求</span><span>模型调用</span></div>'+
       (v.roles.length?v.roles.map(roleRow).join(''):'<p>暂无角色记录</p>')+'</section>'+
-      '<p class="stats-note">从 0.8 版起统计。消息含回复，按收件角色计。宿主请求按调用角色计，原生通知与唤醒单列。一次请求可能包含多次模型调用，调用与 Token 只统计上报值。上报比例按请求数计算，输入和输出需同时上报。</p>';
+      '<p class="stats-note">从 0.8 版起统计。消息含回复，按收件角色计，重试通知不增加消息数。原生通知与唤醒单列，签收状态请查看对话。宿主请求按调用角色计。一次请求可能包含多次模型调用，调用与 Token 只统计上报值。上报比例按请求数计算，输入和输出需同时上报。</p>';
     for(const row of report.querySelectorAll('details')){
       row.open=openRoles.has(row.dataset.role);
       if(row.dataset.role===focused)row.querySelector('summary').focus({preventScroll:true})

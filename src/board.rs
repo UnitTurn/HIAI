@@ -150,6 +150,14 @@ fn anonymous(alias: &str, page: &Value) -> Result<Value> {
         "generation":page["generation"].as_str().context("generation")?,
         "reset":reset, "more":page["more"].as_bool().context("more")?,
         "cursor":page["cursor"].as_u64().context("cursor")?, "members":members, "messages":messages});
+    if !reset && let Some(rows) = page["updates"].as_array() {
+        let mut updates = Vec::with_capacity(rows.len());
+        for row in rows {
+            updates.push(json!({"seq":row["seq"].as_u64().context("seq")?,
+              "fail":traffic::failed(row["route"].as_str().unwrap_or_default())}));
+        }
+        result["updates"] = Value::Array(updates);
+    }
     if reset {
         let gravity = &page["gravity"];
         let at = gravity["at"].as_u64().context("gravity timestamp")?;
@@ -336,6 +344,13 @@ mod tests {
                 ]
             })
         );
+        page["updates"] = json!([{"seq":17,"route":"delivery_unknown","role":"private"},{"seq":18,"route":"read","body":"private"}]);
+        let correction = anonymous("public", &page)?;
+        assert_eq!(
+            correction["updates"],
+            json!([{"seq":17,"fail":true},{"seq":18,"fail":false}])
+        );
+        assert!(!correction.to_string().contains("private"));
         page["messages"][0]["from"] = json!("retired");
         assert!(anonymous("public", &page).is_err());
         page["messages"] = json!([]);
