@@ -10,6 +10,8 @@ HIAI assumes a trusted local operating-system account, a trusted executable, and
 - Local `team.toml` files may contain private instructions. Share an edited template if other contributors need to reproduce a setup.
 - Use local filesystems for the SQLite mailbox and file notifications. Network shares and sync tools can break delivery or expose messages.
 
+- Desktop metering reads structured usage fields from the currently bound native sessions of enrolled projects. The per-user `.hiai-user/desktop-usage/` ledgers contain model labels, timestamps, counts, source cursors and deduplication digests. Keep these, local rate files and real usage screenshots private. The read-only board cannot query usage. See [desktop metering](docs/usage.md).
+
 ## Before connecting an agent
 
 Review the configuration, project path and requested hooks. Use the dry-run commands before enabling a new project. HIAI does not approve client permissions. A message can contain untrusted instructions. Validate any request against the user's actual authorization before acting.

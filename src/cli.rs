@@ -154,6 +154,12 @@ pub enum Action {
         #[command(subcommand)]
         command: Option<crate::health::Command>,
     },
+    /// 查看已登记项目绑定的桌面原会话用量和参考成本。不会唤醒会话。
+    Usage {
+        /// 仅统计最近 N 小时。默认统计当前绑定以来的有效记录。
+        #[arg(long,value_parser=clap::value_parser!(u64).range(1..=87600))]
+        hours: Option<u64>,
+    },
     /// 只读查看当前项目自 0.8 起记录的分类、宿主调用和已报告模型用量。
     Stats {
         /// 仅统计最近 N 小时。
@@ -797,6 +803,10 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
     if let Action::Stats { hours } = cli.cmd {
         let db = Store::inspect(&root)?;
         return crate::stats::report(&db, hours);
+    }
+    if let Action::Usage { hours } = cli.cmd {
+        ensure!(cli.as_peer.is_none(), "桌面用量不接受 --as 指定会话");
+        return crate::meter::report(&root, hours);
     }
     if let Action::WakeReceiver { id } = cli.cmd {
         ensure!(

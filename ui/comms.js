@@ -75,7 +75,8 @@ const CommsStats=(()=>{
   const coverage=(s,key)=>valid(s.requests)&&valid(s[key])?count(s[key])+'/'+count(s.requests):'未知';
   const partial=(s,key)=>valid(s.requests)&&valid(s[key])&&s[key]<s.requests;
   const colors=['#9da9ff','#74c8fb','#ff9d91','#6fdfc0','#bf9cf8','#a2b4ca','#efbd73'];
-  let chosen='',sequence=0,refreshTimer=0;
+  let chosen='',sequence=0,refreshTimer=0,desktop=false;
+  let reading=null,dirty=false;
 
   function metric(key,name,value,foot=''){
     return '<div data-stat="'+key+'"><span>'+name+'</span><b>'+count(value)+'</b>'+(foot?'<small>'+foot+'</small>':'')+'</div>'
@@ -138,25 +139,39 @@ const CommsStats=(()=>{
     }
     dialog.scrollTop=scroll
   }
-  async function sync(id=chosen){
-    clearTimeout(refreshTimer);refreshTimer=0;
-    if(!dialog.open)return;
-    const ticket=++sequence;
-    const changed=id!==chosen;
-    chosen=id;
+  function updatePicker(){
     const projects=rows().filter(enabled);
     if(projects.length!==picker.length||projects.some((p,i)=>p.id!==picker[i].value||p.name!==picker[i].text)){
       picker.replaceChildren(...projects.map(p=>new Option(p.name,p.id)))
     }
-    picker.value=id;
+    picker.value=chosen
+  }
+  async function sync(id=chosen,background=false){
+    clearTimeout(refreshTimer);refreshTimer=0;dirty=false;
+    if(!dialog.open)return;
+    const ticket=++sequence;
+    const changed=id!==chosen;
+    chosen=id;updatePicker();
+    const current=()=>dialog.open&&ticket===sequence&&id===chosen;
     if(changed){report.replaceChildren();dialog.scrollTop=0}
     if(!streamReady||!id||!enabled(rowFor(id))){
-      report.replaceChildren();note.textContent='这个项目暂不可用，请选择其他项目。';
+      const text='这个项目暂不可用，请选择其他项目。';
+      if(desktop)return DesktopUsage.clear(text);
+      report.replaceChildren();note.textContent=text;
       report.removeAttribute('aria-busy');return
+    }
+    if(desktop){
+      const job=reading=DesktopUsage.load(id,()=>current()&&desktop&&streamReady&&enabled(rowFor(id)),background);
+      try{await job}finally{
+        if(reading===job){
+          reading=null;
+          if(dirty&&desktop)invalidate()
+        }
+      }
+      return
     }
     if(!report.childElementCount)note.textContent='正在读取项目统计…';
     report.setAttribute('aria-busy','true');
-    const current=()=>dialog.open&&ticket===sequence&&id===chosen;
     try{
       const value=await request('stats',undefined,id);
       if(!current())return;
@@ -168,26 +183,54 @@ const CommsStats=(()=>{
       if(current())report.removeAttribute('aria-busy')
     }
   }
-  function open(id){
+  function open(id,usage=false){
     if(!streamReady||!enabled(rowFor(id)))return;
+    selectTab(usage);
     dialog.showModal();sync(id)
+  }
+  function selectTab(usage){
+    if(usage===desktop)return;
+    desktop=usage;
+    for(const [name,selected] of [['stats',!usage],['usage',usage]]){
+      const tab=$(name+'Tab');
+      tab.setAttribute('aria-selected',selected);tab.tabIndex=selected?0:-1;
+      $(name+'Panel').hidden=!selected
+    }
+    dialog.scrollTop=0;
+    report.replaceChildren();note.textContent='';report.removeAttribute('aria-busy');
+    if(!desktop)DesktopUsage.clear();
+    if(dialog.open)sync()
+  }
+  for(const tab of [$('statsTab'),$('usageTab')]){
+    tab.onclick=()=>selectTab(tab===$('usageTab'));
+    tab.onkeydown=e=>{
+      if(!['ArrowRight','ArrowLeft','Home','End'].includes(e.key))return;
+      e.preventDefault();
+      const next=e.key==='Home'?false:e.key==='End'?true:!desktop;
+      selectTab(next);$(next?'usageTab':'statsTab').focus()
+    }
   }
   // Only an actual invalidation can schedule a read. Coalesce bursts of
   // job, receipt and traffic events, but clear revoked data immediately.
   function invalidate(){
     if(!dialog.open)return;
     if(!streamReady||!enabled(rowFor(chosen))){sync();return}
-    if(!refreshTimer)refreshTimer=setTimeout(()=>sync(),200);
+    // Usage pulses share the workbench stream. Coalesce bursts and let an
+    // outstanding read finish before scheduling one trailing refresh.
+    if(desktop&&reading){dirty=true;return}
+    if(!refreshTimer)refreshTimer=setTimeout(()=>sync(chosen,true),desktop?800:200);
   }
   function close(){if(dialog.open)dialog.close()}
   dialog.onclose=()=>{
     if(dialog.open)return;
     clearTimeout(refreshTimer);refreshTimer=0;
-    ++sequence;chosen='';report.replaceChildren();note.textContent='';report.removeAttribute('aria-busy')
+    ++sequence;chosen='';report.replaceChildren();note.textContent='';report.removeAttribute('aria-busy');
+    selectTab(false)
   };
   picker.onchange=()=>sync(picker.value);
   $('statsRefresh').onclick=()=>sync();
+  $('usageRange').onchange=$('usageRetry').onclick=()=>sync();
   $('statsClose').onclick=close;
   $('teamStats').onclick=$('logStats').onclick=()=>open(activeProject);
-  return {open,close,invalidate}
+  return {open,close,invalidate,usageChanged(){if(desktop&&dialog.open)invalidate()}}
 })();

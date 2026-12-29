@@ -64,6 +64,10 @@ Run `hiai daemon start` to keep notification recovery and configured health chec
 
 If a sender cannot start a native notification, the daemon or an open global workbench can retry the same ID in an enrolled project without waiting for another message. A confirmed hook claim, receipt or reply stops retries. If a write might have reached the host, HIAI keeps the reservation and reports `delivery_unknown`. Check `hiai status <id>` before taking further action. The activity feed updates existing records without replaying past traffic.
 
+## Desktop session usage
+
+Open the desktop usage tab in the project library or run `hiai usage --hours 24`. Compare completed Codex responses and AGY model steps, input, cache reads, output and reference costs by role, host and model. Counts include user work in the original conversation since the current binding. They cannot isolate the marginal cost of an HIAI message. Pricing coverage is explicit. Unpriced models still contribute measured tokens. [Collection and local pricing](docs/usage.md)
+
 ## Message types and usage
 
 Use `hiai send @lead "Tests passed" --kind progress` to leave a silent note. Read your own notes with `hiai inbox --silent --peek`. A regular `send` still requests attention. The older `--no-push` option can still wake a local waiter or reach a later hook.

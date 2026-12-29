@@ -179,7 +179,8 @@ async function events(){
       buffer=(buffer+decoder.decode(value,{stream:true})).replace(/\r\n/g,'\n');
       const parts=buffer.split('\n\n');
       buffer=parts.pop();
-      if(parts.some(e=>/^data:\s*(ready|update)\s*$/m.test(e)))await refreshView()
+      if(parts.some(e=>/^data:\s*(ready|update)\s*$/m.test(e)))await refreshView();
+      else if(parts.some(e=>/^data:\s*usage\s*$/m.test(e)))CommsStats.usageChanged()
     }
   } catch(e) { if(!stopped)message('连接已断开。请刷新页面或重新打开本地控制台。') }
   finally{connection(false);if(data)controls()}

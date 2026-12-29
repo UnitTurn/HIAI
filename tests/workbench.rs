@@ -240,6 +240,38 @@ fn board_authority_and_navigation_are_separate_from_management() {
 }
 
 #[test]
+fn desktop_meter_is_grant_scoped_and_only_invalidates_management_usage() {
+    let lab = Bench::new(false);
+    let id = lab.create("计量演练", "development");
+    let (addr, key) = board_link(&lab);
+    let header = format!("X-HIAI-Project: {id}\r\n");
+    assert_ne!(probe(&addr, &key, "GET", "/api/usage", &header).0, 200);
+    assert_eq!(
+        probe(&lab.addr, "invalid", "GET", "/api/usage", &header).0,
+        403
+    );
+    assert_eq!(lab.send("usage", "", Value::Null).0, 400);
+    for hours in ["0", "100000", "bad"] {
+        let h = format!("X-HIAI-Hours: {hours}\r\n");
+        assert_eq!(lab.with_headers("usage", &id, Value::Null, &h).0, 400);
+    }
+    let (status, usage) = lab.with_headers("usage", &id, Value::Null, "X-HIAI-Hours: 24\r\n");
+    assert_eq!(status, 200);
+    assert_eq!(usage["project_id"], id);
+    assert_eq!(usage["hours"], 24);
+    assert_eq!(usage["roles"], json!([]));
+    assert!(usage["totals"]["calls"].is_null());
+    let mut meter = event_stream(&lab);
+    let mut viewer = events_at(&addr, &key);
+    fs::write(lab.path("计量演练/.hiai/usage.pulse"), b"fixture").unwrap();
+    assert_eq!(meter(), "usage");
+    fs::write(lab.path("计量演练/.hiai/team.pulse"), b"event").unwrap();
+    assert_eq!(viewer(), "update");
+    lab.ok("project", "", json!({"op":"detach","id":id}));
+    assert_eq!(lab.send("usage", &id, Value::Null).0, 400);
+}
+
+#[test]
 fn board_only_exposes_anonymous_rosters_and_rechecks_grants() {
     let lab = Bench::new(false);
     let (addr, key) = board_link(&lab);

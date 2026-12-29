@@ -151,12 +151,50 @@ fn inspect_at(base: &Path, root: &Path, peers: &[Peer]) -> Result<Vec<Presence>>
     read_index(base, STATE, |conn| read_threads(conn, base, &root, peers))
 }
 
+/// Return only the exact desktop rollout attested by the local index.
+/// This path lookup never opens the rollout or enumerates session folders.
+pub(crate) fn meter_path(root: &Path, peer: Peer) -> Result<PathBuf> {
+    meter_at(&home().context("missing local Codex home")?, root, peer)
+}
+
+fn meter_at(base: &Path, root: &Path, peer: Peer) -> Result<PathBuf> {
+    ensure!(
+        peer.host == Host::Codex && !peer.id.is_nil(),
+        "invalid Codex peer"
+    );
+    let root = local_root(root).context("invalid local project")?;
+    read_index(base, STATE, |conn| {
+        let mut stmt = thread_statement(conn)?;
+        check(&mut stmt, base, &root, peer, true)?.context("no verified desktop rollout")
+    })
+}
+
 fn read_threads(
     conn: &Connection,
     base: &Path,
     root: &Path,
     peers: &[Peer],
 ) -> Result<Vec<Presence>> {
+    let mut stmt = thread_statement(conn)?;
+    Ok(peers
+        .iter()
+        .map(|peer| {
+            if peer.host != Host::Codex {
+                return Presence::Unknown;
+            }
+            if peer.id.is_nil() {
+                return Presence::Invalid;
+            }
+            match check(&mut stmt, base, root, *peer, false) {
+                Ok(Some(_)) => Presence::Eligible,
+                Ok(None) => Presence::Invalid,
+                Err(_) => Presence::Unknown,
+            }
+        })
+        .collect())
+}
+
+fn thread_statement(conn: &Connection) -> Result<Statement<'_>> {
     let recognized: bool = conn.query_row(
         "SELECT count(*)=2
            AND (SELECT group_concat(name) FROM pragma_table_info('threads') WHERE pk>0)='id'
@@ -168,34 +206,29 @@ fn read_threads(
     ensure!(recognized, "unsupported Codex index");
     // Both lookups use the primary key. Query only eligibility predicates and
     // the two paths. No title, preview, turns, timestamps or unrelated IDs.
-    let mut stmt = conn.prepare(
+    Ok(conn.prepare(
         "SELECT cwd, coalesce(archived,1)<>0 OR archived_at IS NOT NULL,
           attached_thread_parent_id IS NOT NULL OR agent_path IS NOT NULL OR
           coalesce(thread_source,'') IN ('hiai.team','hiai') OR
           EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id=?1),
-          source IN ('vscode','cli') AND history_mode='paginated' AND
+          source IN ('vscode','cli') AND (NOT ?2 OR source COLLATE BINARY='vscode')
+          AND history_mode='paginated' AND
           coalesce(thread_source,'') IN ('user','agent_created_thread','hiai.desktop'),
           coalesce(rollout_path,'')
          FROM threads WHERE id=?1 COLLATE BINARY",
-    )?;
-    Ok(peers
-        .iter()
-        .map(|peer| {
-            if peer.host != Host::Codex {
-                return Presence::Unknown;
-            }
-            if peer.id.is_nil() {
-                return Presence::Invalid;
-            }
-            check(&mut stmt, base, root, *peer).unwrap_or(Presence::Unknown)
-        })
-        .collect())
+    )?)
 }
 
-fn check(stmt: &mut Statement<'_>, base: &Path, root: &Path, peer: Peer) -> Result<Presence> {
+fn check(
+    stmt: &mut Statement<'_>,
+    base: &Path,
+    root: &Path,
+    peer: Peer,
+    desktop_only: bool,
+) -> Result<Option<PathBuf>> {
     let id = peer.id.to_string();
     let entry = stmt
-        .query_row([&id], |r| {
+        .query_row(rusqlite::params![id, desktop_only], |r| {
             let cwd: String = r.get(0)?;
             if !matches_root(root, Path::new(&cwd))
                 || r.get::<_, bool>(1)?
@@ -207,13 +240,11 @@ fn check(stmt: &mut Statement<'_>, base: &Path, root: &Path, peer: Peer) -> Resu
         })
         .optional()?;
     let Some(Some((supported, rollout))) = entry else {
-        return Ok(Presence::Invalid);
+        return Ok(None);
     };
-    if !supported {
-        return Ok(Presence::Unknown);
-    }
+    ensure!(supported, "unsupported Codex thread");
     // query_row released its read transaction before any filesystem checks.
-    rollout_status(base, &id, Path::new(&rollout))
+    rollout_path(base, &id, Path::new(&rollout))
 }
 
 fn named_for(file: &str, id: &str) -> bool {
@@ -246,18 +277,18 @@ fn named_for(file: &str, id: &str) -> bool {
         })
 }
 
-fn rollout_status(base: &Path, id: &str, raw: &Path) -> Result<Presence> {
+fn rollout_path(base: &Path, id: &str, raw: &Path) -> Result<Option<PathBuf>> {
     // Reject remote, relative, traversal and out-of-home paths lexically,
     // before touching any path supplied by the index.
     let Ok(text) = display(raw) else {
-        return Ok(Presence::Invalid);
+        return Ok(None);
     };
     let path = Path::new(&text);
     let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
-        return Ok(Presence::Invalid);
+        return Ok(None);
     };
     if !named_for(name, id) {
-        return Ok(Presence::Invalid);
+        return Ok(None);
     }
     let sessions = base.join("sessions");
     // A rollout is directly in sessions/ or at most YYYY/MM/DD below it.
@@ -266,18 +297,18 @@ fn rollout_status(base: &Path, id: &str, raw: &Path) -> Result<Presence> {
         .take(5)
         .find(|p| matches_root(&sessions, p))
     else {
-        return Ok(Presence::Invalid);
+        return Ok(None);
     };
     let relative = path.strip_prefix(prefix)?;
     let directory = sessions.join(relative.parent().context("missing parent")?);
     let Some(directory) = local_root(&directory) else {
-        return Ok(Presence::Invalid);
+        return Ok(None);
     };
     let file = directory.join(name);
     match file.symlink_metadata() {
-        Ok(meta) if meta.len() > 0 && plain(&file, false).is_ok() => Ok(Presence::Eligible),
-        Ok(_) => Ok(Presence::Invalid),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Presence::Invalid),
+        Ok(meta) if meta.len() > 0 && plain(&file, false).is_ok() => Ok(Some(file)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
@@ -391,6 +422,55 @@ mod tests {
                 .map(|v| v[0])
                 .unwrap_or(Presence::Unknown)
         }
+    }
+
+    #[test]
+    fn meter_follows_only_the_indexed_desktop_rollout_for_this_project() -> Result<()> {
+        let lab = Lab::new()?;
+        let p = peer();
+        let original = lab.add(p)?;
+        let locate = || meter_at(&lab.home, &lab.root, p);
+        assert_eq!(locate()?, original.canonicalize()?);
+        assert!(meter_at(&lab.home, &lab.home, p).is_err());
+        assert!(
+            meter_at(
+                &lab.home,
+                &lab.root,
+                Peer {
+                    host: Host::Agy,
+                    ..p
+                }
+            )
+            .is_err()
+        );
+        lab.db.execute("UPDATE threads SET source='cli'", [])?;
+        assert!(locate().is_err());
+        assert_eq!(lab.check(p), Presence::Eligible);
+        // A second valid-looking file does not select itself. Only the
+        // matching index row can redirect the reader after a thread revert.
+        let reverted =
+            original.with_file_name(format!("rollout-{}_{}.jsonl", p.id, Uuid::new_v4()));
+        fs::write(&reverted, b"fixture")?;
+        lab.db.execute(
+            "UPDATE threads SET source='vscode',rollout_path=?",
+            [reverted.to_str()],
+        )?;
+        assert_eq!(locate()?, reverted.canonicalize()?);
+        lab.db.execute("UPDATE threads SET archived=1", [])?;
+        assert!(locate().is_err());
+        lab.db.execute(
+            "UPDATE threads SET archived=0,thread_source='hiai.team'",
+            [],
+        )?;
+        assert!(locate().is_err());
+        lab.db
+            .execute("UPDATE threads SET thread_source='user'", [])?;
+        lab.db.execute(
+            "INSERT INTO thread_spawn_edges VALUES(?)",
+            [p.id.to_string()],
+        )?;
+        assert!(locate().is_err());
+        Ok(())
     }
 
     #[test]

@@ -1,5 +1,5 @@
 'use strict';
-// node tests/ui/gravity.cjs [--shots] [--case=daemon|focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|kinds|stats|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
+// node tests/ui/gravity.cjs [--shots] [--case=usage|daemon|focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|kinds|stats|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
 // Real HTML, CSS, JS and SSE. Only the API is a deterministic in-memory fixture.
 // No HIAI process, user profile, persistent browser, credentials or model required.
 const assert = require('node:assert/strict');
@@ -10,6 +10,7 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const { once } = require('node:events');
 const { chromium } = require('playwright-core');
+const usageSample = require('./usage-fixture.cjs');
 const ui = path.resolve(__dirname, '../../ui');
 const shots = process.argv.includes('--shots');
 if(shots)fs.mkdirSync(path.join(__dirname,'../../target/ui-shots'),{recursive:true});
@@ -72,7 +73,7 @@ function fixture(scenario) {
     nativePhase('lead','sleeping','ended');
     nativePhase('dev','ready','idle')
   }
-  if(scenario==='stats'){
+  if(scenario==='stats'||scenario==='usage'){
     const metrics={messages:10,silent:3,requests:4,completed:3,failed:1,pending:1,unknown:2,preflight_failed:2,
       model_calls:7,reported_calls:2,input_tokens:12650,output_tokens:1730,reported_tokens:1,cached_tokens:920,
       reasoning_tokens:null,native_notifications:5,wakes:1,reported_cached:1,reported_reasoning:0,
@@ -164,6 +165,14 @@ function fixture(scenario) {
       return json({id})
     }
     if(!s || s.snap.team.state==='unavailable')return json({error:'测试项目不可访问'},400);
+    if(route==='/api/usage'){
+      assert.equal(scenario,'usage');assert.equal(req.method,'GET');
+      const range=req.headers['x-hiai-hours'];
+      assert.ok([undefined,'24','168','720'].includes(range));
+      const result=usageSample(range===undefined?null:Number(range),project===b?'solo':project===c?'empty':project===d?'unavailable':'mixed');
+      if(deferred?.id===project&&deferred.route===route){const wait=deferred.waiting;deferred=null;await wait}
+      return json(s.invalidUsage?{version:0}:result)
+    }
     if(route==='/api/state'||route==='/api/stats'){
       if(deferred?.id===project&&deferred.route===route){const wait=deferred.waiting;deferred=null;await wait}
       if(route==='/api/state')return json(s.snap);
@@ -928,7 +937,88 @@ async function checkDaemon(page,f){
   assert.deepEqual(f.actions.map(a=>a.payload.op),['start','restart','stop','start'])
 }
 
+async function checkUsage(page,f){
+  const project=page.locator('#statsProject'),metrics=page.locator('#usageMetric');
+  const report=page.locator('#usageReport'),cursor=page.locator('#usageCursor');
+  const calls=n=>report.locator('[data-usage="calls"] b').filter({hasText:n}).waitFor();
+  const requests=()=>f.requests.filter(r=>r.route==='/api/usage');
+  const pending=()=>page.waitForRequest(req=>req.url().endsWith('/api/usage'));
+  const group=key=>page.locator('#usageGroup input[value="'+key+'"]').check();
+  const fit=async()=>{
+    await frames(page);
+    assert.ok(await page.locator('#commsStats').evaluate(el=>el.scrollWidth<=el.clientWidth+1),'usage overflow')
+  };
+  await openSpace(page);await enterTeam(page,a,'dev');await click(page,'#teamStats');
+  await visible(page,'#statsReport [data-stat="messages"]');
+  assert.equal(requests().length,0,'desktop data must be opt-in');
+  const first=pending();
+  await page.locator('#statsTab').focus();await page.keyboard.press('ArrowRight');
+  assert.equal((await first).headers()['x-hiai-hours'],'168');
+  await calls('9');await hidden(page,'#statsPanel');await fit();
+  assert.equal(await page.locator('#usageTab').getAttribute('aria-selected'),'true');
+  assert.equal(await report.locator('[data-usage="total_tokens"] b').textContent(),'1,160');
+  assert.match(await report.locator('[data-usage="costs"]').innerText(),/6 \/ 9/);
+  assert.equal(await report.locator('.usage-kpis [data-unit]').count(),3);
+  assert.match(await report.innerText(),/不可用/);await capture(page,'desktop-usage');
+  await click(page,'#usageCostTitle');
+  assert.equal(await report.locator('.usage-costs tbody tr').count(),3);
+  const alpha=page.locator('#usageRows details').filter({hasText:'@alpha'});
+  await alpha.locator('summary').click();
+  assert.match(await alpha.innerText(),/每次调用平均 Token\s+155/);
+  assert.match(await alpha.innerText(),/可确认轮次\s+2/);
+  assert.match(await alpha.locator('tbody').innerText(),/USD\s+0\.008\s+0\.0075\s+0\.0095/);
+  await metrics.selectOption('USD');await cursor.focus();await page.keyboard.press('Home');
+  assert.match(await cursor.getAttribute('aria-valuetext'),/0\.025 USD/);
+  await page.keyboard.press('ArrowRight');assert.match(await cursor.getAttribute('aria-valuetext'),/未知/);
+  await group('hosts');assert.equal(await page.locator('#usageRows details').count(),2);
+  await metrics.selectOption('calls');
+  const codex=page.locator('#usageRows details').filter({hasText:'Codex'});
+  assert.equal(await codex.locator('[data-label="调用"]').textContent(),'6');
+  await group('models');await visible(page,'#usageRows summary');
+  assert.match(await page.locator('#usageRows').innerText(),/sample-c/);
+  await page.locator('#usageRows summary').first().focus();await page.keyboard.press('Enter');
+  await visible(page,'#usageRows details[open] .usage-expanded');
+  assert.equal(requests().length,1,'local comparisons must not read desktop sources again');
+  const refreshed=page.waitForResponse(r=>r.url().endsWith('/api/usage'));
+  await trafficAfter(f,page,a);
+  await (await refreshed).finished();await frames(page);
+  assert.ok(await page.locator('#usageRows details[open]').evaluate(el=>el.contains(document.activeElement)),'lost open model on SSE');
+  for(const value of ['24','720','']){
+    const req=pending();
+    await page.locator('#usageRange input[value="'+value+'"]').check();
+    const h=(await req).headers();
+    assert.equal(h['x-hiai-project'],a);assert.equal(h['x-hiai-hours'],value||undefined);
+    await calls('9')
+  }
+  await page.setViewportSize({width:360,height:812});await fit();await capture(page,'desktop-usage-mobile');
+  const release=f.hold(a,'/api/usage'),held=pending();
+  await click(page,'#statsRefresh');await held;
+  await visible(page,'#usageReport[aria-busy=true]');
+  await project.selectOption(b);await calls('2');
+  release();await frames(page);assert.match(await report.innerText(),/无定价/);
+  await click(page,'#usageRows summary');
+  assert.match(await report.innerText(),/\.hiai-user\/usage-rates\.toml/);
+  assert.doesNotMatch(await report.innerText(),/sample-a|USD|credits/);
+  await project.selectOption(c);await report.locator('.usage-empty').filter({hasText:'没有桌面调用'}).waitFor();
+  f.states.get(d).invalidUsage=true;await project.selectOption(d);await visible(page,'#usageRetry');
+  assert.equal(await report.locator('[data-usage]').count(),0);
+  f.states.get(d).invalidUsage=false;await click(page,'#usageRetry');await calls('未知');
+  await project.selectOption(a);await calls('9');await fit();
+  await page.locator('#usageTab').focus();await page.keyboard.press('Home');
+  await visible(page,'#statsReport [data-stat="messages"]');await hidden(page,'#usagePanel');
+  assert.equal(await report.locator('[data-usage]').count(),0);
+  await page.keyboard.press('Escape');await hidden(page,'#commsStats');
+  const previous=f.requests.filter(r=>r.route==='/api/stats').length;
+  await click(page,nav('library'));await click(page,byId(b));
+  await click(page,'#inspector [data-cmd="usage"]');await calls('2');
+  assert.equal(await project.inputValue(),b);
+  assert.equal(f.requests.filter(r=>r.route==='/api/stats').length,previous,'shortcut loaded the wrong report');
+  await click(page,'#statsClose');
+  assert.equal(f.actions.length,0,'usage analysis is read-only')
+}
+
 const cases={
+  async usage(page,f){await checkUsage(page,f)},
   async daemon(page,f){await checkDaemon(page,f)},
   async kinds(page,f){await checkKinds(page,f)},
   async stats(page,f){await checkStats(page,f)},

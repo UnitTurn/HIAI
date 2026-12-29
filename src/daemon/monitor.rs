@@ -63,6 +63,8 @@ pub(super) fn run(generation: Uuid) -> Result<()> {
     let config = Arc::new(Notify::new());
     let activity = Arc::new(Notify::new());
     let control = Arc::new(Notify::new());
+    let meter = crate::meter::Signals::default();
+    let counter = meter.clone();
     let (push, health, traffic, stop) = (
         recovery.clone(),
         config.clone(),
@@ -71,6 +73,7 @@ pub(super) fn run(generation: Uuid) -> Result<()> {
     );
     let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let Ok(e) = event else {
+            counter.refresh();
             stop.notify_one();
             push.refresh();
             health.notify_one();
@@ -81,6 +84,7 @@ pub(super) fn run(generation: Uuid) -> Result<()> {
             return;
         }
         for path in e.paths {
+            counter.project_event(&path);
             if path.ends_with("intent.json") || path.ends_with("state.pulse") {
                 stop.notify_one();
             }
@@ -119,6 +123,7 @@ pub(super) fn run(generation: Uuid) -> Result<()> {
             }
         });
         health::start_daemon(config, activity);
+        meter.start();
         report.worker = Some(std::process::id());
         dir.publish(&report)?;
         while dir.wanted(generation)? {

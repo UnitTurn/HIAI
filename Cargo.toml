@@ -1,6 +1,6 @@
 [package]
 name = "hiai"
-version = "0.8.3"
+version = "0.8.4"
 edition = "2024"
 rust-version = "1.89"
 description = "Project-local Codex and Antigravity teams, role routing and messaging"
@@ -11,6 +11,9 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+memchr = "2"
+sha2 = "0.10"
 clap = { version = "4", features = ["derive"] }
 notify = { version = "8", default-features = false }
 rusqlite = { version = "0.40", features = ["bundled"] }

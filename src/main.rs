@@ -18,6 +18,7 @@ mod health;
 mod hook;
 mod identity;
 mod intent;
+mod meter;
 mod native_roles;
 mod projects;
 mod providers;

@@ -39,6 +39,7 @@ mod traffic;
 #[derive(Clone)]
 struct Panel {
     library: Arc<Library>,
+    meter_updates: watch::Sender<()>,
     daemon: Option<Arc<Notify>>,
     host: String,
     auth: String,
@@ -607,6 +608,30 @@ async fn stats(State(p): State<Panel>, headers: HeaderMap) -> Response {
     response(res)
 }
 
+async fn usage(State(p): State<Panel>, headers: HeaderMap) -> Response {
+    let result = tokio::task::spawn_blocking(move || {
+        let id = project_id(&headers)?;
+        let root = p.library.resolve(id)?;
+        let hours = headers
+            .get("x-hiai-hours")
+            .map(|h| h.to_str()?.parse::<u64>().map_err(anyhow::Error::from))
+            .transpose()?;
+        let mut v = crate::meter::report(&root, hours)?;
+        ensure!(p.library.resolve(id)? == root, "登记已变化");
+        v["project_id"] = json!(id);
+        Ok::<_, anyhow::Error>(v)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        _ => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"无法读取桌面用量，请检查项目登记、团队状态与本机费率文件。"})),
+        )
+            .into_response(),
+    }
+}
+
 async fn perform(
     State(p): State<Panel>,
     headers: HeaderMap,
@@ -629,7 +654,7 @@ async fn perform(
     response(res)
 }
 async fn stream(State(p): State<Panel>) -> Response {
-    event_stream(p.events.subscribe())
+    event_stream_with_meter(p.events.subscribe(), Some(p.meter_updates.subscribe()))
 }
 
 // Shut down both event streams permanently, even if an operation or watcher
@@ -638,13 +663,37 @@ fn invalidate(events: &watch::Sender<bool>) {
     events.send_if_modified(|closed| !*closed);
 }
 
-fn event_stream(mut rx: watch::Receiver<bool>) -> Response {
+fn event_stream(rx: watch::Receiver<bool>) -> Response {
+    event_stream_with_meter(rx, None)
+}
+fn event_stream_with_meter(
+    mut rx: watch::Receiver<bool>,
+    mut meter: Option<watch::Receiver<()>>,
+) -> Response {
     let stream = async_stream::stream! {
         if *rx.borrow_and_update() {return}
         yield Ok::<_,Infallible>("data: ready\n\n");
-        while rx.changed().await.is_ok(){
-            if *rx.borrow_and_update() {break}
-            yield Ok("data: update\n\n");
+        loop{
+            // Do not wake the anonymous board or reload project mail for a
+            // metering event. Only the authenticated panel has this receiver.
+            let usage = async {
+                match &mut meter {
+                    Some(updates)=>updates.changed().await,
+                    None=>std::future::pending().await,
+                }
+            };
+            let update=tokio::select!{
+                biased;
+                value=rx.changed()=>{
+                    if value.is_err() || *rx.borrow_and_update() {break}
+                    "data: update\n\n"
+                },
+                value=usage=>{
+                    if value.is_err() || *rx.borrow() {break}
+                    "data: usage\n\n"
+                }
+            };
+            yield Ok(update);
         }
     };
     Response::builder()
@@ -675,6 +724,24 @@ fn open(url: &str) -> Result<()> {
 }
 fn site(panel: Panel) -> Router {
     Router::new()
+        .route(
+            "/usage.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../ui/usage.js"),
+                )
+            }),
+        )
+        .route(
+            "/usage.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../ui/usage.css"),
+                )
+            }),
+        )
         .route(
             "/",
             get(|| async { axum::response::Html(include_str!("../ui/index.html")) }),
@@ -802,6 +869,7 @@ fn site(panel: Panel) -> Router {
         .route("/api/details", get(details))
         .route("/api/state", get(snapshot))
         .route("/api/stats", get(stats))
+        .route("/api/usage", get(usage))
         .route("/api/traffic", get(traffic::snapshot))
         .route(
             "/api/board-link",
@@ -920,10 +988,18 @@ fn serve_local(
     let library = Arc::new(Library::new(root)?);
     let (events, _) = watch::channel(false);
     let tx = events.clone();
+    let (meter_updates, _) = watch::channel(());
+    let meter_signal = meter_updates.clone();
     let writers = (!board_only).then(|| Arc::new(Mutex::new(HashSet::<Uuid>::new())));
     let subscribed = writers.clone();
     let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         if event.is_ok_and(|e| {
+            if !board_only
+                && !matches!(e.kind, notify::EventKind::Access(_))
+                && e.paths.iter().any(|p| p.ends_with(".hiai/usage.pulse"))
+            {
+                meter_signal.send_replace(());
+            }
             if monitor_global && !matches!(e.kind, notify::EventKind::Access(_)) {
                 for path in &e.paths {
                     recovery_signal.changed(path);
@@ -1063,6 +1139,7 @@ fn serve_local(
                 let url = format!("http://{host}/#{key}");
                 let panel = Panel {
                     library,
+                    meter_updates,
                     daemon: monitor_global.then_some(daemon_changed),
                     host,
                     board_url,
