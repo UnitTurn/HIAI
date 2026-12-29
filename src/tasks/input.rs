@@ -56,8 +56,8 @@ impl<'a> Request<'a> {
         let op = text(value, "op", 20, true)?;
         let extra: &[&str] = match op {
             "list" | "mine" | "show" | "start" | "approve" | "accept" | "withdraw" => &[],
-            "create" => &["to", "title", "context", "criteria"],
-            "delegate" => &["to", "title", "context", "criteria", "depends_on"],
+            "create" => &["to", "title", "context", "criteria", "skills"],
+            "delegate" => &["to", "title", "context", "criteria", "depends_on", "skills"],
             "plan" => &["steps"],
             "submit" => &["result", "evidence"],
             "rework" | "cancel" | "decline" => &["reason"],
@@ -112,6 +112,7 @@ impl<'a> Request<'a> {
 pub(super) struct Step {
     pub id: String,
     pub owner: Pin,
+    pub selection: Option<Selection>,
     pub title: String,
     pub context: String,
     pub criteria: String,
@@ -134,12 +135,17 @@ fn names(v: &Value, field: &str) -> Result<Vec<String>> {
 }
 
 impl Step {
-    fn make(team: &Roster, value: &Value, deps: Vec<String>) -> Result<Self> {
+    fn make(
+        (owner, selection): (Pin, Option<Selection>),
+        value: &Value,
+        deps: Vec<String>,
+    ) -> Result<Self> {
         let title = text(value, "title", 160, true)?;
         ensure!(!title.contains(['\r', '\n', '\t']), "请使用单行标题");
         Ok(Self {
             id: Uuid::new_v4().to_string(),
-            owner: team.target(value)?,
+            owner,
+            selection,
             title: title.to_owned(),
             context: text(value, "context", 8000, false)?.to_owned(),
             criteria: text(value, "criteria", 2000, true)?.to_owned(),
@@ -147,13 +153,17 @@ impl Step {
         })
     }
 
-    pub fn parse(team: &Roster, request: &Request<'_>) -> Result<Vec<Self>> {
+    pub fn parse(pool: &mut Pool, request: &Request<'_>) -> Result<Vec<Self>> {
         if request.op != "plan" {
             let deps = names(request.value, "depends_on")?;
             for dep in &deps {
                 id(dep)?;
             }
-            return Ok(vec![Self::make(team, request.value, deps)?]);
+            let choice = pool
+                .assignments(&[request.value])?
+                .pop()
+                .context("没有可用目标")?;
+            return Ok(vec![Self::make(choice, request.value, deps)?]);
         }
         let values = request.value["steps"]
             .as_array()
@@ -161,17 +171,18 @@ impl Step {
         ensure!((1..=16).contains(&values.len()), "每批需要 1 至 16 个步骤");
         let mut refs = std::collections::HashMap::new();
         let mut steps = Vec::new();
-        for v in values {
+        let choices = pool.assignments(&values.iter().collect::<Vec<_>>())?;
+        for (v, choice) in values.iter().zip(choices) {
             ensure!(
                 v.as_object().is_some_and(|m| m.keys().all(|k| matches!(
                     k.as_str(),
-                    "ref" | "title" | "to" | "criteria" | "context" | "needs"
+                    "ref" | "title" | "to" | "criteria" | "context" | "needs" | "skills"
                 ))),
                 "步骤字段无效"
             );
             let name = text(v, "ref", 64, true)?;
             label(name, 64, false)?;
-            let step = Self::make(team, v, names(v, "needs")?)?;
+            let step = Self::make(choice, v, names(v, "needs")?)?;
             ensure!(refs.insert(name, step.id.clone()).is_none(), "步骤代号重复");
             steps.push(step);
         }

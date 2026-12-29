@@ -177,6 +177,11 @@ pub(super) fn supervise(generation: Uuid) -> Result<()> {
         "失效的启动请求"
     );
     let events = Events::new(&dir)?;
+    // Observe the previous version before publishing the new supervisor.
+    // Notification failures must never prevent the user's daemon from starting.
+    if super::release_notices::observe(&dir).is_err() {
+        eprintln!("无法确认升级说明状态，未签发新的通知");
+    }
     let mut report = Report {
         generation,
         supervisor: std::process::id(),

@@ -155,6 +155,7 @@ function connection(live){
   streamReady=live;
   if(!live)CommsStats.close();
   if(!live&&$('taskDesk')?.open)TaskDesk.close();
+  if(!live&&$('collabDesk')?.open)Collab.close();
   boardLink(live);
   $('online').querySelector('em').className=live?'green':'red';
   $('online').querySelector('span').textContent=live?'本机在线':stopped?'服务已关闭':'已断开';
@@ -272,6 +273,7 @@ function controls(){
   $('details').disabled=!current();$('exit').disabled=!streamReady;
   $('teamStats').disabled=$('logStats').disabled=!streamReady||!activeProject;
   $('teamTasks').disabled=!streamReady||!activeProject;
+  $('teamCollab').disabled=!streamReady||!activeProject;
   $('fresh').disabled=loading||!streamReady;
   $('fresh').hidden=!data.config||['empty','draft','invalid'].includes(state)||!members().some(m=>m.mode==='managed')||plan.desktop.length>0||plan.unbound.length>0;
   $('replace').disabled=loading||!streamReady;
@@ -411,8 +413,12 @@ function printDraft(){
   if(!$('builder').hidden && dirtyForm){
     const quote=value=>JSON.stringify(value).replace(/\u007f/g,'\\u007f');
     const lines=['version = 1','','[team]','name = '+quote(draft.name)];
-    draft.members.forEach(m=>lines.push('','[[members]]','role = '+quote(m.role),'title = '+quote(m.title),
-      'harness = '+quote(m.harness==='agy-cli'?'agy':m.harness),'mode = '+quote(m.provision||'managed'),'instructions = '+quote(m.instructions)));
+    draft.members.forEach(m=>{
+      lines.push('','[[members]]','role = '+quote(m.role),'title = '+quote(m.title),
+        'harness = '+quote(m.harness==='agy-cli'?'agy':m.harness),'mode = '+quote(m.provision||'managed'),'instructions = '+quote(m.instructions));
+      if(Array.isArray(m.declaration?.skills))lines.push('skills = '+quote(m.declaration.skills));
+      if(Number.isInteger(m.declaration?.capacity))lines.push('capacity = '+m.declaration.capacity)
+    });
     $('toml').value=lines.join('\n')+'\n'
   }
   return $('toml').value

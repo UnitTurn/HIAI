@@ -58,6 +58,16 @@ In 0.7.9, a sleeping Codex member keeps its role. Sending a message can resume t
 
 Run `hiai board --port 17472 --fps 60 --no-open` for a separate read-only view. Its display uses anonymous endpoints. Repeated conversations bring roles closer, and each message's influence decays by 10% per hour. Both the workbench and board use loopback links containing credentials. Keep those links private.
 
+## Find collaborators and discuss a question
+
+Use capability cards to declare skills, availability and capacity. Preview eligible desktop members, then let the task owner assign work by skill or choose a specific role. HIAI checks current eligibility again at assignment. A card never grants new permissions.
+
+Open a temporary discussion for an issue, invite the relevant people and request replies only from the members who need to act. Ordinary posts are silent. Each participant has a separate read position. Archive decisions and unresolved items with the discussion. A linked task keeps its own owner and approval rules.
+
+Run `hiai capability list` and `hiai discuss list` in the enrolled project. See [capability matching](docs/capabilities.md), [discussions](docs/discuss.md) and [upstream design references](docs/agents-sdk-notes.md). Automatic selection and discussion invitations target bound native desktop roles. Managed task execution still requires an explicit role.
+
+After a global daemon upgrade, each registered project's verified `@lead` can use `hiai inbox --silent --peek` to see [what changed](docs/release-notices.md). HIAI records one silent note per project registration and version without waking a model.
+
 ## Delegate a task or transfer control
 
 In an enrolled project with an active team, open the task panel, choose an owner and define the acceptance criteria. Use `hiai task mine` in the original session to see work that needs attention. Use `hiai task list` to see visible tasks and `hiai task --help` for commands.

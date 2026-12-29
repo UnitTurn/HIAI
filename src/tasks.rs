@@ -2,12 +2,13 @@
 //! the process identity. We resolve its published seat inside the transaction.
 mod flow;
 mod input;
-mod roster;
+pub(crate) mod roster;
 mod storage;
 #[cfg(test)]
 mod tests;
 
 use crate::{
+    capabilities::{Pool, Selection},
     global::{self, Profile},
     identity::Peer,
     projects::Library,
@@ -63,6 +64,10 @@ struct Task {
     title: String,
     context: String,
     criteria: String,
+    // Preserve the serialized 0.9.0 task when selection was manual. This
+    // also keeps outstanding managed permit fingerprints unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<Selection>,
     owner: Pin,
     creator: Pin,
     // Root reviewer only. Children always follow the current parent owner.
@@ -114,7 +119,7 @@ pub(crate) fn run_managed(
 
 // A second client may be retrying the very operation in flight. Wait a
 // bounded time for admission so it can see the committed idempotency row.
-fn enrollment(root: &Path) -> Result<std::fs::File> {
+pub(crate) fn enrollment(root: &Path) -> Result<std::fs::File> {
     let start = std::time::Instant::now();
     loop {
         match global::enrollment_lock(root) {
@@ -189,7 +194,17 @@ fn execute(
         // A live AGY turn can expire, or an external edit can invalidate
         // team.toml, even though the SQLite writer lock is still held.
         team.actor(&db, actor, managed.map(|(_, r)| r))?;
-        team::require_active(&db)?;
+        if matches!(
+            request.op,
+            "create" | "delegate" | "plan" | "handoff" | "accept" | "takeover"
+        ) {
+            ensure!(
+                Roster::load(&db)? == team,
+                "团队成员或能力声明已变化，请刷新"
+            );
+        } else {
+            team::require_active(&db)?;
+        }
     }
     tx.commit()?;
     drop(gate);
@@ -198,6 +213,26 @@ fn execute(
         team::pulse(&db);
     }
     Ok(view)
+}
+
+/// A discussion can point at a task but cannot grant access to it.
+pub(crate) fn can_link(
+    db: &Store,
+    grant: &str,
+    actor: Option<Peer>,
+    task_id: &str,
+) -> Result<bool> {
+    input::id(task_id)?;
+    ensure!(
+        Library::new(None)?.resolve(grant)? == db.root,
+        "项目登记已变化"
+    );
+    let team = Roster::load(db)?;
+    let who = team.actor(db, actor, None)?;
+    let items = storage::load(&db.conn, grant, Some(task_id))?;
+    let flow = Flow::new(&team, who, now(), items);
+    Ok(flow.find(task_id).is_some_and(|i| !flow.stale(i))
+        && (0..flow.items.len()).any(|i| flow.involved(i)))
 }
 
 /// Private stable snapshot for a managed permit. Never serialize this

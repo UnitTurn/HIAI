@@ -2,7 +2,7 @@ use super::*;
 use crate::{identity::Host, native_roles, team_registry};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Pin {
+pub(crate) struct Pin {
     pub role: String,
     pub address: String,
     pub binding: String,
@@ -21,17 +21,19 @@ struct Seat {
     title: String,
     host: &'static str,
     eligible: bool,
+    ended_evidence: bool,
+    declared: team_registry::Declaration,
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) struct Roster {
+pub(crate) struct Roster {
     pub operator: Pin,
     seats: Vec<Seat>,
 }
 
 impl Roster {
     pub fn load(db: &Store) -> Result<Self> {
-        let (spec, revision) = team::require_active(db)?;
+        let (spec, revision, mut declarations) = team::active_declared(db)?;
         let op = team::operator_id(db)?.context("缺少本项目操作员")?;
         let operator = Pin {
             role: "operator".into(),
@@ -43,17 +45,36 @@ impl Roster {
         let bindings = team_registry::bindings(&db.conn)?;
         let mut seats = Vec::new();
         for role in spec.members {
+            let mut ended_evidence = false;
             let (peer, binding, managed, eligible) = if let Some(pin) =
                 native_roles::matching(&pins, &role)
             {
-                let eligible = matches!(pin.peer.host, Host::Codex|Host::Agy)
+                let trusted = matches!(pin.peer.host, Host::Codex|Host::Agy)
                     && pin.bound > 0 && pin.bound <= now()
                     && Uuid::parse_str(&pin.token).is_ok_and(|u| !u.is_nil())
                     && db.conn.query_row(
                         "SELECT EXISTS(SELECT 1 FROM peers WHERE address=? AND host=? AND source='hook')",
                         params![pin.peer.to_string(),pin.peer.host.as_str()], |r| r.get::<_,bool>(0)
-                    )?
-                    && native_roles::validate_bound(&db.root,&db.conn,&role,pin.peer).is_ok();
+                    )?;
+                // Retain the same observation used by validate_bound. An
+                // invalid index, archived thread or foreign project never
+                // qualifies for the historical-evidence exception.
+                let observed = trusted
+                    .then(|| crate::codex_status::observe(&db.root, &db.conn, pin.peer).ok())
+                    .flatten();
+                let eligible = observed.is_some_and(|state| {
+                    native_roles::validate_observed(&db.conn, &role, pin.peer, state).is_ok()
+                });
+                if !eligible
+                    && observed == Some(crate::codex_status::Observation::Unchanged)
+                    && pin.peer.host == Host::Codex
+                {
+                    // registered also excludes managed, previously owned
+                    // and pending handshake addresses. Never promote a seat.
+                    ended_evidence = crate::codex_status::registered(&db.conn, pin.peer)?
+                        .as_deref()
+                        == Some("ended");
+                }
                 (pin.peer, pin.token.clone(), false, eligible)
             } else {
                 let assigned = bindings
@@ -75,11 +96,14 @@ impl Roster {
                 binding,
                 managed,
             };
+            let declared = declarations.remove(&pin.role).unwrap_or_default();
             seats.push(Seat {
                 pin,
                 title: role.title,
                 host: peer.host.as_str(),
                 eligible,
+                ended_evidence,
+                declared,
             });
         }
         Ok(Self { operator, seats })
@@ -134,8 +158,20 @@ impl Roster {
         *who == self.operator || self.seats.iter().any(|s| s.eligible && s.pin == *who)
     }
 
+    pub(super) fn ended_evidence(&self, who: &Pin) -> bool {
+        self.seats.iter().any(|s| s.ended_evidence && s.pin == *who)
+    }
+
     pub fn eligible(&self) -> impl Iterator<Item = &Pin> {
         self.seats.iter().filter(|s| s.eligible).map(|s| &s.pin)
+    }
+
+    pub(crate) fn cards(
+        &self,
+    ) -> impl Iterator<Item = (&Pin, &str, &'static str, bool, &team_registry::Declaration)> {
+        self.seats
+            .iter()
+            .map(|s| (&s.pin, s.title.as_str(), s.host, s.eligible, &s.declared))
     }
 
     pub fn members(&self) -> Vec<Value> {

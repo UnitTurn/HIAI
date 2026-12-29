@@ -5,26 +5,16 @@ use std::{
     path::Path,
     process::{Child, Command, Output, Stdio},
 };
-use tempfile::tempdir;
+#[path = "fixtures/session_project.rs"]
+mod session_project;
+use session_project::tempdir;
 
 const C: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const A: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const A2: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 
 fn cmd(dir: &Path, as_id: &str) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_hiai"));
-    c.current_dir(dir);
-    for var in [
-        "CODEX_THREAD_ID",
-        "CODEX_SESSION_ID",
-        "ANTIGRAVITY_CONVERSATION_ID",
-        "AGY_CONVERSATION_ID",
-        "ANTIGRAVITY_SESSION_ID",
-        "ANTIGRAVITY_AGENT_ID",
-        "GEMINI_CONVERSATION_ID",
-    ] {
-        c.env_remove(var);
-    }
+    let mut c = session_project::child(env!("CARGO_BIN_EXE_hiai"), dir);
     if !as_id.is_empty() {
         c.env(
             if as_id == C {
@@ -97,6 +87,23 @@ fn ask(dir: &Path, from: &str, to: &str, text: &str) -> (Child, String) {
     assert!(s.starts_with("HIAI waiting "), "{s}");
     let id = s.split_whitespace().nth(2).unwrap().to_string();
     (child, id)
+}
+
+#[test]
+fn implicit_session_discovery_stops_before_a_synthetic_ancestor_mailbox() {
+    session_project::with_sentinel(|root| {
+        assert_eq!(run(root, C, &["peers"])["initialized"], false);
+        assert!(!root.join(".hiai").exists());
+        assert_eq!(
+            run(root, C, &["whoami"])["project"],
+            json!(root.canonicalize().unwrap())
+        );
+        assert_eq!(
+            run(root, "", &["peers"])["peers"].as_array().unwrap().len(),
+            1
+        );
+    })
+    .unwrap();
 }
 
 #[test]
@@ -309,7 +316,7 @@ fn installer_preserves_unrelated_handlers_and_preflights_both_files() {
     use std::fs;
     // Codex's virtual Windows temp directory contains '!', a deliberately
     // unsupported cmd.exe expansion character. Use Cargo's integration test root.
-    let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let d = session_project::project_in(Path::new(env!("CARGO_TARGET_TMPDIR"))).unwrap();
     let p = d.path().join("项目 有空格");
     fs::create_dir_all(p.join(".codex")).unwrap();
     fs::create_dir_all(p.join(".agents")).unwrap();
@@ -318,7 +325,8 @@ fn installer_preserves_unrelated_handlers_and_preflights_both_files() {
     let first = json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":"my-cleanup"}]}]}});
     let second = json!({"linter":{"enabled":false,"PreInvocation":[]}});
     fs::write(&c, first.to_string()).unwrap();
-    fs::create_dir_all(d.path().join(".git")).unwrap();
+    // The fixture root already has a .git boundary. Keep the inner project
+    // unmarked to exercise install's special handling of nested workspaces.
     fs::write(&a, "{").unwrap();
     assert!(
         !cmd(&p, "")
@@ -508,13 +516,12 @@ fn delayed_old_watcher_cannot_rearm_and_next_turn_does_not_need_manual_registrat
 #[test]
 fn windows_quoted_hooks_run_through_three_shells_and_can_move() {
     use std::{fs, os::windows::process::CommandExt};
-    let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let d = session_project::project_in(Path::new(env!("CARGO_TARGET_TMPDIR"))).unwrap();
     let p = d.path().join("测试 HIAI");
     let executable = p.join("程序 hiai.exe");
     fs::create_dir_all(&p).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_hiai"), &executable).unwrap();
-    let setup = Command::new(&executable)
-        .current_dir(&p)
+    let setup = session_project::child(&executable, &p)
         .arg("install")
         .output()
         .unwrap();
@@ -525,7 +532,8 @@ fn windows_quoted_hooks_run_through_three_shells_and_can_move() {
         .as_str()
         .unwrap();
     for shell in ["cmd.exe", "pwsh.exe", "powershell.exe"] {
-        let mut c = Command::new(shell);
+        let mut c = session_project::child(shell, &p);
+        c.env("PATH", std::env::var_os("PATH").unwrap());
         if shell == "cmd.exe" {
             c.args(["/d", "/s", "/c"]).raw_arg(format!("\"{command}\""));
         } else {

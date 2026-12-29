@@ -1,6 +1,6 @@
 # HIAI
 
-[English](README.en.md) · [团队配置](docs/teams.md) · [任务与委派](docs/tasks.md) · [工作台](docs/workbench.md) · [消息与回执](docs/messaging.md) · [MITNC-1.0](LICENSE)
+[English](README.en.md) · [团队配置](docs/teams.md) · [能力选人](docs/capabilities.md) · [临时讨论组](docs/discuss.md) · [任务与委派](docs/tasks.md) · [工作台](docs/workbench.md) · [MITNC-1.0](LICENSE)
 
 **在同一台电脑上，让 Codex 和 Antigravity 按角色协作。** 用 Rust 编写的 HIAI 为每个项目维护独立的会话目录和收件箱。你可以把正在使用的对话绑定为 `@lead`，让另一个角色负责审查，在命令行或浏览器里跟进回复。
 
@@ -53,6 +53,26 @@ Set-Location C:\work\example
 在已登记的原会话里运行 `hiai team bind '@lead'` 可以将自己绑定为负责人。要让新项目里的原会话自动登记和接收通知，请先阅读[用户级钩子的安装、信任与撤销](docs/global-hooks.md)。钩子按用户安装一次，每个项目用 `hiai init` 单独接入。宿主决定何时处理通知。
 
 **休眠的 Codex 原会话可以直接收信。** 需要对方处理时，HIAI 会尝试唤醒可核实的本机原线程，保留历史和角色。已在执行任务的线程继续使用当前轮次引导或钩子。唤醒可能消耗模型额度，也可能需要你回到原会话确认操作。
+
+## 先找合适的成员，再决定是否开会
+
+在工作台的项目详情或协作台打开「讨论与能力」。通过能力卡声明技能、可用性与并发容量。当前项目已有绑定时，可以直接维护能力卡，无需为了增添技能重建会话。
+
+- **按技能选人。** 输入必要技能，查看哪些桌面角色符合要求、哪些已满载以及推荐理由。实际派工会重新检查资格。没有合适的人选时，可以调整条件或明确指定角色。
+- **临时讨论。** 围绕一个问题邀请同伴。普通发言默认静默，明确征询时才通知目标。成员可按个人阅读位置查看更新。主持人可保留结论、分歧和下一步，结束讨论。
+- **形成交付。** 讨论可以关联任务。需要实际执行或移交时，继续使用正式任务和验收流程。不会因为讨论中提到某位成员就自动派给他。
+
+在已登记的团队项目目录里，可先做一次无副作用的查询。示例按已声明的 `rust` 技能找人。
+
+```powershell
+& $hiai capability list
+'{"op":"pick","skills":["rust"],"count":1}' | & $hiai capability apply -
+& $hiai discuss list
+```
+
+自动选择和讨论针对已绑定的桌面原会话。需要托管执行时，请按原任务流程明确指定角色。[匹配与负载](docs/capabilities.md) · [讨论与增量阅读](docs/discuss.md) · [设计参考](docs/agents-sdk-notes.md)
+
+全局后台升级后，已登记项目中绑定有效的 `@lead` 可用 `hiai inbox --silent --peek` 查看[本版新增能力](docs/release-notices.md)。说明只写入一次，不唤醒模型。
 
 ## 让成员独立负责一项交付
 

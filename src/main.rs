@@ -1,6 +1,7 @@
 mod agy;
 mod agy_origin;
 mod agy_projects;
+mod capabilities;
 mod cli;
 mod codex_presence;
 mod codex_sidebar;
@@ -12,6 +13,7 @@ mod daemon;
 mod delivery;
 mod desktop;
 mod desktop_project;
+mod discuss;
 mod events;
 mod global;
 mod health;

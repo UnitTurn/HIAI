@@ -40,7 +40,7 @@ module.exports=function taskFixture(project,empty=false){
   function output(selected,extra={}){
     return {version:1,project_id:project,actor:'operator',members,tasks,task:selected||null,events:selected?events:[],duplicate:false,...extra}
   }
-  function handle(method,url,body){
+  function handle(method,url,body,collab){
     assert.equal(url.searchParams.size<=1,true);
     if(method==='GET'){
       const id=url.searchParams.get('id'),task=tasks.find(t=>t.id===id);
@@ -56,8 +56,11 @@ module.exports=function taskFixture(project,empty=false){
     const op=body.op;
     let task;
     if(op==='create'){
-      assert.ok(members.some(m=>m.eligible&&'@'+m.role===body.to));
-      task=build(body.title,body.to.slice(1),'ready',{criteria:body.criteria,context:body.context||'',version:1})
+      const match=body.to==='auto'?collab.capabilities({op:'pick',skills:body.skills}):null;
+      const owner=match?match.selected[0]:body.to.slice(1);
+      assert.ok(members.some(m=>m.eligible&&m.role===owner));
+      task=build(body.title,owner,'ready',{criteria:body.criteria,context:body.context||'',version:1,
+        selection:match?{skills:body.skills,reason:match.reason}:null})
     }else{
       task=tasks.find(t=>t.id===body.id);assert.ok(task);
       assert.equal(task.version,body.version);assert.ok(task.allowed.includes(op));

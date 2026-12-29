@@ -131,6 +131,14 @@ pub(super) fn run(generation: Uuid) -> Result<()> {
         meter.start();
         report.worker = Some(std::process::id());
         dir.publish(&report)?;
+        let release_dir = dir.clone();
+        tokio::task::spawn_blocking(move || {
+            if release_dir.wanted(generation).unwrap_or(false)
+                && super::release_notices::resume(&release_dir).is_err()
+            {
+                eprintln!("升级说明暂未完成，保留已记录的处理进度");
+            }
+        });
         while dir.wanted(generation)? {
             control.notified().await;
         }

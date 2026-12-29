@@ -119,7 +119,9 @@ impl Origin {
 }
 impl Lab {
     fn start() -> Self {
-        let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let base = std::env::var_os("HIAI_WEB_TEST_DIR")
+            .unwrap_or_else(|| env!("CARGO_TARGET_TMPDIR").into());
+        let home = tempfile::tempdir_in(base).unwrap();
         // Own a synthetic worker lease in the disposable profile. HTTP
         // commits enqueue notices; no host dispatch or retry worker runs.
         let dir = home.path().join(".hiai-user/daemon");
@@ -167,7 +169,7 @@ impl Lab {
             .unwrap()
             .to_owned();
         let root = parent.join(name);
-        fs::write(root.join("team.toml"),"version=1\n[team]\nname='Demo'\n[[members]]\nrole='lead'\nharness='codex'\nmode='existing'\ninstructions='Synthetic'\n[[members]]\nrole='dev'\nharness='codex'\nmode='existing'\ninstructions='Synthetic'\n").unwrap();
+        fs::write(root.join("team.toml"),"version=1\n[team]\nname='Demo'\n[[members]]\nrole='lead'\nharness='codex'\nmode='existing'\ninstructions='Synthetic'\n[[members]]\nrole='dev'\nharness='codex'\nmode='existing'\ninstructions='Synthetic'\nskills=['File Skill']\ncapacity=6\n").unwrap();
         for role in ["lead", "dev"] {
             let uid = Uuid::new_v4();
             let mut proc = cli(parent)
@@ -231,9 +233,27 @@ fn tasks_are_operator_only_and_never_on_the_anonymous_origin() {
         assert_eq!(ui.api(TASKS, "", data).0, 400);
     }
     assert_eq!(ui.request(TASKS, "", write, &ui.access, false).0, 403);
-    for resource in ["/tasks.js", "/tasks.css"] {
+    for resource in ["/tasks.js", "/tasks.css", "/collab.js", "/collab.css"] {
         assert_eq!(board.api(resource, "", Value::Null).0, 404);
         assert_eq!(ui.api(resource, "", Value::Null).0, 200);
+    }
+    for path in ["/api/capabilities", "/api/discuss"] {
+        for data in [Value::Null, json!({"op":"create","key":"x"})] {
+            assert_eq!(ui.request(path, "", data.clone(), "", true).0, 403);
+            assert_eq!(
+                ui.request(path, "", data.clone(), &board.access, true).0,
+                403
+            );
+            // The board rejects POST before routing, GET has no such route.
+            let expected = if data.is_null() { 404 } else { 403 };
+            assert_eq!(board.api(path, "", data).0, expected);
+        }
+        assert_eq!(
+            ui.request(path, "", json!({"op":"read"}), &ui.access, false)
+                .0,
+            403
+        );
+        assert_eq!(ui.api(path, "", Value::Null).0, 400);
     }
 }
 
@@ -308,4 +328,102 @@ fn project_tasks_recheck_grants_and_enforce_version_actor_and_operation_key() {
     }
     ui.ok("/api/project", "", json!({"op":"detach","id":a}));
     assert!(ui.api(&show, &a, Value::Null).0 >= 400);
+}
+
+#[test]
+fn collaboration_web_is_project_scoped_and_uses_real_selection_and_explicit_receipts() {
+    const CARDS: &str = "/api/capabilities";
+    const ROOMS: &str = "/api/discuss";
+    let lab = Lab::start();
+    let ui = &lab.ui;
+    let a = lab.team("sample-main");
+    let b = lab.team("sample-other");
+    let cards = ui.ok(CARDS, &a, Value::Null);
+    let dev = cards["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "dev")
+        .unwrap();
+    assert_eq!(cards["actor"], "operator");
+    assert_eq!(dev["editable"], true);
+    let set = json!({"op":"set","key":"skills","to":"@dev","version":dev["version"],
+        "skills":["layout","keyboard"],"available":true,"capacity":1,"summary":"sample"});
+    let mut fake = set.clone();
+    fake["actor"] = json!("lead");
+    assert_eq!(ui.api(CARDS, &a, fake).0, 400);
+    ui.ok(CARDS, &a, set.clone());
+    assert_eq!(ui.ok(CARDS, &a, set)["duplicate"], true);
+    let snapshot = ui.ok("/api/state", &a, Value::Null);
+    let validated = ui.ok(
+        "/api/action",
+        &a,
+        json!({"action":"validate","text":snapshot["config"]}),
+    );
+    for spec in [&snapshot["team"], &validated["spec"]] {
+        let dev = spec["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["role"] == "dev")
+            .unwrap();
+        assert_eq!(
+            dev["declaration"],
+            json!({"skills":["File Skill"],"capacity":6})
+        );
+    }
+    let pick = json!({"op":"pick","skills":["keyboard","layout"],"count":1});
+    assert_eq!(ui.ok(CARDS, &a, pick.clone())["selected"], json!(["dev"]));
+    assert_eq!(ui.ok(CARDS, &b, pick.clone())["selected"], json!([]));
+    let create = json!({"op":"create","key":"room","skills":["layout"],"count":1,"title":"sample"});
+    let started = ui.ok(ROOMS, &a, create.clone());
+    let room = &started["group"];
+    assert!(room["members"].as_array().unwrap().contains(&json!("dev")));
+    assert_eq!(ui.ok(ROOMS, &a, create)["duplicate"], true);
+    let id = &room["id"];
+    let view = format!("{ROOMS}?id={}", id.as_str().unwrap());
+    assert!(ui.api(&view, &b, Value::Null).0 >= 400);
+    assert_eq!(ui.ok(ROOMS, &b, Value::Null)["groups"], json!([]));
+    let post =
+        json!({"op":"post","key":"say","version":room["version"],"id":id,"text":"sample message"});
+    let said = ui.ok(ROOMS, &a, post.clone());
+    assert_eq!(said["notifications"], json!([]));
+    assert_eq!(ui.ok(ROOMS, &a, post)["duplicate"], true);
+    let asked=ui.ok(ROOMS,&a,json!({"op":"request","key":"ask","version":said["group"]["version"],"id":id,"targets":["@dev"],"text":"comment"}));
+    let v = &asked["group"]["version"];
+    assert_eq!(asked["group"]["asked"], json!(["dev"]));
+    assert!(ui.api(ROOMS,&a,json!({"op":"request","key":"again","version":v,"id":id,"targets":["@dev"],"text":"again"})).0>=400);
+    let page = ui.ok(ROOMS, &a, json!({"op":"read","id":id,"after":0,"limit":1}));
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(page["next_after"], 1);
+    assert_eq!(page["has_more"], true);
+    assert_eq!(ui.ok(&view, &a, Value::Null)["group"]["read_through"], 0);
+    let receipt = ui.ok(
+        ROOMS,
+        &a,
+        json!({"op":"ack","key":"ack","id":id,"through":2,"version":v}),
+    );
+    assert_eq!(receipt["group"]["read_through"], 2);
+    let archived=ui.ok(ROOMS,&a,json!({"op":"archive","key":"end","version":v,"id":id,"conclusion":"complete","disagreements":"none","next_steps":"monitor"}));
+    assert_eq!(archived["group"]["state"], "archived");
+    let task = json!({"op":"create","title":"sample task","criteria":"sample proof","to":"auto","skills":["layout"],"key":"auto"});
+    let assigned = ui.ok(TASKS, &a, task.clone());
+    assert_eq!(assigned["task"]["owner"], "dev");
+    assert_eq!(assigned["task"]["selection"]["skills"], json!(["layout"]));
+    assert_eq!(ui.ok(CARDS, &a, pick)["selected"], json!([]));
+    assert_eq!(ui.ok(TASKS, &a, task)["duplicate"], true);
+    for v in [cards, started, said, asked, archived, assigned] {
+        assert_eq!(v["project_id"], a);
+        let raw = v.to_string();
+        for private in [
+            "codex:",
+            "address",
+            "binding_token",
+            "notice_ids",
+            "instructions",
+            "grant_id",
+        ] {
+            assert!(!raw.contains(private), "unexpected internal field")
+        }
+    }
 }

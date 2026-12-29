@@ -165,6 +165,16 @@ pub enum Action {
         #[command(subcommand)]
         command: crate::task_io::TaskCommand,
     },
+    /// 查看、声明能力卡，按技能与可用容量预览选人。
+    Capability {
+        #[command(subcommand)]
+        command: crate::discuss::CapabilityCommand,
+    },
+    /// 发起临时讨论、邀请成员、静默发言和定向征询。
+    Discuss {
+        #[command(subcommand)]
+        command: crate::discuss::DiscussCommand,
+    },
     /// 只读查看当前项目自 0.8 起记录的分类、宿主调用和已报告模型用量。
     Stats {
         /// 仅统计最近 N 小时。
@@ -656,7 +666,7 @@ fn role_gate(db: &Store, target: &str) -> Result<Option<std::fs::File>> {
 // (not a display title) under the team gate and again at insertion.
 fn mixed_action(cmd: &Action) -> bool {
     match cmd {
-        Action::Task { .. } => true,
+        Action::Task { .. } | Action::Capability { .. } | Action::Discuss { .. } => true,
         Action::Read { .. } | Action::Inbox { all: false, .. } | Action::Reply { .. } => true,
         Action::Send { to, .. } | Action::Ask { to, .. } => {
             to.strip_prefix('@').is_some_and(|role| {
@@ -901,14 +911,27 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
         ensure!(cli.as_peer.is_none(), "桌面用量不接受 --as 指定会话");
         return crate::meter::report(&root, hours);
     }
-    if let Action::Task { ref command } = cli.cmd {
+    if matches!(
+        cli.cmd,
+        Action::Task { .. } | Action::Discuss { .. } | Action::Capability { .. }
+    ) {
         let identity = task_identity(&cli, &root, verify)?;
-        let request = command.request(stdin)?;
+        let request = match &cli.cmd {
+            Action::Task { command } => command.request(stdin)?,
+            Action::Discuss { command } => command.request(stdin)?,
+            Action::Capability { command } => command.request(stdin)?,
+            _ => unreachable!(),
+        };
         ensure!(
             task_identity(&cli, &root, verify)? == identity,
             "任务身份、项目或角色已发生变化，请重新查看"
         );
-        return crate::task_io::execute(&root, identity.0, request);
+        return match cli.cmd {
+            Action::Task { .. } => crate::task_io::execute(&root, identity.0, request),
+            Action::Discuss { .. } => crate::discuss::run(&root, identity.0, request),
+            Action::Capability { .. } => crate::capabilities::run(&root, identity.0, request),
+            _ => unreachable!(),
+        };
     }
     if let Action::WakeReceiver { id } = cli.cmd {
         ensure!(

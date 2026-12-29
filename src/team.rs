@@ -156,8 +156,13 @@ pub fn raw_revision(db: &Store) -> Result<Option<(String, String)>> {
     Ok(db.conn.query_row("SELECT revision,spec FROM hiai_team_runtime WHERE singleton=1 AND revision IS NOT NULL",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
 }
 pub fn require_active(db: &Store) -> Result<(Spec, String)> {
+    let (spec, rev, _) = active_declared(db)?;
+    Ok((spec, rev))
+}
+
+pub(crate) fn active_declared(db: &Store) -> Result<(Spec, String, registry::Declarations)> {
     let (rev, saved) = raw_revision(db)?.context("团队尚未启动，请运行 hiai team up")?;
-    let spec = registry::load(&db.root)?;
+    let (spec, declared) = registry::load_declared(&db.root)?;
     ensure!(
         serde_json::to_string(&spec)? == saved,
         "team.toml 已变化，请先预览并重新启动团队"
@@ -174,7 +179,7 @@ pub fn require_active(db: &Store) -> Result<(Spec, String)> {
         ),
         "部分角色尚未分配，请先启动团队"
     );
-    Ok((spec, rev))
+    Ok((spec, rev, declared))
 }
 fn incomplete(db: &Store, spec: &Spec) -> Result<bool> {
     let pins = native_roles::pins(&db.conn)?;

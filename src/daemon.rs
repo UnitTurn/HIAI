@@ -3,6 +3,7 @@
 mod control;
 mod monitor;
 mod process;
+mod release_notices;
 mod startup;
 mod state;
 
@@ -122,6 +123,9 @@ fn status() -> Result<Value> {
     let Some(dir) = Dir::open(false)? else {
         return Ok(s);
     };
+    if let Some(counts) = release_notices::status(&dir) {
+        s["release_notices"] = counts;
+    }
     let supervisor = dir.held("supervisor.lock")?;
     let worker = dir.held("worker.lock")?;
     let report = dir.report()?;

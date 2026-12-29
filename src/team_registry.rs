@@ -96,9 +96,25 @@ struct Entry {
     instructions: String,
     #[serde(default)]
     mode: Provision,
+    #[serde(default)]
+    skills: Vec<String>,
+    capacity: Option<u8>,
 }
 
+// Routing preferences are deliberately separate from the signed role spec.
+// Changing a capability never grants a new identity or changes a handshake.
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct Declaration {
+    pub skills: Vec<String>,
+    pub capacity: Option<u8>,
+}
+pub(crate) type Declarations = std::collections::BTreeMap<String, Declaration>;
+
 pub fn load(root: &Path) -> Result<Spec> {
+    load_declared(root).map(|(spec, _)| spec)
+}
+
+pub(crate) fn load_declared(root: &Path) -> Result<(Spec, Declarations)> {
     let path = root.join("team.toml");
     let meta = fs::symlink_metadata(&path).context("未找到或无法访问项目的 team.toml")?;
     ensure!(meta.is_file(), "team.toml 必须是普通文件");
@@ -116,16 +132,35 @@ pub fn load(root: &Path) -> Result<Spec> {
         .take((MAX_SPEC_BYTES + 1) as u64)
         .read_to_string(&mut text)
         .context("team.toml 必须是 UTF-8 文本")?;
-    parse(&text)
+    parse_declared(&text)
 }
 
 pub fn parse(text: &str) -> Result<Spec> {
+    parse_declared(text).map(|(spec, _)| spec)
+}
+
+fn parse_declared(text: &str) -> Result<(Spec, Declarations)> {
     ensure!(text.len() <= MAX_SPEC_BYTES, "team.toml 不得超过 256 KiB");
     let manifest: Manifest = toml::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|e| anyhow::anyhow!("team.toml 格式错误：{}", e.message()))?;
     ensure!(manifest.version == 1, "仅支持 team.toml version = 1");
     let mut members = Vec::with_capacity(manifest.members.len());
+    let mut declared = Declarations::new();
     for entry in manifest.members {
+        if !entry.skills.is_empty() || entry.capacity.is_some() {
+            ensure!(
+                entry.capacity.is_none_or(|n| (1..=64).contains(&n)),
+                "capacity 须为 1 到 64 的整数"
+            );
+            let skills = crate::capabilities::normalize(&entry.skills)?;
+            declared.insert(
+                entry.role.clone(),
+                Declaration {
+                    skills,
+                    capacity: entry.capacity,
+                },
+            );
+        }
         // AGY's managed adapter uses the CLI. The desktop adapter uses Host::Agy.
         let harness = match entry.harness.as_str() {
             "codex" => Host::Codex,
@@ -145,7 +180,7 @@ pub fn parse(text: &str) -> Result<Spec> {
         members,
     };
     validate(&spec)?;
-    Ok(spec)
+    Ok((spec, declared))
 }
 
 fn label(s: &str) -> bool {

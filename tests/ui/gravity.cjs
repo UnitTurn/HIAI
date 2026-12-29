@@ -1,5 +1,5 @@
 'use strict';
-// node tests/ui/gravity.cjs [--shots] [--case=workload|usage|daemon|focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|kinds|stats|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
+// node tests/ui/gravity.cjs [--shots] [--case=collab|tasks|workload|usage|daemon|focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|kinds|stats|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
 // Real HTML, CSS, JS and SSE. Only the API is a deterministic in-memory fixture.
 // No HIAI process, user profile, persistent browser, credentials or model required.
 const assert = require('node:assert/strict');
@@ -13,6 +13,7 @@ const { chromium } = require('playwright-core');
 const usageSample = require('./usage-fixture.cjs');
 const workloadSample = require('./workload-fixture.cjs');
 const taskFixture = require('./task-fixture.cjs');
+const collabFixture = require('./collab-fixture.cjs');
 const ui = path.resolve(__dirname, '../../ui');
 const shots = process.argv.includes('--shots');
 const shotDir=process.env.HIAI_QA_SHOTS||path.join(__dirname,'../../target/ui-shots');
@@ -62,7 +63,14 @@ function fixture(scenario) {
   insert(c,'待办组','draft',fixtureMembers);
   insert(d,'新目录','empty',[]);
   insert(e,'已失效目录','unavailable',[]);
-  if(scenario==='tasks'){
+  if(scenario==='collab'){
+    states.get(a).collab=collabFixture(a);
+    states.get(b).collab=collabFixture(b,true);
+    const snap=states.get(a).snap;
+    snap.team.members.find(m=>m.role==='dev').declaration={skills:['File Skill','导出预览'],capacity:6};
+    snap.config=snap.config.replace('role = "dev"','role = "dev"\nskills = ["File Skill","导出预览"]\ncapacity = 6')
+  }
+  if(scenario==='tasks'||scenario==='collab'){
     states.get(a).desk=taskFixture(a);
     states.get(b).desk=taskFixture(b,true)
   }
@@ -179,9 +187,9 @@ function fixture(scenario) {
       return json({id})
     }
     if(!s || s.snap.team.state==='unavailable')return json({error:'测试项目不可访问'},400);
-    if(route==='/api/tasks'){
-      assert.equal(scenario,'tasks');assert.ok(s.desk);
-      const output=s.desk.handle(req.method,url,payload);
+    if(route==='/api/tasks'||route==='/api/discuss'||route==='/api/capabilities'){
+      const api=route==='/api/tasks'?s.desk:s.collab;assert.ok(api);
+      const output=api.handle(req.method,url,payload,s.collab);
       if(deferred?.id===project&&deferred.route===route){const wait=deferred.waiting;deferred=null;await wait}
       return json(output)
     }
@@ -1157,6 +1165,7 @@ async function checkWorkload(page,f){
 }
 
 const cases={
+  async collab(page,f){await require('./collab-scenario.cjs')(page,f,{a,b,c,nav,byId,click,visible,hidden,frames,openSpace,shots,shotDir})},
   async tasks(page,f){await require('./task-scenario.cjs')(page,f,{a,b,c,nav,byId,click,visible,hidden,frames,openSpace,shots,shotDir})},
   async workload(page,f){await checkWorkload(page,f)},
   async usage(page,f){await checkUsage(page,f)},

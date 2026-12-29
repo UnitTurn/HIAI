@@ -10,6 +10,10 @@
 
 ## 创建与自主拆分
 
+v0.9.1 支持按技能选择当前可用的桌面原会话。先用 `hiai capability pick --skill rust,sqlite --count 1` 预览。创建或委派时可把目标写为 `auto`，同时传 `--skill rust,sqlite`。例如 `hiai task create auto '核对导入逻辑' --skill rust,sqlite --criteria '给出可复现用例' -k import-1`。实际人选以本次写入返回的 `task.owner` 和 `task.selection` 为准。
+
+使用 `task apply -` 时，create、delegate 和 plan 的每一步均可写 `"to":"auto","skills":["rust","sqlite"]`。整批计划会在写入时检查当前技能、绑定和容量。无人满足条件时不会降低要求或只提交一部分。如需先征询意见，请参阅[临时讨论与定向征询](discuss.md)。
+
 操作员或有权限的团队成员创建一项任务。
 
 ```powershell

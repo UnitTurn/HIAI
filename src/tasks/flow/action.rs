@@ -1,9 +1,14 @@
 use super::*;
 
 impl Flow<'_> {
-    pub(in crate::tasks) fn apply(&mut self, req: &Request<'_>) -> Result<usize> {
+    pub(in crate::tasks) fn apply(
+        &mut self,
+        req: &Request<'_>,
+        db: &Connection,
+        grant: &str,
+    ) -> Result<usize> {
         if req.op == "create" {
-            return self.split(None, req);
+            return self.split(None, req, db, grant);
         }
         let i = req
             .id
@@ -38,7 +43,7 @@ impl Flow<'_> {
                 self.items[i].state = State::Working;
                 self.event(i, "start", "开始处理".into())?;
             }
-            "plan" | "delegate" => return self.split(Some(i), req),
+            "plan" | "delegate" => return self.split(Some(i), req, db, grant),
             "submit" => {
                 let result = text(v, "result", 16000, true)?;
                 let evidence = text(v, "evidence", 8000, false)?;
@@ -91,6 +96,7 @@ impl Flow<'_> {
             }
             "handoff" => {
                 let to = self.team.target(v)?;
+                Pool::load(db, grant, self.team, &self.me, self.at)?.transfer(&to, false)?;
                 ensure!(
                     to != owner && self.can_take(i, &to),
                     "不能移交给自己或造成子任务自验"
@@ -133,6 +139,11 @@ impl Flow<'_> {
                     self.can_take(i, &next),
                     "不能把执行和子任务验收交给同一角色"
                 );
+                let already_reserved = self.pending(i).is_some_and(|offer| offer.to == next);
+                if owner != next {
+                    Pool::load(db, grant, self.team, &self.me, self.at)?
+                        .transfer(&next, already_reserved)?;
+                }
                 if req.op == "takeover"
                     && self.items[i].parent.is_none()
                     && !self.team.valid(&self.items[i].sponsor)

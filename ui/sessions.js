@@ -68,7 +68,7 @@ function planMember(m,keep=false){
   const saved=original?.mode==='native'?original.address:'';
   const provision=m.provision || (m.mode==='native'?'existing':(keep&&prev?.provision)||'managed');
   const address=provision==='existing'?(prev?.address||saved):'';
-  return {role:m.role,title:m.title,harness:m.harness,instructions:m.instructions,provision,address}
+  return {role:m.role,title:m.title,harness:m.harness,instructions:m.instructions,provision,address,declaration:m.declaration}
 }
 function originOf(m){return editorPlan?.original.find(x=>x.role===m.role&&x.harness===m.harness)}
 function showSessionControl(el,m){

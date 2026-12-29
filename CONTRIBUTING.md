@@ -6,6 +6,8 @@ The tested development target is Windows x64. The workbench is embedded in the R
 
 Use a recent stable Rust toolchain with the MSVC target, the C++ build tools and a Windows SDK. Run these commands from the repository root.
 
+Use a temporary directory **outside any project** for command-line tests. Check `TEMP`, `TMP` and `TMPDIR` before overriding them. The CLI searches parent directories for `.hiai`, `.git` and `team.toml` when a caller omits `--project`. An empty directory inside a working project can therefore resolve to the parent mailbox. Keep temporary test homes and mailboxes separate from the development team.
+
 ```powershell
 cargo fmt --check
 cargo test --locked
@@ -29,12 +31,17 @@ $env:HIAI_QA_BIN = (Resolve-Path target/release/hiai.exe).Path
 node tests/ui/gravity.cjs --case=proximity
 node tests/ui/gravity.cjs --case=workload
 node tests/ui/gravity.cjs --case=tasks
+node tests/ui/gravity.cjs --case=collab
 node tests/ui/board.cjs
 ```
 
 Set `HIAI_QA_CHROME` to the browser executable if it is in a nonstandard location. Run `node tests/ui/gravity.cjs` without a case selector for all workbench scenarios.
 
 For role tasks run `cargo test --locked --bin hiai task` and `cargo test --locked --test task_core --test task_io --test task_web`. Use the isolated team fixtures for delegation, concurrency, handoff, managed request limits and authorization tests. Do not point test providers at a signed-in desktop session.
+
+For discussions and capability matching, run `cargo test --locked --test capabilities --test capability_cli --test discuss_cli --test task_web`. Use the collaboration browser scenario above to check the matching preview, invitations, read positions and archived discussions.
+
+When bumping the package version, include the matching fixed release note in `src/daemon/release_notices.rs` and update the command examples in its tests. Run `cargo test --locked --bin hiai daemon::release_notices::tests::` and confirm that the current-version check actually ran. A missing note, a failed check or a filter matching zero tests blocks publication. See [release notes and delivery checks](docs/release-notices.md). Use a disposable installation for upgrade tests.
 
 For desktop metering, `cargo test --locked --test usage --test usage_coverage --test workload` exercises synthetic usage records, multi-root checks and both time windows. The coverage tests create hard links inside disposable test directories. Run them on a filesystem that permits this operation. A setup permission error leaves the link checks unverified. Never use a real conversation or account directory as a fixture.
 

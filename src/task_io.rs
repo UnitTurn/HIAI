@@ -11,7 +11,7 @@ mod notices;
 #[cfg(test)]
 mod tests;
 mod worker;
-pub(crate) use command::TaskCommand;
+pub(crate) use command::{TaskCommand, parse as parse_request};
 pub(crate) use notices::{admit, current_message, is_notice, receipt};
 pub(crate) use worker::Signals;
 
@@ -35,32 +35,91 @@ fn after_commit(root: &Path, grant: &str, write: bool, mut result: Value) -> Val
     // The task transaction has committed. No delivery outcome can roll it
     // back or turn an acknowledged task change into a failed API request.
     let mut incomplete = false;
-    let mut notices = vec![];
     if write && result["duplicate"] == true && ids.is_empty() {
         match notices::replay_ids(root, grant, &result) {
             Ok(found) => ids = found,
             Err(_) => incomplete = true,
         }
     }
-    if write && !ids.is_empty() {
-        if crate::daemon::handles_tasks() {
-            worker::pulse(root);
-        } else {
-            incomplete = !matches!(notices::drain(root, grant, Some(&ids)), Ok(false));
-        }
-        match notices::summary(root, grant, &ids) {
-            Ok(items) => {
-                incomplete |= items.len() != ids.len();
-                notices = items;
-            }
-            Err(_) => incomplete = true,
-        }
-    }
+    let (notices, failed) = if write {
+        deliver(root, grant, &ids)
+    } else {
+        (vec![], false)
+    };
+    incomplete |= failed;
     report_notifications(&mut result, notices, incomplete);
     if crate::task_managed::annotate(root, &mut result).is_err() {
         result["managed_warning"] = json!("暂时无法查看托管处理状态");
     }
     result
+}
+
+fn deliver(root: &Path, grant: &str, ids: &[String]) -> (Vec<Value>, bool) {
+    if ids.is_empty() {
+        return (vec![], false);
+    }
+    let incomplete = if crate::daemon::handles_tasks() {
+        worker::pulse(root);
+        false
+    } else {
+        !matches!(notices::drain(root, grant, Some(ids)), Ok(false))
+    };
+    match notices::summary(root, grant, ids) {
+        Ok(items) => {
+            let missing = items.len() != ids.len();
+            (items, incomplete || missing)
+        }
+        Err(_) => (vec![], true),
+    }
+}
+
+pub(crate) fn discussion_notices(root: &Path, grant: &str, ids: &[String], result: &mut Value) {
+    let (items, incomplete) = deliver(root, grant, ids);
+    if items.iter().any(|n| n["status"] == "delivery_unknown") {
+        result["notification_warning"] = json!(
+            "征询已保存，有通知送达未确认，不会自动重投。请接收方使用 discuss list 和 discuss read 查看。"
+        );
+    } else if incomplete
+        || items.iter().any(|n| {
+            matches!(
+                n["status"].as_str(),
+                Some("push_failed" | "wake_attention" | "wake_deferred" | "stored_offline")
+            )
+        })
+    {
+        result["notification_warning"] = json!(
+            "征询已保存，部分通知未能确认。请检查后台版本并由接收方使用 discuss read 查看，请勿重复征询。"
+        );
+    }
+    result["notifications"] = Value::Array(
+        items
+            .into_iter()
+            .map(|item| json!({"role":item["role"],"status":item["status"]}))
+            .collect(),
+    );
+}
+
+/// Separate phase names keep a pre-0.9.1 task worker from taking a
+/// discussion notice as a task. Both changes belong to the same transaction.
+pub(crate) fn enqueue_discussion(
+    conn: &Connection,
+    grant: &str,
+    room: &str,
+    version: i64,
+    role: &str,
+    to: Peer,
+    binding: &str,
+) -> Result<String> {
+    let id = enqueue(conn, grant, room, version, role, to, binding)?;
+    ensure!(
+        conn.execute(
+            "UPDATE hiai_task_notices SET phase='discuss_pending'
+        WHERE message_id=? AND phase='pending'",
+            [&id]
+        )? == 1,
+        "讨论通知已被登记"
+    );
+    Ok(id)
 }
 
 // A successful outbox drain can still yield a missing host receipt. Keep
@@ -120,7 +179,8 @@ pub(crate) fn enqueue(
             message_id TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, created INTEGER NOT NULL,
             PRIMARY KEY(grant_id,task_id,version,dest)
         ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS hiai_task_pending ON hiai_task_notices(created) WHERE phase='pending';"
+        CREATE INDEX IF NOT EXISTS hiai_native_pending ON hiai_task_notices(created,message_id)
+        WHERE phase IN ('pending','discuss_pending');",
     )?;
     conn.execute(
         "INSERT INTO hiai_task_notices(grant_id,task_id,version,role,dest,binding,message_id,phase,created)

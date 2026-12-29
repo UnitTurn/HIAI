@@ -251,6 +251,307 @@ impl Lab {
 fn new(to: &str) -> Value {
     json!({"op":"create","key":Uuid::new_v4(),"title":"fixture","criteria":"checks","to":to})
 }
+
+#[test]
+fn submitted_evidence_survives_an_ended_codex_hook_without_reauthorizing_the_owner() -> Result<()> {
+    isolated(
+        "submitted_evidence_survives_an_ended_codex_hook_without_reauthorizing_the_owner",
+        |mut lab| {
+            let lead = Some(lab.a);
+            let author = Some(lab.c);
+            cards(&lab, None, declare(&lab, "review", &["validation"], 1)?)?;
+            let parent = task(&lab.call(lead, new("@lead"))?);
+            let parent = task(&lab.call(lead, change(&parent, "start", json!({})))?);
+            let plan = lab.call(
+                lead,
+                change(
+                    &parent,
+                    "plan",
+                    json!({"steps":[
+                        {"ref":"one","to":"@review","title":"one","criteria":"written"},
+                        {"ref":"two","to":"@dev","title":"two","criteria":"checked","needs":["one"]}
+                    ]}),
+                ),
+            )?;
+            let child = task(&lab.call(author, change(&named(&plan, "one"), "start", json!({})))?);
+            let submitted = task(&lab.call(
+                author,
+                change(
+                    &child,
+                    "submit",
+                    json!({"result":"complete","evidence":"verified"}),
+                ),
+            )?);
+            let id = submitted["id"].as_str().unwrap();
+            let version = submitted["version"].as_i64().unwrap();
+            let approve = change(&submitted, "approve", json!({}));
+            lab.db.register(lab.c, "ended", "hook")?;
+            let pending = task(&lab.call(lead, show(&submitted))?);
+            assert_eq!(
+                pending["stale"], false,
+                "an ended implementation session must not discard its review"
+            );
+            assert!(
+                pending["allowed"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("approve"))
+            );
+            assert!(notice_current(&lab.db, id, version, "lead", lab.a)?);
+            assert!(lab.call(author, show(&submitted)).is_err());
+            assert!(lab.call(lead, new("@review")).is_err());
+            assert_eq!(card(&lab, "review")?["status"], "offline");
+            let pick = json!({"op":"pick","skills":["validation"]});
+            assert_eq!(cards(&lab, lead, pick.clone())?["selected"], json!([]));
+            lab.db.conn.execute(
+                "UPDATE peers SET source='cli' WHERE address=?",
+                [lab.c.to_string()],
+            )?;
+            assert!(lab.call(lead, approve.clone()).is_err());
+            assert!(!notice_current(&lab.db, id, version, "lead", lab.a)?);
+            lab.db.register(lab.c, "ended", "hook")?;
+            let approved = lab.call(lead, approve)?;
+            assert_eq!(approved["task"]["state"], "done");
+            assert_eq!(approved["task"]["stale"], false);
+            assert_eq!(approved["task"]["reviewer"], "lead");
+            assert_eq!(named(&approved, "two")["state"], "ready");
+            assert_eq!(approved["notice_ids"].as_array().unwrap().len(), 1);
+            assert_eq!(lab.db.state(lab.c)?.as_deref(), Some("ended"));
+            assert_eq!(cards(&lab, lead, pick)?["selected"], json!([]));
+            assert_eq!(
+                named(&lab.call(lead, json!({"op":"list"}))?, "one")["stale"],
+                false
+            );
+            let replacement = peer(Host::Codex);
+            lab.db.register(replacement, "active", "hook")?;
+            crate::native_roles::change(&mut lab.db, "review", Some(replacement), None)?;
+            assert_eq!(lab.call(lead, show(&submitted))?["task"]["stale"], true);
+            assert!(lab.call(Some(replacement), show(&submitted)).is_err());
+            assert_eq!(lab.count("messages")?, 0);
+            Ok(())
+        },
+    )
+}
+
+fn cards(lab: &Lab, actor: Option<Peer>, request: Value) -> Result<Value> {
+    crate::capabilities::run(&lab.db.root, actor, request)
+}
+
+fn card(lab: &Lab, name: &str) -> Result<Value> {
+    let out = cards(lab, None, json!({"op":"list"}))?;
+    Ok(out["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == name)
+        .unwrap()
+        .clone())
+}
+
+fn declare(lab: &Lab, name: &str, skills: &[&str], capacity: u8) -> Result<Value> {
+    let current = card(lab, name)?;
+    Ok(
+        json!({"op":"set","version":current["version"],"key":Uuid::new_v4(),"to":format!("@{name}"),
+        "skills":skills,"capacity":capacity,"available":true,"summary":"fixture"}),
+    )
+}
+
+#[test]
+fn auto_plan_fits_crossed_skills_and_commits_all_slots_once() -> Result<()> {
+    isolated(
+        "auto_plan_fits_crossed_skills_and_commits_all_slots_once",
+        |lab| {
+            let a = Some(lab.a);
+            cards(&lab, None, declare(&lab, "dev", &["rust", "sqlite"], 1)?)?;
+            cards(&lab, None, declare(&lab, "review", &["Rust"], 1)?)?;
+            let root = task(&lab.call(a, new("@lead"))?);
+            let active = task(&lab.call(a, change(&root, "start", json!({})))?);
+            let plan = change(
+                &active,
+                "plan",
+                json!({"steps":[
+                    {"ref":"easy","to":"auto","skills":["RUST"],"title":"easy","criteria":"done"},
+                    {"ref":"hard","to":"auto","skills":["rust","sqlite"],"title":"hard","criteria":"done","needs":["easy"]}
+                ]}),
+            );
+            let mut impossible = plan.clone();
+            impossible["steps"][0]["skills"] = json!(["sqlite"]);
+            assert!(lab.call(a, impossible).is_err());
+            assert_eq!(lab.count("hiai_tasks")?, 1);
+            let split = lab.call(a, plan.clone())?;
+            let easy = named(&split, "easy");
+            let hard = named(&split, "hard");
+            assert_eq!(easy["owner"], "review");
+            assert_eq!(hard["owner"], "dev");
+            assert_eq!(hard["state"], "blocked");
+            assert_eq!(easy["selection"]["skills"], json!(["rust"]));
+            assert!(
+                hard["selection"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("@dev")
+            );
+            assert_eq!(split["notice_ids"].as_array().unwrap().len(), 1);
+            assert_eq!(card(&lab, "dev")?["load"], 1);
+            assert_eq!(card(&lab, "review")?["status"], "full");
+            assert_eq!(lab.call(a, plan)?["duplicate"], true);
+            assert_eq!(lab.count("hiai_task_notices")?, 1);
+            let pick = json!({"op":"pick","skills":["rust"]});
+            let unavailable = cards(&lab, a, pick.clone())?;
+            assert_eq!(unavailable["selected"], json!([]));
+            assert!(unavailable["reason"].as_str().unwrap().contains("满"));
+            assert!(lab.call(a, new("@dev")).is_err());
+            let started = task(&lab.call(Some(lab.c), change(&easy, "start", json!({})))?);
+            let review = task(&lab.call(
+                Some(lab.c),
+                change(&started, "submit", json!({"result":"ok"})),
+            )?);
+            assert_eq!(cards(&lab, a, pick.clone())?["selected"], json!([]));
+            let ok = lab.call(a, change(&review, "approve", json!({})))?;
+            assert_eq!(named(&ok, "hard")["state"], "ready");
+            assert_eq!(cards(&lab, a, pick)?["selected"], json!(["review"]));
+            let req = change(
+                &task(&split),
+                "delegate",
+                json!({"title":"extra","criteria":"ok","to":"auto","skills":["rust"]}),
+            );
+            assert_eq!(lab.call(a, req)?["task"]["owner"], "review");
+            assert_eq!(lab.count("messages")?, 0);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn cards_and_invitation_selection_follow_the_exact_scope_and_pin() -> Result<()> {
+    isolated(
+        "cards_and_invitation_selection_follow_the_exact_scope_and_pin",
+        |mut lab| {
+            let initial = card(&lab, "dev")?;
+            assert_eq!(initial["skills"], json!([]));
+            assert!(initial["capacity"].is_null());
+            let req = declare(&lab, "dev", &["  SQL "], 1)?;
+            assert!(cards(&lab, Some(lab.c), req.clone()).is_err());
+            let applied = cards(&lab, Some(lab.b), req.clone())?;
+            assert_eq!(applied["duplicate"], false);
+            assert_eq!(card(&lab, "dev")?["skills"], json!(["sql"]));
+            assert!(cards(&lab, None, req.clone()).is_err());
+            assert_eq!(cards(&lab, Some(lab.b), req.clone())?["duplicate"], true);
+            let pick = json!({"op":"pick","skills":["SQL"]});
+            assert_eq!(
+                cards(&lab, Some(lab.b), pick.clone())?["selected"],
+                json!([])
+            );
+            assert_eq!(
+                cards(&lab, Some(lab.c), pick.clone())?["selected"],
+                json!(["dev"])
+            );
+            let unavailable = cards(&lab, None, json!({"op":"pick","skills":["sql"],"count":2}))?;
+            assert_eq!(unavailable["selected"], json!([]));
+            for bad in [
+                json!({"op":"list","actor":"lead"}),
+                json!({"op":"pick","skills":[]}),
+                json!({"op":"pick","skills":["sql","SQL"]}),
+                json!({"op":"pick","skills":["sql"],"exclude":["dev"]}),
+            ] {
+                assert!(cards(&lab, None, bad).is_err());
+            }
+            let r = task(&lab.call(Some(lab.a), new("@lead"))?);
+            let id = r["id"].as_str().unwrap();
+            {
+                let tx = rusqlite::Transaction::new_unchecked(
+                    &lab.db.conn,
+                    TransactionBehavior::Immediate,
+                )?;
+                assert!(can_link(&lab.db, &lab.grant, Some(lab.a), id)?);
+                assert!(!can_link(&lab.db, &lab.grant, Some(lab.c), id)?);
+                let pick = |targets: &[String], exclude: &[Peer]| {
+                    crate::capabilities::invitees(
+                        &lab.db,
+                        &lab.grant,
+                        Some(lab.a),
+                        targets,
+                        &["sql".into()],
+                        1,
+                        exclude,
+                    )
+                };
+                assert_eq!(pick(&["@review".into()], &[])?, [lab.c, lab.b]);
+                assert!(pick(&["@dev".into()], &[]).is_err());
+                assert!(pick(&[], &[lab.b]).is_err());
+                assert!(pick(&["@bot".into()], &[]).is_err());
+                assert!(pick(&["@lead".into()], &[]).is_err());
+                tx.commit()?;
+            }
+            assert_eq!(card(&lab, "dev")?["load"], 0);
+            let invitation = task(&lab.call(
+                Some(lab.a),
+                change(&r, "handoff", json!({"to":"@dev","reason":"test"})),
+            )?);
+            assert_eq!(card(&lab, "dev")?["reserved"], 1);
+            assert_eq!(cards(&lab, None, pick.clone())?["selected"], json!([]));
+            lab.call(Some(lab.b), change(&invitation, "accept", json!({})))?;
+            assert_eq!(card(&lab, "dev")?["reserved"], 0);
+            assert_eq!(card(&lab, "dev")?["load"], 1);
+            let old = declare(&lab, "dev", &["sql"], 2)?;
+            let new_peer = peer(Host::Agy);
+            lab.db.register(new_peer, "active", "hook")?;
+            crate::native_roles::change(&mut lab.db, "dev", Some(new_peer), None)?;
+            let fresh = card(&lab, "dev")?;
+            assert_ne!(fresh["version"], initial["version"]);
+            assert_eq!(fresh["skills"], json!([]));
+            assert_eq!(fresh["load"], 0);
+            assert!(cards(&lab, None, old).is_err());
+            assert!(cards(&lab, Some(new_peer), req).is_err());
+            assert!(cards(&lab, Some(lab.b), pick).is_err());
+            assert!(!applied.to_string().contains(&lab.b.id.to_string()));
+            assert!(!applied.to_string().contains(&lab.grant));
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn concurrent_automatic_assignments_cannot_share_a_last_slot() -> Result<()> {
+    isolated(
+        "concurrent_automatic_assignments_cannot_share_a_last_slot",
+        |lab| {
+            cards(&lab, None, declare(&lab, "review", &["proof"], 1)?)?;
+            let request = || {
+                let mut r = new("auto");
+                r["skills"] = json!(["proof"]);
+                r
+            };
+            let left = request();
+            let right = request();
+            let root = &lab.db.root;
+            let gate = std::sync::Barrier::new(2);
+            let send = |v: Value| {
+                gate.wait();
+                run(root, Some(lab.a), v)
+            };
+            let (x, y) = std::thread::scope(|s| {
+                let t = s.spawn(|| send(left.clone()));
+                let y = send(right.clone());
+                (t.join().unwrap(), y)
+            });
+            let (won, lost) = match (x, y) {
+                (Ok(_), Err(error)) => (left, error),
+                (Err(error), Ok(_)) => (right, error),
+                _ => panic!("最后一个名额必须且只能由一个请求取得"),
+            };
+            assert!(
+                lost.to_string().contains("容量") || lost.to_string().contains("满"),
+                "{lost}"
+            );
+            assert_eq!(lab.call(Some(lab.a), won)?["duplicate"], true);
+            assert_eq!(lab.count("hiai_tasks")?, 1);
+            assert_eq!(lab.count("hiai_task_notices")?, 1);
+            assert_eq!(lab.count("messages")?, 0);
+            Ok(())
+        },
+    )
+}
 fn show(t: &Value) -> Value {
     json!({"op":"show","id":t["id"]})
 }

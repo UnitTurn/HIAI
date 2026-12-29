@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 #[path = "board.rs"]
 mod board;
+mod collab_api;
 mod task_api;
 #[path = "traffic.rs"]
 mod traffic;
@@ -171,9 +172,33 @@ fn harden(mut res: Response) -> Response {
     res
 }
 
+// Preserve only the file's declarative fields for visual editor round trips.
+// The runtime capability overlay must never be serialized into team.toml.
+fn editor_declarations(spec: &mut Value, source: &toml::Value) {
+    let Some(entries) = source.get("members").and_then(toml::Value::as_array) else {
+        return;
+    };
+    let Some(members) = spec.get_mut("members").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for member in members {
+        let Some(entry) = entries
+            .iter()
+            .find(|e| e.get("role").and_then(toml::Value::as_str) == member["role"].as_str())
+        else {
+            continue;
+        };
+        for key in ["skills", "capacity"] {
+            if let Some(value) = entry.get(key) {
+                member["declaration"][key] = json!(value);
+            }
+        }
+    }
+}
+
 fn state(db: &Store) -> Result<Value> {
     let file = team::config(&db.root)?;
-    let info = match team::status(db) {
+    let mut info = match team::status(db) {
         Ok(s) if s["state"] == "empty" => {
             let sample = roster::parse(team::SAMPLE)?;
             json!({"state":"empty","name":sample.name,"members":sample.members})
@@ -181,6 +206,13 @@ fn state(db: &Store) -> Result<Value> {
         Ok(v) => v,
         Err(e) => json!({"state":"invalid","name":"配置待修正","members":[],"error":e.to_string()}),
     };
+    if info["state"] != "invalid"
+        && let Some(text) = file.as_deref()
+    {
+        let source: toml::Value = toml::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|_| anyhow::anyhow!("团队配置已变化，请刷新后再编辑"))?;
+        editor_declarations(&mut info, &source);
+    }
     let mut logs = vec![];
     let mut messages = vec![];
     if let Some(operator) = team::operator_id(db)? {
@@ -365,6 +397,7 @@ fn execute(root: &Path, action: Action) -> Result<Value> {
             // The serialized team signature deliberately omits the managed
             // default. An explicit source-editor choice must still round-trip.
             let source: toml::Value = toml::from_str(text.trim_start_matches('\u{feff}'))?;
+            editor_declarations(&mut value, &source);
             if let Some(entries) = source.get("members").and_then(toml::Value::as_array) {
                 for (i, entry) in entries.iter().enumerate() {
                     if entry.get("mode").is_some() {
@@ -726,6 +759,24 @@ fn open(url: &str) -> Result<()> {
 fn site(panel: Panel) -> Router {
     Router::new()
         .route(
+            "/collab.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../ui/collab.js"),
+                )
+            }),
+        )
+        .route(
+            "/collab.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../ui/collab.css"),
+                )
+            }),
+        )
+        .route(
             "/tasks.js",
             get(|| async {
                 (
@@ -906,6 +957,14 @@ fn site(panel: Panel) -> Router {
         .route("/api/details", get(details))
         .route("/api/state", get(snapshot))
         .route("/api/tasks", get(task_api::read).post(task_api::write))
+        .route(
+            "/api/capabilities",
+            get(collab_api::cards).post(collab_api::card_action),
+        )
+        .route(
+            "/api/discuss",
+            get(collab_api::groups).post(collab_api::group_action),
+        )
         .route("/api/stats", get(stats))
         .route("/api/usage", get(usage))
         .route("/api/traffic", get(traffic::snapshot))

@@ -269,7 +269,7 @@ pub(super) fn dispatch(
     let selected = if let Some(key) = req.key
         && !duplicate
     {
-        let i = flow.apply(req)?;
+        let i = flow.apply(req, db, grant)?;
         let t = &flow.items[i];
         db.execute(
             "INSERT INTO hiai_task_keys(grant_id,role,operation_key,fingerprint,task_id)

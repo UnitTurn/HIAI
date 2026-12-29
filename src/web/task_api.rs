@@ -20,6 +20,8 @@ pub(super) enum Mutation {
         title: String,
         criteria: String,
         #[serde(skip_serializing_if = "Option::is_none")]
+        skills: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         context: Option<String>,
     },
     Approve {
@@ -117,6 +119,7 @@ fn project_task(t: &mut Value) {
             "allowed",
             "stale",
             "managed",
+            "selection",
         ],
     );
     if let Some(h) = t.get_mut("handoff") {
@@ -124,6 +127,9 @@ fn project_task(t: &mut Value) {
     }
     if let Some(m) = t.get_mut("managed") {
         keep(m, &["role", "version", "status", "detail"])
+    }
+    if let Some(selection) = t.get_mut("selection") {
+        keep(selection, &["skills", "reason"])
     }
     if let Some(a) = t.get_mut("allowed").and_then(Value::as_array_mut) {
         a.retain(|op| {
@@ -191,6 +197,11 @@ fn task_error(err: &anyhow::Error, write: bool) -> Response {
         "这次操作与已有请求冲突，请刷新任务核对结果。"
     } else if msg.contains("自验") || msg.contains("同一角色") {
         "执行人不能同时验收自己的任务，请选择其他成员。"
+    } else if ["容量", "技能", "候选", "自动选", "暂停"]
+        .iter()
+        .any(|s| msg.contains(s))
+    {
+        "没有符合全部条件的成员，请核对技能、可用状态和剩余容量后重新预览。"
     } else if msg.contains("操作键") || msg.contains("字符") {
         "请检查必填内容、字符长度和操作键格式。"
     } else if msg.contains("版本") || msg.contains("状态") || msg.contains("过期") {
@@ -216,6 +227,24 @@ fn task_error(err: &anyhow::Error, write: bool) -> Response {
 }
 
 async fn execute(panel: Panel, headers: HeaderMap, request: Value, write: bool) -> Response {
+    in_project(
+        panel,
+        headers,
+        write,
+        move |root, id| match crate::task_io::execute(root, None, request) {
+            Ok(data) => project(data, id),
+            Err(e) => task_error(&e, write),
+        },
+    )
+    .await
+}
+
+pub(super) async fn in_project(
+    panel: Panel,
+    headers: HeaderMap,
+    write: bool,
+    run: impl FnOnce(&std::path::Path, &str) -> Response + Send + 'static,
+) -> Response {
     tokio::task::spawn_blocking(move || {
         let denied = || {
             error(
@@ -246,7 +275,7 @@ async fn execute(panel: Panel, headers: HeaderMap, request: Value, write: bool) 
         if write && !registered() {
             return denied();
         }
-        let result = crate::task_io::execute(&root, None, request);
+        let result = run(&root, id);
         // team.pulse can arrive while notifications are still being routed.
         // Release the UI-only busy flag before the final catalog update.
         if let Some(guard) = guard {
@@ -256,16 +285,13 @@ async fn execute(panel: Panel, headers: HeaderMap, request: Value, write: bool) 
         if !registered() {
             return denied();
         }
-        match result {
-            Ok(data) => project(data, id),
-            Err(e) => task_error(&e, write),
-        }
+        result
     })
     .await
     .unwrap_or_else(|_| {
         error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "任务请求未确认，请刷新核对后重试。",
+            "项目请求未确认，请刷新核对后重试。",
         )
     })
 }

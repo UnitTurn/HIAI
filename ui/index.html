@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="/usage.css">
   <link rel="stylesheet" href="/workload.css">
   <link rel="stylesheet" href="/tasks.css">
+  <link rel="stylesheet" href="/collab.css">
   <script defer src="/particles.js"></script>
   <script defer src="/relations.js"></script>
   <script defer src="/app.js"></script>
@@ -23,6 +24,7 @@
   <script defer src="/usage.js"></script>
   <script defer src="/workload.js"></script>
   <script defer src="/comms.js"></script>
+  <script defer src="/collab.js"></script>
   <script defer src="/tasks.js"></script>
   <script defer src="/projects.js"></script>
 </head>
@@ -34,7 +36,7 @@
           <ellipse rx="18" ry="6"/><ellipse rx="18" ry="6" transform="rotate(60)"/><ellipse rx="18" ry="6" transform="rotate(120)"/>
         </g><circle r="3.2" fill="currentColor"/><circle cx="14.5" cy="-10" r="2.3" fill="#fff"/>
       </svg>
-      <b>HIAI</b><span id="version">v0.9.0</span>
+      <b>HIAI</b><span id="version">v0.9.1</span>
     </div>
     <nav aria-label="工作区">
       <button data-tab="space" class="active" aria-pressed="true"><i data-icon="orbit"></i>引力场</button>
@@ -158,6 +160,7 @@
       </div>
       <div class="actions">
         <button id="teamTasks" class="action" aria-haspopup="dialog" disabled><i data-icon="list"></i>任务</button>
+        <button id="teamCollab" class="action" aria-haspopup="dialog" disabled><i data-icon="message"></i>讨论与能力</button>
         <button id="assignNative" class="action" disabled><i data-icon="person"></i>绑定原会话</button>
         <button id="edit" class="action"><i data-icon="code"></i>team.toml</button>
         <button id="up" class="action primary" disabled><i data-icon="play"></i>启动团队</button>
@@ -213,6 +216,58 @@
     </section>
     <footer><span><i data-icon="lock"></i>仅限本机访问</span><span id="foot">等待本地服务</span></footer>
   </main>
+  <dialog id="collabDesk" aria-label="讨论与能力">
+    <header class="c-header">
+      <div class="c-tabs" role="tablist" aria-label="协作视图">
+        <button id="roomsTab" role="tab" aria-selected="true" aria-controls="roomsView"><i data-icon="message"></i>讨论组</button>
+        <button id="cardsTab" role="tab" aria-selected="false" aria-controls="cardsView" tabindex="-1"><i data-icon="person"></i>能力卡</button>
+      </div>
+      <select id="collabProject" aria-label="协作项目"></select>
+      <span>本机操作员</span>
+      <button class="icon" id="collabRefresh" title="刷新" aria-label="刷新当前视图"><i data-icon="retry"></i></button>
+      <button class="icon" id="collabClose" title="关闭" aria-label="关闭讨论与能力"><i data-icon="close"></i></button>
+    </header>
+    <div id="collabNote" role="status" hidden></div>
+    <section id="cardsView" role="tabpanel" aria-labelledby="cardsTab" hidden>
+      <div class="c-heading"><div><h2>团队能力</h2><p>仅按已声明技能匹配。负载包含在办任务和待接手预留。编辑能力卡不改写 team.toml。</p></div>
+        <button class="action" id="matchToggle" aria-controls="cardMatch" aria-expanded="false"><i data-icon="search"></i>按技能选人</button></div>
+      <div id="cardMatch" hidden></div>
+      <div id="abilityCards"></div>
+    </section>
+    <section id="roomsView" role="tabpanel" aria-labelledby="roomsTab">
+      <aside class="c-sidebar">
+        <button id="newRoom" class="action primary" disabled><i data-icon="plus"></i>新建讨论</button>
+        <div class="c-group" id="roomFilters" role="group" aria-label="讨论筛选"></div>
+        <div id="roomList" aria-label="讨论列表"></div>
+      </aside>
+      <section class="c-room" aria-label="讨论详情">
+        <button id="roomBack" class="link"><i data-icon="left"></i>返回讨论列表</button>
+        <div id="roomHead" tabindex="-1"></div>
+        <div id="roomPosts" tabindex="0" aria-label="讨论记录"></div>
+        <div id="roomRead"></div>
+        <form id="roomComposer" hidden>
+          <div id="roomTargets" hidden></div>
+          <textarea id="roomText" rows="2" placeholder="写下意见，默认静默发言…" aria-label="发言内容"></textarea>
+          <div class="c-bottom">
+            <label id="requestOption"><input type="checkbox" id="roomRequest">定向征询</label>
+            <span id="roomHint"></span>
+            <button class="action primary" id="roomSend" type="submit">静默发言</button>
+          </div>
+        </form>
+      </section>
+    </section>
+  </dialog>
+  <dialog id="collabEditor" aria-labelledby="collabTitle">
+    <form id="collabForm">
+      <h2 id="collabTitle"></h2><p id="collabSubject"></p>
+      <div id="collabFields"></div>
+      <p id="collabError" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="action" id="collabCancel" type="button">取消</button>
+        <button id="collabSubmit" class="action primary" type="submit">确认</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="taskDesk" aria-labelledby="taskHeading">
     <header class="task-header">
       <h2 id="taskHeading"><i data-icon="list"></i>任务工作台</h2>
@@ -243,7 +298,12 @@
       <h2 id="taskEditorTitle"></h2>
       <p id="taskSubject"></p>
       <label id="taskTitleBox">任务名称<input id="taskTitle" maxlength="160" autocomplete="off" placeholder="简述需要交付的成果"></label>
+      <div class="c-group" id="taskAssign" role="group" aria-label="指派方式" hidden>
+        <button type="button" data-assign="manual" aria-pressed="true">手动指定</button>
+        <button type="button" data-assign="auto" aria-pressed="false">按技能选人</button>
+      </div>
       <label id="taskOwnerBox">指派给<select id="taskOwner"></select></label>
+      <div id="taskMatch" hidden></div>
       <p id="taskManaged" hidden></p>
       <label id="taskCriteriaBox">验收标准<textarea id="taskCriteria" maxlength="2000" rows="3" placeholder="写明交付内容、验收条件和所需证据"></textarea></label>
       <label id="taskContextBox">执行背景（可选）<textarea id="taskContext" maxlength="8000" rows="3" placeholder="提供必要背景，请勿填写凭据或敏感信息"></textarea></label>

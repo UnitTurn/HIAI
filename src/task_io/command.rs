@@ -30,6 +30,9 @@ pub(crate) struct Assignment {
     criteria: String,
     #[arg(long)]
     context: Option<String>,
+    /// 目标为 auto 时必须指定所需技能，可用英文逗号分隔多项。
+    #[arg(long = "skill", alias = "skills", value_delimiter = ',')]
+    skills: Vec<String>,
 }
 
 #[derive(Args)]
@@ -168,7 +171,7 @@ impl<'de> Visitor<'de> for Json {
     }
 }
 
-fn parse(input: &str, stdin: fn(usize) -> Result<Vec<u8>>) -> Result<Value> {
+pub(crate) fn parse(input: &str, stdin: fn(usize) -> Result<Vec<u8>>) -> Result<Value> {
     const MAX: usize = 2 * 1024 * 1024;
     let bytes;
     let data = if input == "-" {
@@ -197,6 +200,9 @@ impl Change {
 
 impl Assignment {
     fn add(&self, mut v: Value) -> Value {
+        if !self.skills.is_empty() {
+            v["skills"] = json!(self.skills);
+        }
         v["to"] = json!(self.to);
         v["title"] = json!(self.title);
         v["criteria"] = json!(self.criteria);

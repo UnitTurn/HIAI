@@ -53,9 +53,13 @@ impl<'a> Flow<'a> {
     }
     pub(super) fn stale(&self, i: usize) -> bool {
         let t = &self.items[i];
-        !self.team.valid(&t.owner)
-            || !self.team.valid(self.reviewer(i))
-            || (t.parent.is_some() && self.parent(i).is_none())
+        let reviewer = self.reviewer(i);
+        let submitted = t.state == State::Done || (t.state == State::Review && !reviewer.managed);
+        let owner_valid =
+            self.team.valid(&t.owner) || (submitted && self.team.ended_evidence(&t.owner));
+        let reviewer_valid = self.team.valid(reviewer)
+            || (t.state == State::Done && self.team.ended_evidence(reviewer));
+        !owner_valid || !reviewer_valid || (t.parent.is_some() && self.parent(i).is_none())
     }
     pub(super) fn involved(&self, i: usize) -> bool {
         let t = &self.items[i];
@@ -108,6 +112,14 @@ impl<'a> Flow<'a> {
             }
         }
         if self.stale(i) {
+            return ops;
+        }
+        if t.state == State::Review && !self.team.valid(&t.owner) {
+            // A current human reviewer can accept the saved result. Never
+            // issue new work or a notification to the ended author.
+            if reviewer && parent_free && !owner && !self.me.managed {
+                ops.push("approve");
+            }
             return ops;
         }
         if let Some(offer) = self.pending(i) {
@@ -176,7 +188,7 @@ impl<'a> Flow<'a> {
         });
         json!({
             "id":t.id,"parent_id":t.parent,"root_id":t.root,"title":t.title,"context":t.context,
-            "criteria":t.criteria,"owner":t.owner.role,"creator":t.creator.role,
+            "criteria":t.criteria,"owner":t.owner.role,"creator":t.creator.role,"selection":t.selection,
             "reviewer":reviewer,"state":t.state,"version":t.version,
             "created_ms":t.created,"updated_ms":t.updated,"depends_on":t.deps,
             "result":t.result,"evidence":t.evidence,"feedback":t.feedback,"feedback_kind":t.feedback_kind,
@@ -224,8 +236,15 @@ impl<'a> Flow<'a> {
         })
     }
 
-    fn split(&mut self, parent: Option<usize>, req: &Request<'_>) -> Result<usize> {
-        let steps = Step::parse(self.team, req)?;
+    fn split(
+        &mut self,
+        parent: Option<usize>,
+        req: &Request<'_>,
+        db: &Connection,
+        grant: &str,
+    ) -> Result<usize> {
+        let mut pool = Pool::load(db, grant, self.team, &self.me, self.at)?;
+        let steps = Step::parse(&mut pool, req)?;
         if let Some(i) = parent {
             let count = self.children(i).count();
             ensure!(
@@ -266,6 +285,7 @@ impl<'a> Flow<'a> {
                 title: step.title,
                 context: step.context,
                 criteria: step.criteria,
+                selection: step.selection,
                 state: State::Blocked,
                 version: 0,
                 created: self.at,
@@ -292,7 +312,10 @@ impl<'a> Flow<'a> {
                 } else {
                     "create"
                 },
-                format!("交由 @{} 持有", who.role),
+                self.items[i].selection.as_ref().map_or_else(
+                    || format!("交由 @{} 持有", who.role),
+                    |s| format!("{}；所需技能 {}", s.reason, s.skills.join("、")),
+                ),
             )?;
             if ready {
                 self.notify(i, who, true);

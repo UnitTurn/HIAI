@@ -6,34 +6,16 @@ use std::{
     path::Path,
     process::{Command, Output, Stdio},
 };
-use tempfile::tempdir;
+#[path = "fixtures/session_project.rs"]
+mod session_project;
+use session_project::tempdir;
 
 const A: &str = "b2000000-eeee-4bbb-bbbb-000000000001";
 const C: &str = "c2000000-eeee-4ccc-bbbb-000000000002";
 const OTHER: &str = "d2000000-eeee-4ddd-bbbb-000000000003";
 
 fn cli(root: &Path, agy: bool, codex: bool) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_hiai"));
-    c.current_dir(root)
-        .env_clear()
-        .env("CODEX_HOME", root.join("codex"));
-    for name in ["SystemRoot", "WINDIR", "SystemDrive", "LANG"] {
-        if let Some(value) = std::env::var_os(name) {
-            c.env(name, value);
-        }
-    }
-    for name in [
-        "USERPROFILE",
-        "HOME",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "TEMP",
-        "TMP",
-        "TMPDIR",
-        "PATH",
-    ] {
-        c.env(name, root);
-    }
+    let mut c = session_project::child(env!("CARGO_BIN_EXE_hiai"), root);
     if agy {
         c.env("ANTIGRAVITY_CONVERSATION_ID", A);
     }
@@ -138,6 +120,19 @@ fn deny_unverified_outgoing(root: &Path) {
         denied(out);
     }
     assert_eq!(snapshot(), before);
+}
+
+#[test]
+fn mixed_hook_discovery_stops_before_a_synthetic_ancestor_mailbox() {
+    session_project::with_sentinel(|root| {
+        denied(both(root).args(["inbox"]).output().unwrap());
+        assert!(!root.join(".hiai").exists());
+        event(root, "PreInvocation");
+        let peers = ok(cli(root, false, false).arg("peers").output().unwrap());
+        assert_eq!(peers["peers"].as_array().unwrap().len(), 1);
+        assert_eq!(peers["peers"][0]["address"], format!("agy:{A}"));
+    })
+    .unwrap();
 }
 
 #[test]
@@ -279,9 +274,9 @@ fn redirected_profile_is_not_desktop_authority() {
     let dir = tmp.path().join("双宿主 空间");
     let mock = dir.join("AppData/Local/Programs/antigravity/resources/bin/language_server.exe");
     std::fs::create_dir_all(mock.parent().unwrap()).unwrap();
+    std::fs::create_dir(dir.join(".git")).unwrap();
     std::fs::copy(exe, &mock).unwrap();
-    let out = Command::new(&mock)
-        .current_dir(&dir)
+    let out = session_project::child(&mock, &dir)
         .args([
             "--exact",
             "redirected_profile_is_not_desktop_authority",

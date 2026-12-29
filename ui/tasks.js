@@ -11,6 +11,7 @@ const TaskDesk=(()=>{
   const filters={all:'全部',review:'待验收',handoff:'移交中',stale:'需恢复',done:'已完成'};
   const filterBox=$('taskFilters'),search=$('taskSearch'),formError=$('taskFormError');
   const writing=new Set(),keys=new Map();
+  let match=null;
   let project='',session=0,version=0,reader=null,timer=0,expiry=0,again=false;
   let list=[],members=[],selected='',view=null,filter='all',dialog=null,notice='',valid=false;
   const text=(el,s)=>{el.hidden=!s;el.textContent=s};
@@ -53,9 +54,9 @@ const TaskDesk=(()=>{
     if(dialog){
       const changed=dialog.project!==project||dialog.session!==session||dialog.roster!==roster()||
         (dialog.op!=='create'&&(!view||dialog.version!==view.version||dialog.id!==view.id||!permitted(view).includes(dialog.op)));
-      const invalidTarget=dialog.target&&!eligible().some(m=>m.role===$('taskOwner').value);
+      const invalidTarget=dialog.auto?!match?.choice:dialog.target&&!eligible().some(m=>m.role===$('taskOwner').value);
       commit.disabled=!ready||changed||invalidTarget;
-      if(!busy&&(changed||invalidTarget&&$('taskOwner').value||!ready))text(formError,'项目、成员或任务状态已变化，请返回后重新确认。')
+      if(!busy&&(changed||!dialog.auto&&invalidTarget&&$('taskOwner').value||!ready))text(formError,'项目、成员或任务状态已变化，请返回后重新确认。')
     }
   }
   function flatten(){
@@ -135,6 +136,7 @@ const TaskDesk=(()=>{
         '<p>'+esc(job.detail)+'</p></section>':'')+
       (job||member(t.owner)?.mode==='managed'?'<p class="task-fee">托管工作仅由独立后台处理，实际调用可能产生模型费用。</p>':'')+
       (t.feedback?block(t.feedback_kind==='decline'?'拒绝移交理由':'返工意见',t.feedback):'')+
+      (t.selection?block('按技能指派依据',(t.selection.skills||[]).join('、')+'\n'+(t.selection.reason||'')):'')+
       block('验收标准',t.criteria)+(t.context?block('执行背景',t.context):'')+
       (t.result||t.evidence||t.state==='review'?'<div class="task-proof">'+block('交付结果',t.result)+block('验收证据',t.evidence)+'</div>':'')+
       (t.parent_id?related('父任务',[t.parent_id]):'')+related('依赖项',t.depends_on)+related('子任务',steps)+
@@ -182,7 +184,7 @@ const TaskDesk=(()=>{
     const guide=!enabled(p)?'项目登记已变化，请切换项目。':!p.registered?'请先在项目库登记此项目。':'请先在协作台启动团队。';
     tree.innerHTML=empty('暂时无法管理任务',guide);feedback(guide,true)
   }
-  async function refresh(background=false,onlyDetail=false){
+  async function refresh(background=false,onlyDetail=false,linked=false){
     if(!live())return unavailable();
     if(writing.has(project)||background&&reader){again=true;return}
     stopReading();
@@ -199,6 +201,7 @@ const TaskDesk=(()=>{
         if(!current())return;
         members=data.members;list=data.tasks;
         if(!task(selected)){
+          if(linked)throw Error('关联任务已不可见，请返回讨论核对。');
           const shown=list.filter(visibleTask);
           selected=shown.find(t=>t.state==='review')?.id||shown.find(t=>!['done','cancelled'].includes(t.state))?.id||shown[0]?.id||'';
           detail.scrollTop=0
@@ -250,16 +253,17 @@ const TaskDesk=(()=>{
       if(desk.open&&selected===id&&desk.dataset.detail&&!editor.open)detail.focus({preventScroll:true})
     })
   }
-  function switchProject(id){
+  function switchProject(id,linked=''){
     ++session;project=id;
     if(editor.open)editor.close();
     reset();syncProjects();
+    if(linked){selected=linked;desk.dataset.detail='true'}
     if(writing.has(id))feedback('该项目仍有一次提交在处理中。');
-    else refresh()
+    else refresh(false,false,!!linked)
   }
-  function open(id){
+  function open(id,linked=''){
     if(!streamReady||!enabled(rowFor(id)))return;
-    desk.showModal();switchProject(id)
+    desk.showModal();switchProject(id,linked)
   }
   function close(){
     if(editor.open)editor.close();
@@ -267,12 +271,28 @@ const TaskDesk=(()=>{
     ++session;project='';reset();picker.replaceChildren()
   }
   function ownerNote(){
+    if(dialog?.auto){text($('taskManaged'),'');return}
     const m=member($('taskOwner').value);
     const affected=dialog?.target?m:member(view?.owner);
     const cost=dialog?.op==='approve'&&members.some(r=>r.mode==='managed');
     text($('taskManaged'),affected?.mode==='managed'||cost?
       '托管工作仅在独立后台运行时处理。'+(catalog?.daemon?.state==='stopped'?'当前后台已停止。':'')+'实际调用可能产生模型费用。':'')
   }
+  function assignment(auto){
+    if(!dialog||dialog.op!=='create'||writing.has(project))return;
+    dialog.auto=auto;
+    for(const b of $('taskAssign').querySelectorAll('button'))b.setAttribute('aria-pressed',auto===(b.dataset.assign==='auto'));
+    $('taskOwnerBox').hidden=$('taskOwner').disabled=auto;
+    $('taskOwner').required=!auto;
+    $('taskMatch').hidden=!auto;
+    match?.clear();match=auto?Collab.matcher($('taskMatch'),project,{change:controls}):null;
+    $('taskEffect').textContent=auto?'仅自动指派给桌面原会话。最终负责人以提交时的技能和容量匹配结果为准。':
+      '任务将指派给所选成员，只有角色本人可以开始、拆分和提交结果。';
+    ownerNote();controls()
+  }
+  $('taskAssign').onclick=e=>{
+    const b=e.target.closest('[data-assign]');if(b)assignment(b.dataset.assign==='auto')
+  };
   function edit(op){
     const create=op==='create',target=create||op==='takeover';
     if(!live()||!valid||writing.has(project)||editor.open||(!create&&!permitted(view).includes(op)))return;
@@ -296,6 +316,8 @@ const TaskDesk=(()=>{
       takeover:'由本机操作员直接指定新负责人，关联子任务的验收人会随之变更，待验收任务将回到进行中。理由将记入历史。此操作不代表接收角色已确认移交。'
     }[op];
     commit.textContent=create?'创建并指派':'确认'+names[op];commit.classList.toggle('task-danger',op==='cancel'||op==='takeover');
+    $('taskAssign').hidden=!create;
+    if(create)assignment(false);
     controls();ownerNote();
     if(target&&!people.length)text(formError,'没有可接收任务的成员，请先核对绑定。');
     editor.showModal();
@@ -317,7 +339,10 @@ const TaskDesk=(()=>{
     if(pid!==project||session!==origin||dialog.roster!==roster())return controls();
     if(op!=='create'&&(!permitted(view).includes(op)||view.id!==id||view.version!==expected))return controls();
     const payload=op==='create'?{op,title:$('taskTitle').value.trim(),criteria:$('taskCriteria').value.trim()}:{op,id,version:expected};
-    if(target){
+    if(dialog.auto){
+      if(!match?.choice)return;
+      payload.to='auto';payload.skills=match.choice.skills
+    }else if(target){
       if(!eligible().some(m=>m.role===$('taskOwner').value))return controls();
       payload.to='@'+$('taskOwner').value
     }
@@ -328,7 +353,8 @@ const TaskDesk=(()=>{
     payload.key=keys.get(identity)||crypto.randomUUID();keys.set(identity,payload.key);
     stopReading();writing.add(pid);text(formError,'');controls();
     const label=commit.textContent;commit.textContent='正在提交…';
-    form.querySelectorAll('input,textarea,select').forEach(el=>el.disabled=true);
+    const enabledInputs=[...form.querySelectorAll('input:enabled,textarea:enabled,select:enabled,[data-assign],.c-preview')];
+    enabledInputs.forEach(el=>el.disabled=true);
     try{
       const data=await api(pid,'',payload);
       keys.delete(identity);
@@ -347,7 +373,7 @@ const TaskDesk=(()=>{
       if(project===pid&&desk.open){
         if(session===origin){
           commit.textContent=label;
-          form.querySelectorAll('input,textarea,select').forEach(el=>el.disabled=el.closest('label').hidden)
+          enabledInputs.forEach(el=>el.disabled=false)
         }
         controls();
         if(!editor.open||again)refresh(true)
@@ -379,6 +405,7 @@ const TaskDesk=(()=>{
   editor.onclose=()=>{
     if(editor.open)return;
     dialog=null;form.reset();text(formError,'');text($('taskManaged'),'');
+    match?.clear();match=null;$('taskMatch').hidden=true;
     $('taskSubject').textContent=$('taskEffect').textContent='';$('taskOwner').replaceChildren()
   };
   $('taskRefresh').onclick=()=>{notice='';refresh()};
