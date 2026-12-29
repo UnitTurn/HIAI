@@ -19,6 +19,15 @@ pub(crate) struct Signals {
 }
 
 impl Signals {
+    pub(crate) fn refresh(&self) {
+        self.registry.notify_one();
+        if let Ok(subs) = self.subs.lock() {
+            for (_, tx) in subs.values() {
+                tx.send_replace(());
+            }
+        }
+    }
+
     pub(crate) fn changed(&self, path: &Path) {
         if path.ends_with(".hiai/recovery.pulse") {
             if let Ok(subs) = self.subs.lock() {
@@ -49,6 +58,23 @@ impl Signals {
     }
 
     pub(crate) fn start(self, library: Arc<Library>, refresh: impl Fn() + Send + Sync + 'static) {
+        self.start_inner(library, refresh, false);
+    }
+
+    pub(crate) fn start_daemon(
+        self,
+        library: Arc<Library>,
+        refresh: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.start_inner(library, refresh, true);
+    }
+
+    fn start_inner(
+        self,
+        library: Arc<Library>,
+        refresh: impl Fn() + Send + Sync + 'static,
+        daemon: bool,
+    ) {
         let refresh = Arc::new(refresh);
         tokio::spawn(async move {
             let mut first = true;
@@ -75,7 +101,7 @@ impl Signals {
                     for (root, id) in roots {
                         subs.entry(root.clone()).or_insert_with(|| {
                             let (tx, rx) = watch::channel(());
-                            tokio::spawn(project(library.clone(), root, id.clone(), rx));
+                            tokio::spawn(project(library.clone(), root, id.clone(), rx, daemon));
                             (id, tx)
                         });
                     }
@@ -86,11 +112,24 @@ impl Signals {
     }
 }
 
-async fn project(library: Arc<Library>, root: PathBuf, id: String, mut rx: watch::Receiver<()>) {
+async fn project(
+    library: Arc<Library>,
+    root: PathBuf,
+    id: String,
+    mut rx: watch::Receiver<()>,
+    daemon: bool,
+) {
     let mut busy = 0u32;
     loop {
         let (lib, root, id) = (library.clone(), root.clone(), id.clone());
-        let result = tokio::task::spawn_blocking(move || drain(&lib, &id, &root)).await;
+        let result = tokio::task::spawn_blocking(move || {
+            if !daemon && crate::daemon::running() {
+                Ok(None)
+            } else {
+                drain(&lib, &id, &root)
+            }
+        })
+        .await;
         let delay = match result {
             Ok(Ok(next)) => {
                 busy = 0;

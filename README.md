@@ -54,7 +54,11 @@ Set-Location C:\work\example
 
 **休眠的 Codex 原会话可以直接收信。** 需要对方处理时，HIAI 会尝试唤醒可核实的本机原线程，保留历史和角色。已在执行任务的线程继续使用当前轮次引导或钩子。唤醒可能消耗模型额度，也可能需要你回到原会话确认操作。
 
-**发送端暂时无法通知桌面会话时**，保持全局工作台 `hiai ui --all` 运行即可。它会对确认尚未提交的通知自动重试，继续使用原消息 ID。工作台会更新同一条消息的状态。若显示「结果待确认」，请先核对回执，避免重复发送。[了解恢复条件](docs/messaging.md#桌面推送自动恢复)
+## 关闭工作台后继续工作
+
+在全局工作台的「项目库」中点击「启动后台」，或运行 `hiai daemon start`。多个工作台共用同一个后台。关闭网页和工作台后，后台仍会处理可恢复的通知和已启用的运维巡检。运行 `hiai daemon status` 查看状态，`hiai daemon stop` 停止独立后台。[登录自启和升级交接](docs/daemon.md)
+
+发送端暂时无法通知桌面会话时，HIAI 对确认尚未提交的通知自动重试，继续使用原消息 ID。若显示「结果待确认」，请先核对回执，避免重复发送。[了解恢复条件](docs/messaging.md#桌面推送自动恢复)
 
 ## 只记录进度，或查看用量
 
@@ -70,7 +74,7 @@ Set-Location C:\work\example
 
 ## 只在出现异常时通知运维
 
-在已绑定运维桌面会话的项目里运行 `hiai health enable --to '@ops'`，并保持全局工作台 `hiai ui --all` 运行。Rust 每小时检查已登记项目，正常时不唤醒会话。新增或加重的故障会合并成一条告警，发给启用时绑定的运维会话。
+在已绑定运维桌面会话的项目里运行 `hiai health enable --to '@ops'`。独立后台每小时检查已登记项目，并在发生投递异常时提前确认。短暂故障恢复时不唤醒模型。新增或加重的持续故障会合并成一条告警，发给启用时绑定的运维会话。仅运行全局工作台时保留每小时巡检。
 
 用 `hiai health check` 只读试查，用 `hiai health status` 查看最近结果和下次时间。[巡检范围、收件与暂停](docs/health.md)
 
@@ -82,7 +86,7 @@ Set-Location C:\work\example
 
 ## 开发与许可
 
-[架构](docs/architecture.md) · [参与开发与测试](CONTRIBUTING.md) · [版本说明](CHANGELOG.md)
+[架构](docs/architecture.md) · [版本路线图](docs/roadmap.md) · [参与开发与测试](CONTRIBUTING.md) · [版本说明](CHANGELOG.md)
 
 HIAI 的项目内消息、钩子和先落库后通知的设计参考了 [HCOM](https://github.com/aannoo/hcom)。本项目独立实现，无需安装 HCOM。
 

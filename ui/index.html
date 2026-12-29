@@ -28,7 +28,7 @@
           <ellipse rx="18" ry="6"/><ellipse rx="18" ry="6" transform="rotate(60)"/><ellipse rx="18" ry="6" transform="rotate(120)"/>
         </g><circle r="3.2" fill="currentColor"/><circle cx="14.5" cy="-10" r="2.3" fill="#fff"/>
       </svg>
-      <b>HIAI</b><span id="version">v0.8.2</span>
+      <b>HIAI</b><span id="version">v0.8.3</span>
     </div>
     <nav aria-label="工作区">
       <button data-tab="space" class="active" aria-pressed="true"><i data-icon="orbit"></i>引力场</button>
@@ -103,6 +103,30 @@
           <button id="newProject" class="action primary" disabled><i data-icon="plus"></i>新建项目</button>
         </div>
       </div>
+      <section id="daemon" aria-labelledby="daemonTitle" hidden>
+        <div class="daemon-main">
+          <i data-icon="pulse"></i>
+          <div>
+            <div class="daemon-heading">
+              <h2 id="daemonTitle">独立后台</h2>
+              <span id="daemonState" class="tag" role="status" aria-atomic="true" tabindex="-1"><em></em><span></span></span>
+              <span id="daemonMeta"></span>
+            </div>
+            <p id="daemonNote"></p>
+          </div>
+        </div>
+        <div class="daemon-login">
+          <span>登录自启 <strong id="daemonLogin"></strong></span>
+          <span>终端设置见 <code>hiai daemon autostart --help</code></span>
+        </div>
+        <div class="daemon-actions" role="group" aria-label="独立后台操作">
+          <button type="button" class="action" id="daemonStart" disabled hidden><i data-icon="play"></i>启动后台</button>
+          <button type="button" class="action" id="daemonRestart" disabled hidden><i data-icon="retry"></i>重启后台</button>
+          <button type="button" class="action" id="daemonStop" disabled hidden><i data-icon="stop"></i>停止后台</button>
+          <button type="button" class="action" id="daemonCheck" disabled hidden><i data-icon="retry"></i>重新检查</button>
+        </div>
+        <p id="daemonError" role="alert" hidden></p>
+      </section>
       <div id="notices" hidden></div>
       <div class="library-grid">
         <section class="panel project-panel">
@@ -238,7 +262,7 @@
     <div class="dialog-actions"><div class="template-actions"><button id="template" class="link">研发模板</button><button id="writingTemplate" class="link">写作模板</button></div><button id="validate" class="action">校验</button><button id="save" class="action primary">保存配置</button></div>
   </dialog>
   <dialog id="profile"><form method="dialog" class="dialog-head"><b>角色信息</b><button class="icon" aria-label="关闭"><i data-icon="close"></i></button></form><div id="profileBody"></div><div id="desktopRecovery"></div><div class="dialog-actions"><button class="link" id="bindFromProfile">绑定原会话</button><button class="action" id="fresh">重建托管成员</button><button class="action primary" id="replace">只重建此角色</button></div></dialog>
-  <dialog id="confirm"><h2 id="confirmTitle"></h2><p id="confirmText"></p><div class="dialog-actions"><button class="action" id="cancel">取消</button><button class="action primary" id="accept">确认</button></div></dialog>
+  <dialog id="confirm" aria-labelledby="confirmTitle" aria-describedby="confirmText"><h2 id="confirmTitle"></h2><p id="confirmText"></p><div class="dialog-actions"><button class="action" id="cancel">取消</button><button class="action primary" id="accept">确认</button></div></dialog>
   <div id="toast" role="status" hidden></div>
 </body>
 </html>

@@ -22,6 +22,14 @@ pub struct Store {
     pub root: PathBuf,
     pub(crate) conn: Connection,
 }
+
+// A desktop whose provenance was verified in a mixed environment may use
+// its existing assignment. It must never acquire or refresh one by sending.
+enum SenderPolicy<'a> {
+    Internal,
+    RegisterCli,
+    VerifiedRole(&'a str),
+}
 #[derive(Debug, Serialize)]
 pub struct Session {
     pub address: String,
@@ -353,14 +361,14 @@ impl Store {
     /// Store before sending. A repeated key never causes a second native wake.
     pub fn record(&mut self, d: Outgoing<'_>) -> Result<(Message, bool)> {
         let kind = Kind::legacy(d.parent);
-        self.record_inner(d, false, kind, false)
+        self.record_inner(d, SenderPolicy::Internal, kind, false)
     }
 
     /// A verified sender's initial registration and the first message share
     /// one commit. Avoid serializing every concurrent send on an extra fsync.
     pub(crate) fn record_cli(&mut self, d: Outgoing<'_>) -> Result<(Message, bool)> {
         let kind = Kind::legacy(d.parent);
-        self.record_inner(d, true, kind, false)
+        self.record_inner(d, SenderPolicy::RegisterCli, kind, false)
     }
 
     pub(crate) fn record_classified(
@@ -372,7 +380,74 @@ impl Store {
         if !silent && kind == Kind::legacy(d.parent) {
             return self.record_cli(d);
         }
-        self.record_inner(d, true, kind, silent)
+        self.record_inner(d, SenderPolicy::RegisterCli, kind, silent)
+    }
+
+    /// Additional authorization for initiating a role message. The caller
+    /// must already have verified the exact desktop, host IDs and project.
+    /// Resolve only canonical role names from this published roster. Never
+    /// fall back to title, host, address, or a stored managed assignment.
+    pub(crate) fn verified_role(&self, from: Peer, role: &str) -> Result<Peer> {
+        use crate::{global::Profile, native_roles, routing, team};
+        let name = role
+            .strip_prefix('@')
+            .filter(|s| !s.is_empty())
+            .context("双宿主主动发信必须指定 @角色名")?;
+        ensure!(
+            from.host == Host::Agy && self.active_agy_hook(from)? && !team::managed(self, from)?,
+            "AGY 原会话的活动登记已失效"
+        );
+        ensure!(
+            routing::from_dir(&std::env::current_dir()?).as_deref() == Some(self.root.as_path()),
+            "当前工作目录与 AGY 登记项目不一致"
+        );
+        let profile = Profile::discover()?;
+        ensure!(
+            profile.checked_root(&self.root)? == self.root
+                && profile.registered_id(&self.root).is_some(),
+            "双宿主主动发信要求当前用户已登记此项目"
+        );
+        let (spec, _) = team::require_active(self)?;
+        let pins = native_roles::pins(&self.conn)?;
+        let sender = spec
+            .members
+            .iter()
+            .find(|member| {
+                native_roles::matching(&pins, member).is_some_and(|pin| pin.peer == from)
+            })
+            .context("AGY 发送人须为当前团队已绑定的桌面角色")?;
+        let recipient = spec
+            .members
+            .iter()
+            .find(|member| member.role == name)
+            .context("收件人必须使用当前团队的准确 @角色名")?;
+        let to = native_roles::matching(&pins, recipient)
+            .context("收件角色尚未绑定原会话")?
+            .peer;
+        ensure!(
+            from != to && matches!(to.host, Host::Agy | Host::Codex) && !team::managed(self, to)?,
+            "只允许发给同项目的其他已绑定桌面角色"
+        );
+        native_roles::validate_bound(&self.root, &self.conn, sender, from)?;
+        native_roles::validate_bound(&self.root, &self.conn, recipient, to)?;
+        Ok(to)
+    }
+
+    pub(crate) fn record_verified(
+        &mut self,
+        d: Outgoing<'_>,
+        kind: Kind,
+        silent: bool,
+        role: &str,
+    ) -> Result<(Message, bool)> {
+        ensure!(
+            d.parent.is_none() && d.resume.is_none(),
+            "主动发信不能替代回复"
+        );
+        // Only hold the enrollment lock through the immutable mailbox write.
+        // An ask may then wait without blocking unrelated background delivery.
+        let _enrollment = crate::global::enrollment_lock(&self.root)?;
+        self.record_inner(d, SenderPolicy::VerifiedRole(role), kind, silent)
     }
 
     // Resolve the effective recipient under the message's own write transaction.
@@ -397,7 +472,7 @@ impl Store {
     fn record_inner(
         &mut self,
         d: Outgoing<'_>,
-        cli: bool,
+        policy: SenderPolicy<'_>,
         kind: Kind,
         silent: bool,
     ) -> Result<(Message, bool)> {
@@ -420,6 +495,14 @@ impl Store {
         let src = d.from.to_string();
         let dst = d.to.to_string();
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if let SenderPolicy::VerifiedRole(role) = policy {
+            // Standard input or the SQLite writer lock can outlive a hook.
+            // Recheck at commit time, including duplicate-key submissions.
+            ensure!(
+                self.verified_role(d.from, role)? == d.to,
+                "收件角色绑定发生变化"
+            );
+        }
         let ts = now();
         if let Some(parent) = d.parent {
             ensure!(tx.execute("UPDATE messages SET read_at=coalesce(read_at,?1) WHERE id=?2 AND sender=?3 AND dest=?4",
@@ -448,7 +531,10 @@ impl Store {
             );
             (msg, false)
         } else {
-            if cli && d.parent.is_none() && d.from.host != Host::Operator {
+            if matches!(policy, SenderPolicy::RegisterCli)
+                && d.parent.is_none()
+                && d.from.host != Host::Operator
+            {
                 Self::register_in(&tx, d.from, "present", "cli")?;
             }
             let id = Uuid::new_v4().to_string();

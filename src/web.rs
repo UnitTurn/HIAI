@@ -39,6 +39,7 @@ mod traffic;
 #[derive(Clone)]
 struct Panel {
     library: Arc<Library>,
+    daemon: Option<Arc<Notify>>,
     host: String,
     auth: String,
     board_url: String,
@@ -500,11 +501,41 @@ async fn catalog(State(p): State<Panel>) -> Response {
             };
             value["presets"]=json!({"development":preview(team::SAMPLE)?,"writing":preview(crate::projects::WRITING)?});
             value["watch_errors"] = json!(missed);
+            if p.daemon.is_some(){
+                value["daemon"]=crate::daemon::panel_status();
+            }
             Ok(value)
         })
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("无法读取项目库"))),
     )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DaemonRequest {
+    op: crate::daemon::Operation,
+}
+
+async fn daemon_action(State(p): State<Panel>, Json(action): Json<DaemonRequest>) -> Response {
+    let Some(changed) = p.daemon else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let tx = p.events.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let result = crate::daemon::manage(action.op);
+        // A user can launch the manager before the very first enrollment.
+        if let Ok(mut dirs) = p.directories.lock()
+            && let Ok(roots) = p.library.watch_paths()
+        {
+            dirs.sync(roots);
+        }
+        changed.notify_one();
+        result
+    })
+    .await;
+    invalidate(&tx);
+    response(outcome.unwrap_or_else(|_| Err(anyhow::anyhow!("后台操作未完成"))))
 }
 
 async fn details(State(p): State<Panel>, headers: HeaderMap) -> Response {
@@ -766,6 +797,7 @@ fn site(panel: Panel) -> Router {
             }),
         )
         .route("/api/projects", get(catalog))
+        .route("/api/daemon", post(daemon_action))
         .route("/api/project", post(manage))
         .route("/api/details", get(details))
         .route("/api/state", get(snapshot))
@@ -879,6 +911,8 @@ fn serve_local(
     fps: Option<u8>,
 ) -> Result<Value> {
     let monitor_global = !board_only && root.is_none();
+    let daemon_changed = Arc::new(Notify::new());
+    let daemon_signal = daemon_changed.clone();
     let recovery = crate::recovery::Signals::default();
     let recovery_signal = recovery.clone();
     let health_changed = Arc::new(Notify::new());
@@ -893,6 +927,9 @@ fn serve_local(
             if monitor_global && !matches!(e.kind, notify::EventKind::Access(_)) {
                 for path in &e.paths {
                     recovery_signal.changed(path);
+                    if path.ends_with("daemon.pulse") {
+                        daemon_signal.notify_one();
+                    }
                 }
             }
             if monitor_global
@@ -907,6 +944,7 @@ fn serve_local(
             !matches!(e.kind, notify::EventKind::Access(_))
                 && e.paths.iter().any(|p| {
                     p.ends_with("team.pulse")
+                        || (monitor_global && p.ends_with("daemon.pulse"))
                         || p.ends_with("traffic.pulse")
                         || (p.extension().is_some_and(|s| s == "lock")
                             && p.parent()
@@ -960,6 +998,33 @@ fn serve_local(
                 .local_addr()?
                 .to_string();
             if monitor_global && let Some(board) = extra.as_ref() {
+                let ports = crate::health::Ports {
+                    ui: listener.local_addr()?.port(),
+                    board: board.local_addr()?.port(),
+                };
+                let recheck = health_changed.clone();
+                let change = daemon_changed.clone();
+                let resume = recovery.clone();
+                tokio::spawn(async move {
+                    let mut registration = None;
+                    let mut last_owner = None;
+                    loop {
+                        let owned = crate::daemon::running();
+                        if owned && registration.is_none() {
+                            registration = crate::daemon::advertise(ports).ok();
+                        } else if !owned {
+                            registration = None;
+                        }
+                        if last_owner.is_some_and(|last| last != owned) {
+                            recheck.notify_one();
+                            if !owned {
+                                resume.refresh();
+                            }
+                        }
+                        last_owner = Some(owned);
+                        change.notified().await;
+                    }
+                });
                 let watched = Arc::downgrade(&directories);
                 let scoped = library.clone();
                 recovery.start(library.clone(), move || {
@@ -970,13 +1035,7 @@ fn serve_local(
                         dirs.sync(paths);
                     }
                 });
-                crate::health::start(
-                    crate::health::Ports {
-                        ui: listener.local_addr()?.port(),
-                        board: board.local_addr()?.port(),
-                    },
-                    health_changed,
-                );
+                crate::health::start(ports, health_changed);
             }
             let board_key = key.unwrap_or_else(|| Uuid::new_v4().simple().to_string());
             let board_url = format!("http://{board_host}/#{board_key}");
@@ -1004,6 +1063,7 @@ fn serve_local(
                 let url = format!("http://{host}/#{key}");
                 let panel = Panel {
                     library,
+                    daemon: monitor_global.then_some(daemon_changed),
                     host,
                     board_url,
                     auth: format!("Bearer {key}"),

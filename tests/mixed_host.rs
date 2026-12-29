@@ -15,21 +15,24 @@ const OTHER: &str = "d2000000-eeee-4ddd-bbbb-000000000003";
 fn cli(root: &Path, agy: bool, codex: bool) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_hiai"));
     c.current_dir(root)
-        .env("USERPROFILE", root)
-        .env("HOME", root);
-    for k in [
-        "AGY_CONVERSATION_ID",
-        "ANTIGRAVITY_CONVERSATION_ID",
-        "ANTIGRAVITY_SESSION_ID",
-        "ANTIGRAVITY_AGENT_ID",
-        "GEMINI_CONVERSATION_ID",
-        "ANTIGRAVITY_PARENT_CONVERSATION_ID",
-        "CODEX_THREAD_ID",
-        "CODEX_SESSION_ID",
-        "HIAI_MANAGED_SESSION",
-        "HIAI_DESKTOP_CREATOR",
+        .env_clear()
+        .env("CODEX_HOME", root.join("codex"));
+    for name in ["SystemRoot", "WINDIR", "SystemDrive", "LANG"] {
+        if let Some(value) = std::env::var_os(name) {
+            c.env(name, value);
+        }
+    }
+    for name in [
+        "USERPROFILE",
+        "HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "PATH",
     ] {
-        c.env_remove(k);
+        c.env(name, root);
     }
     if agy {
         c.env("ANTIGRAVITY_CONVERSATION_ID", A);
@@ -100,6 +103,43 @@ fn both(root: &Path) -> Command {
     c
 }
 
+fn deny_unverified_outgoing(root: &Path) {
+    let db = rusqlite::Connection::open_with_flags(
+        root.join(".hiai/mail.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let snapshot = || {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM messages),(SELECT count(*) FROM receivers),touched
+             FROM peers WHERE address=? AND source='hook' AND lifecycle='active'",
+            [format!("agy:{A}")],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let before = snapshot();
+    for action in ["send", "ask"] {
+        let mut cmd = both(root);
+        cmd.args([action, "@lead", "private outgoing fixture", "--no-push"]);
+        if action == "ask" {
+            cmd.args(["--timeout", "1"]);
+        }
+        let out = cmd.output().unwrap();
+        // Require the production parent check, not just a missing roster or
+        // an old blanket rejection by the subcommand whitelist.
+        assert!(String::from_utf8_lossy(&out.stderr).contains("无法确认命令由 AGY 桌面服务发起"));
+        denied(out);
+    }
+    assert_eq!(snapshot(), before);
+}
+
 #[test]
 fn mixed_environment_without_provenance_does_not_claim_mail_or_register() {
     let tmp = tempdir().unwrap();
@@ -110,6 +150,7 @@ fn mixed_environment_without_provenance_does_not_claim_mail_or_register() {
     let id = mail(root);
     assert!(event(root, "PreInvocation").to_string().contains(&id));
     // A real, active hook and the exact request do not suffice outside the desktop.
+    deny_unverified_outgoing(root);
     denied(both(root).args(["read", &id]).output().unwrap());
     denied(both(root).args(["inbox", "--peek"]).output().unwrap());
     denied(
@@ -229,6 +270,7 @@ fn redirected_profile_is_not_desktop_authority() {
         );
         event(&dir, "PreInvocation");
         let id = mail(&dir);
+        deny_unverified_outgoing(&dir);
         let out = both(&dir).args(["read", &id]).output().unwrap();
         assert!(String::from_utf8_lossy(&out.stderr).contains("无法确认命令由 AGY 桌面服务发起"));
         denied(out);

@@ -1,7 +1,10 @@
 //! Only counters and stable issue codes cross project boundaries. No prompt,
 //! message body, reply text, command output, session ID or error text is read
 //! from the message and job tables for health checks.
-use super::{HOUR, Ports};
+use super::{
+    HOUR, Ports,
+    live::{self, Live},
+};
 use crate::{global::Profile, identity::Host, projects::Library, store::Store, team};
 use anyhow::{Result, ensure};
 use rusqlite::params;
@@ -73,9 +76,19 @@ pub(super) struct Snapshot {
     pub silent_unread: u64,
     pub services: BTreeMap<String, bool>,
     pub issues: Vec<Issue>,
+    // The v1 state envelope denies extra keys, but its snapshot is extensible.
+    // Keep the actual hourly findings and checked_ms intact between runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<Live>,
 }
 
 impl Snapshot {
+    pub(super) fn deliveries(&self) -> &[Issue] {
+        self.live
+            .as_ref()
+            .map_or(self.issues.as_slice(), |v| v.issues.as_slice())
+    }
+
     pub(super) fn issue(&mut self, project: Option<&str>, code: Code, count: u64) {
         if count > 0 {
             self.issues.push(Issue {
@@ -87,15 +100,24 @@ impl Snapshot {
         }
     }
 
-    pub(super) fn new_issues(&self, previous: &[Issue]) -> Vec<Issue> {
-        self.issues
+    pub(super) fn baseline(&self) -> Vec<Issue> {
+        let mut issues = self.issues.clone();
+        if let Some(live) = &self.live {
+            issues.retain(|i| i.code != Code::Delivery);
+            issues.extend(live.issues.iter().cloned());
+        }
+        issues
+    }
+
+    pub(super) fn new_issues(current: &[Issue], previous: &[Issue]) -> Vec<Issue> {
+        current
             .iter()
             .filter(|i| {
                 !previous.iter().any(|p| {
                     i.project == p.project
                         && i.code == p.code
                         && i.count <= p.count
-                        && i.latest_seq <= p.latest_seq
+                        && (p.latest_seq.is_none() || i.latest_seq <= p.latest_seq)
                 })
             })
             .cloned()
@@ -154,6 +176,7 @@ pub(super) fn http(port: u16, marker: &str) -> bool {
     false
 }
 
+#[derive(Default)]
 struct Project {
     ready: usize,
     sleeping: usize,
@@ -164,7 +187,7 @@ struct Project {
     team: bool,
 }
 
-fn project(db: &Store, profile: &Profile, from: i64, at: i64) -> Result<Project> {
+fn project(db: &Store, profile: &Profile, from: i64, at: i64, live: bool) -> Result<Project> {
     let mut issues = Vec::new();
     let info = team::status(db);
     let (mut ready, mut sleeping, mut offline, mut is_team) = (0, 0, 0, false);
@@ -214,9 +237,11 @@ fn project(db: &Store, profile: &Profile, from: i64, at: i64) -> Result<Project>
     let mut incidents = db.conn.prepare(
         "WITH open AS (
            SELECT seq,CASE
-             WHEN route IN ('delivery_unknown','push_failed','team_failed','stored_offline','wake_attention') THEN 1
-             WHEN created<=?2 AND route IN ('wake_pending','wake_queued','wake_deferred','retry_pending',
-               'codex_queued','codex_resumed','agentapi_accepted','hook_signal','hook_notice','hook_pending','codex_steered') THEN 2
+             WHEN NOT ?6 AND (route IN ('delivery_unknown','push_failed','team_failed','stored_offline','wake_attention')
+               OR (route='retry_pending' AND created<=?7)) THEN 1
+             WHEN created<=?2 AND route IN
+               ('wake_pending','wake_queued','wake_deferred','codex_queued','codex_resumed',
+                'agentapi_accepted','hook_signal','hook_notice','hook_pending','codex_steered') THEN 2
              WHEN (route IN ('team_queued','team_running') AND created<=?3)
                OR (route IN ('pushing','waking','steering') AND created<=?4) THEN 3
              END incident
@@ -224,7 +249,15 @@ fn project(db: &Store, profile: &Profile, from: i64, at: i64) -> Result<Project>
              AND NOT (sender GLOB 'operator:*' AND coalesce(request_key,'') GLOB 'hiai-health-*')
          ) SELECT incident,count(*),max(seq) FROM open WHERE incident IS NOT NULL GROUP BY incident")?;
     let rows = incidents.query_map(
-        params![from, at - HOUR, at - 2 * HOUR, at - 600_000, at],
+        params![
+            from,
+            at - HOUR,
+            at - 2 * HOUR,
+            at - 600_000,
+            at,
+            live,
+            at - live::RETRY_MS
+        ],
         |r| {
             let code = match r.get::<_, i64>(0)? {
                 1 => Code::Delivery,
@@ -260,16 +293,32 @@ fn project(db: &Store, profile: &Profile, from: i64, at: i64) -> Result<Project>
     })
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Mode<'a> {
+    Standard,
+    Hourly(&'a [Issue]),
+    Activity(&'a [Issue]),
+}
+
 pub(super) fn collect(
     profile: &Profile,
     from: i64,
     at: i64,
     services: Option<Ports>,
     wallpaper: Option<u16>,
+    mode: Mode<'_>,
 ) -> Result<Snapshot> {
     let library = Library::new(None)?;
+    let previous = match mode {
+        Mode::Standard => None,
+        Mode::Hourly(old) | Mode::Activity(old) => Some(old),
+    };
     let mut summary = Snapshot {
         checked_ms: at,
+        live: previous.map(|_| Live {
+            changed_ms: at,
+            ..Live::default()
+        }),
         ..Default::default()
     };
     if let Some(ports) = services {
@@ -286,24 +335,42 @@ pub(super) fn collect(
     }
     let Ok((entries, bad)) = profile.registrations() else {
         summary.issue(None, Code::Registry, 1);
+        if let (Some(live), Some(old)) = (&mut summary.live, previous) {
+            live.issues
+                .extend(old.iter().filter(|i| i.code == Code::Delivery).cloned());
+        }
         return Ok(summary);
     };
     summary.issue(None, Code::Registry, bad as u64);
     summary.projects = entries.len();
     for entry in entries {
         let id = &entry.id;
-        let read = || -> Result<Project> {
+        let prior = previous.and_then(|old| {
+            old.iter()
+                .find(|i| i.code == Code::Delivery && i.project.as_ref() == Some(id))
+        });
+        let read = || -> Result<_> {
             let root = library.resolve(id)?;
             let db = Store::inspect(&root)?;
             db.conn.busy_timeout(Duration::from_millis(800))?;
             let tx = db.conn.unchecked_transaction()?;
-            let view = project(&db, profile, from, at)?;
+            let view = if matches!(mode, Mode::Activity(_)) {
+                Project::default()
+            } else {
+                project(&db, profile, from, at, previous.is_some())?
+            };
+            let counts = previous
+                .map(|_| live::counts(&tx, from, at, prior.and_then(|i| i.latest_seq)))
+                .transpose()?;
             tx.commit()?;
             ensure!(library.resolve(id)? == root, "项目已撤销");
-            Ok(view)
+            Ok((view, counts))
         };
         match read() {
-            Ok(p) => {
+            Ok((p, counts)) => {
+                if let (Some(live), Some(counts)) = (&mut summary.live, counts) {
+                    live.add(id, counts);
+                }
                 summary.teams += usize::from(p.team);
                 summary.ready += p.ready;
                 summary.sleeping += p.sleeping;
@@ -319,8 +386,18 @@ pub(super) fn collect(
                     });
                 }
             }
-            Err(_) => summary.issue(Some(id), Code::Project, 1),
+            Err(_) => {
+                summary.issue(Some(id), Code::Project, 1);
+                // An unreadable mailbox is not evidence of recovery.
+                if let (Some(live), Some(old)) = (&mut summary.live, prior) {
+                    live.issues.push(old.clone());
+                }
+            }
         }
+    }
+    if let Some(live) = &mut summary.live {
+        live.issues.sort_by(|a, b| a.project.cmp(&b.project));
+        summary.issues.extend(live.issues.iter().cloned());
     }
     summary
         .issues

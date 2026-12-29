@@ -40,7 +40,10 @@ impl Cli {
         if self.project.is_some()
             && matches!(
                 self.cmd,
-                Action::Projects | Action::Ui { all: true, .. } | Action::Board { .. }
+                Action::Projects
+                    | Action::Ui { all: true, .. }
+                    | Action::Board { .. }
+                    | Action::Daemon { .. }
             )
         {
             return Err(Self::command().error(
@@ -141,6 +144,11 @@ pub enum Action {
     },
     /// 列出本机已登记的项目与团队摘要，不打开会话。
     Projects,
+    /// 管理本用户的独立 Rust 后台，默认只读查看状态。
+    Daemon {
+        #[command(subcommand)]
+        command: Option<crate::daemon::Command>,
+    },
     /// 本机 HIAI 的只读健康检查及异常通知配置。
     Health {
         #[command(subcommand)]
@@ -185,7 +193,8 @@ pub enum Action {
     Whoami,
     /// 显示本项目的会话和未读数。
     Peers,
-    /// 发送消息。目标为 codex、agy、agy-cli 或完整地址。
+    /// 发送消息。目标为 @角色名、codex、agy、agy-cli 或完整地址。
+    /// 双宿主下已核实的 AGY 桌面原会话只能发给本项目其他已绑定的桌面 @角色名。
     Send {
         to: String,
         #[command(flatten)]
@@ -450,12 +459,44 @@ pub(crate) fn send(
     seconds: u64,
     resume: Option<Uuid>,
 ) -> Result<Value> {
+    send_inner(
+        db,
+        who,
+        to,
+        m,
+        seconds,
+        Submission::Standard { parent, resume },
+    )
+}
+
+// Only run_checked can select the mixed path, after mixed_mailbox verified
+// the process and identity. No Text field or --as value grants this mode.
+enum Submission<'a> {
+    Standard {
+        parent: Option<String>,
+        resume: Option<Uuid>,
+    },
+    MixedRole(&'a str),
+}
+
+fn send_inner(
+    db: &mut Store,
+    who: Peer,
+    to: Peer,
+    m: Text,
+    seconds: u64,
+    submission: Submission<'_>,
+) -> Result<Value> {
+    let (parent, resume, verified_role) = match submission {
+        Submission::Standard { parent, resume } => (parent, resume, None),
+        Submission::MixedRole(role) => (None, None, Some(role)),
+    };
     let (kind, silent) = m.policy(parent.is_some())?;
     ensure!(
         !silent || (seconds == 0 && resume.is_none()),
         "静默通知不能等待答复，请使用 send"
     );
-    let _silent_gate = if silent && crate::team::present(&db.conn)? {
+    let _silent_gate = if silent && verified_role.is_none() && crate::team::present(&db.conn)? {
         Some(crate::team::gate(&db.root, false)?)
     } else {
         None
@@ -498,22 +539,23 @@ pub(crate) fn send(
     // Bound pressure from competing writers without retrying a submission.
     // Host callbacks have separate, shorter budgets on their own connection.
     db.conn.busy_timeout(Duration::from_secs(10))?;
-    let (row, fresh) = db
-        .record_classified(
-            Outgoing {
-                from: who,
-                to,
-                body: &body,
-                parent: parent.as_deref(),
-                request_key: m.key.as_deref(),
-                wait,
-                lease: lease.as_ref(),
-                resume: resume.as_ref().map(|p| p.id.as_str()),
-            },
-            kind,
-            silent,
-        )
-        .context("消息入库失败")?;
+    let outgoing = Outgoing {
+        from: who,
+        to,
+        body: &body,
+        parent: parent.as_deref(),
+        request_key: m.key.as_deref(),
+        wait,
+        lease: lease.as_ref(),
+        resume: resume.as_ref().map(|p| p.id.as_str()),
+    };
+    // Standard input may have blocked long enough for the proof to expire.
+    // Recheck on the write transaction, without refreshing the sender.
+    let (row, fresh) = match verified_role {
+        Some(role) => db.record_verified(outgoing, kind, silent, role),
+        None => db.record_classified(outgoing, kind, silent),
+    }
+    .context("消息入库失败")?;
     let request = resume.as_ref().unwrap_or(&row);
     let recovered = !fresh
         && !silent
@@ -596,17 +638,28 @@ fn role_gate(db: &Store, target: &str) -> Result<Option<std::fs::File>> {
     Ok(None)
 }
 
-/// There is no override for an ambiguous sender. Only a verified desktop
-/// invocation can consume its own mail using the exact command from a notice.
-/// In particular, never look at message contents or the sender to pick a peer.
+// This is only a syntax filter. The roster must still match the exact role
+// (not a display title) under the team gate and again at insertion.
+fn mixed_action(cmd: &Action) -> bool {
+    match cmd {
+        Action::Read { .. } | Action::Inbox { all: false, .. } | Action::Reply { .. } => true,
+        Action::Send { to, .. } | Action::Ask { to, .. } => {
+            to.strip_prefix('@').is_some_and(|role| {
+                !role.is_empty()
+                    && !role.contains(['@', ':'])
+                    && !role.chars().any(char::is_whitespace)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// An ambiguous environment never authorizes a sender override. Require the
+/// same verified AGY desktop invocation for receipts and outgoing role mail.
 fn mixed_mailbox(cli: &Cli, agy: Peer, readonly: bool, verify: fn() -> bool) -> Result<Store> {
     let root = cli.project.as_deref().context(identity::MIXED)?;
     ensure!(
-        matches!(
-            cli.cmd,
-            Action::Read { .. } | Action::Inbox { all: false, .. } | Action::Reply { .. }
-        ) && cli.as_peer == Some(agy)
-            && identity::primary_desktop(agy),
+        mixed_action(&cli.cmd) && cli.as_peer == Some(agy) && identity::primary_desktop(agy),
         "{}",
         identity::MIXED
     );
@@ -642,6 +695,13 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
     }
     if matches!(cli.cmd, Action::Projects) {
         return Ok(crate::projects::Library::new(None)?.catalog()?.0);
+    }
+    if let Action::Daemon { command } = cli.cmd {
+        ensure!(
+            cli.as_peer.is_none() && cli.project.is_none(),
+            "后台命令不能指定项目或会话身份"
+        );
+        return crate::daemon::command(command);
     }
     if let Action::Health { command } = cli.cmd {
         ensure!(cli.as_peer.is_none(), "巡检不接受 --as 指定身份");
@@ -827,7 +887,7 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
         }
     }
     let enrolled = matches!(cli.cmd, Action::Init) && Profile::discover()?.enroll(&db.root)?;
-    // A dual-host receipt must not register, revive or extend its own proof.
+    // A dual-host invocation must not register, revive or extend its own proof.
     if !readonly
         && !matches!(origin, identity::Origin::Mixed { .. })
         && let Some(p) = identity
@@ -839,6 +899,19 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
     let who = || {
         identity
             .context("找不到宿主会话。请从原会话执行，或使用已知的 --as codex:<UUID> / agy:<UUID>")
+    };
+    let submit = |db: &mut Store, target: &str, msg: Text, seconds: u64| {
+        if let identity::Origin::Mixed { agy } = origin {
+            // No address/alias fallback. Check before stdin, subscriptions or
+            // delivery. Only record_verified holds the short enrollment lock.
+            let _gate = crate::team::gate(&db.root, false)?;
+            let dest = db.verified_role(agy, target)?;
+            return send_inner(db, agy, dest, msg, seconds, Submission::MixedRole(target));
+        }
+        let _gate = role_gate(db, target)?;
+        let me = who()?;
+        let dest = db.resolve(target, me)?;
+        send(db, me, dest, msg, None, seconds, None)
     };
     match cli.cmd {
         Action::Init => Ok(
@@ -853,11 +926,7 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
                 "instructions":member.as_ref().map(|m|m.instructions.as_str())}))
         }
         Action::Peers => Ok(json!({"peers":crate::codex_status::sessions(&db)?})),
-        Action::Send { to, msg } => {
-            let _gate = role_gate(&db, &to)?;
-            let dest = db.resolve(&to, who()?)?;
-            send(&mut db, who()?, dest, msg, None, 0, None)
-        }
+        Action::Send { to, msg } => submit(&mut db, &to, msg, 0),
         Action::Ask {
             to,
             mut msg,
@@ -873,9 +942,7 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
                 "ask 只接受 question、task 或 alert。静默通知请使用 send"
             );
             msg.kind.get_or_insert(Kind::Question);
-            let _gate = role_gate(&db, &to)?;
-            let dest = db.resolve(&to, who()?)?;
-            send(&mut db, who()?, dest, msg, None, timeout, None)
+            submit(&mut db, &to, msg, timeout)
         }
         Action::Reply {
             id,
@@ -935,6 +1002,38 @@ mod receipt_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_outgoing_requires_an_explicit_role_before_opening_mail() {
+        let allowed = |args: &[&str]| {
+            let cli =
+                Cli::try_parse_from(["hiai"].into_iter().chain(args.iter().copied())).unwrap();
+            mixed_action(&cli.cmd)
+        };
+        for command in ["send", "ask"] {
+            assert!(allowed(&[command, "@审核_1", "-"]));
+            for to in [
+                "审核_1",
+                "通信开发",
+                "codex",
+                "agy",
+                "agy-cli",
+                "@",
+                "@@dev",
+                "＠dev",
+                "@dev ",
+                "codex:cd000000-eeee-4ccc-bbbb-000000000002",
+                "@agy:ab000000-eeee-4bbb-bbbb-000000000001",
+            ] {
+                assert!(!allowed(&[command, to, "-"]), "{command} {to}");
+            }
+        }
+        assert!(allowed(&["send", "@dev", "-", "--silent"]));
+        assert!(allowed(&["inbox", "--peek"]));
+        assert!(!allowed(&["inbox", "--all"]));
+        assert!(!allowed(&["whoami"]));
+        assert!(!allowed(&["team", "status"]));
+    }
 
     #[test]
     fn board_fps_is_optional_and_bounded() {

@@ -85,7 +85,7 @@ impl FromStr for Peer {
 }
 
 /// Keep both observed identities until the caller has determined whether this
-/// is an ordinary command or a receipt from a verified native tool invocation.
+/// is an ordinary command or verified desktop mailbox access.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Origin {
     None,
@@ -117,7 +117,7 @@ pub(crate) fn origin() -> Result<Origin> {
     })
 }
 
-pub(crate) const MIXED: &str = "检测到两个宿主的环境，拒绝猜测身份。请在原会话中使用 HIAI 通知里的完整命令。双宿主下仅支持已核实的 AGY 桌面原会话收信与回复。";
+pub(crate) const MIXED: &str = "检测到两个宿主的环境，拒绝猜测身份。请在原会话中使用 HIAI 通知里的完整命令。双宿主下仅支持已核实的 AGY 桌面原会话收信、回复，或向同项目其他已绑定的桌面原会话角色执行 send @角色名 或 ask @角色名。";
 
 /// Only the desktop's primary conversation variable can corroborate a mixed
 /// environment. An agent ID, a CLI transcript or a fallback alias cannot.

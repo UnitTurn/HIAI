@@ -8,6 +8,7 @@ mod codex_status;
 mod codex_steer;
 mod codex_turn;
 mod codex_wake;
+mod daemon;
 mod delivery;
 mod desktop;
 mod desktop_project;

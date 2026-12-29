@@ -43,7 +43,7 @@ fn plain_dir(p: &Path) -> bool {
     p.symlink_metadata().is_ok_and(|m| plain(&m) && m.is_dir())
 }
 
-fn small(p: &Path, max: u64) -> Option<Vec<u8>> {
+pub(crate) fn small(p: &Path, max: u64) -> Option<Vec<u8>> {
     let md = p.symlink_metadata().ok()?;
     if !plain(&md) || !md.is_file() || md.len() > max {
         return None;
@@ -69,7 +69,7 @@ fn local_root(path: &Path) -> Result<PathBuf> {
         .context("全局接入仅支持普通本地目录，不支持网络盘、父目录跳转或重解析点")
 }
 
-fn check_existing(path: &Path, dir: bool) -> Result<()> {
+pub(crate) fn check_existing(path: &Path, dir: bool) -> Result<()> {
     match path.symlink_metadata() {
         Ok(m) => ensure!(
             plain(&m) && if dir { m.is_dir() } else { m.is_file() },
@@ -96,7 +96,7 @@ pub(crate) fn enrollment_lock(root: &Path) -> Result<File> {
     Ok(f)
 }
 
-fn write(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
+pub(crate) fn write(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     let parent = path.parent().context("无效的授权文件位置")?;
     ensure!(plain_dir(parent), "授权目录必须是普通目录");
     let mut temp = NamedTempFile::new_in(parent)?;
@@ -110,6 +110,10 @@ fn write(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     Ok(())
 }
 impl Profile {
+    pub(crate) fn user_files(&self) -> &Path {
+        &self.state
+    }
+
     // Health routing belongs to this user, outside every checkout. Projects
     // cannot enable alerts simply by containing a configuration file.
     pub(crate) fn health_bytes(&self) -> Result<Option<Vec<u8>>> {

@@ -31,6 +31,10 @@ node tests/ui/board.cjs
 
 Set `HIAI_QA_CHROME` to the browser executable if it is in a nonstandard location. Run `node tests/ui/gravity.cjs` without a case selector for all workbench scenarios.
 
+For the per-user daemon, run `cargo test --locked --test daemon` and `node --test tests/daemon-ui.test.cjs`. Use `node tests/ui/gravity.cjs --case=daemon` for the UI fixtures and `node tests/ui/daemon-live.cjs` for two real local workbench processes in an isolated test home. Both browser tests accept `--shots`. They do not register a Windows login item.
+
+Run `cargo test --locked --test daemon real_deadlines_do_not_require_followup_mail -- --ignored --nocapture` to check the 60 and 120 second confirmation timers against a real clock. This test takes about two minutes and uses only test mailboxes.
+
 To reproduce a prolonged lock conflict in the isolated restart test, set `$env:HIAI_QA_LONG_LOCK = '1'` in a temporary PowerShell session and run `cargo test --locked --test workbench native_failure_recovers -- --nocapture`. The fixture holds its own team lock for 70 seconds. It compiles a local test receiver with `rustc` and checks that only the original unread message triggers a notification after release. The flag has no effect on the shipped executable.
 
 The integration fixtures use temporary projects and synthetic identities. The default test suite does not need a paid model account. Tests requiring a live desktop are explicitly opt-in. Avoid running live handshakes against someone else's sessions.

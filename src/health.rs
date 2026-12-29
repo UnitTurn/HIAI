@@ -1,5 +1,7 @@
-//! Optional local health checks for the global workbench. No model is
+//! Optional local health checks for the daemon and global workbench. No model is
 //! involved in collecting counters or deciding whether an incident is new.
+mod live;
+mod runner;
 mod scan;
 #[cfg(test)]
 mod tests;
@@ -16,24 +18,23 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
+pub(crate) use runner::{start, start_daemon};
 use rusqlite::{OptionalExtension, params};
-use scan::{Issue, Snapshot};
+use scan::{Code, Issue, Mode, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc, time::Duration};
-use tokio::sync::Notify;
+use std::path::Path;
 use uuid::Uuid;
 
 const HOUR: i64 = 3_600_000;
-const INTERVAL: Duration = Duration::from_secs(3600);
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
     /// 只读检查已登记项目，不发送消息，不改变告警状态。
     Check,
-    /// 查询上一次工作台巡检、下次时间及告警投递记录。
+    /// 查询当前巡检进程、实时监测、下次时间及告警投递记录。
     Status,
-    /// 由全局工作台每小时巡检，异常只发给当前项目指定的桌面原会话。
+    /// 启用后台实时监测和小时巡检，无后台时由全局工作台执行小时巡检。
     Enable {
         #[arg(long)]
         to: String,
@@ -41,7 +42,7 @@ pub(crate) enum Command {
         #[arg(long,value_parser=clap::value_parser!(u16).range(1..))]
         board_port: Option<u16>,
     },
-    /// 关闭本用户的工作台巡检，不删除任何消息或会话。
+    /// 关闭本用户的巡检和实时监测，不删除任何消息或会话。
     Disable,
 }
 
@@ -129,13 +130,42 @@ fn resolve_target(profile: &Profile, root: &Path, role: &str) -> Result<Target> 
 }
 
 fn show(state: Option<&State>) -> Value {
-    let Some(s) = state else {
-        return json!({"enabled":false});
+    describe(state, crate::daemon::running())
+}
+
+fn describe(state: Option<&State>, daemon: bool) -> Value {
+    // UI leases exist only while a daemon owns the checks. In fallback
+    // mode this names the required runner, without claiming it is open.
+    let runner = match (state.is_some(), daemon) {
+        (false, _) => "disabled",
+        (_, true) => "daemon",
+        _ => "ui --all",
     };
-    json!({"enabled":true,"runner":"ui --all","interval_minutes":60,
+    let live = state.and_then(|s| s.last.as_ref()?.live.as_ref());
+    let realtime = json!({
+        "active": daemon && state.is_some(),
+        "merge_ms": live::MERGE_MS,
+        "failure_ms": live::FAILURE_MS,
+        "burst_count": live::BURST,
+        "burst_ms": live::BURST_MS,
+        "retry_ms": live::RETRY_MS,
+        "quiet_ms": live::QUIET_MS,
+        "changed_ms": live.map(|v| v.changed_ms),
+        "waiting": live.map_or(0, |v| v.waiting),
+        "next_check_ms": state.filter(|_| daemon).and_then(confirmation),
+        "issues": live.map_or(&[][..], |v| v.issues.as_slice()),
+    });
+    let Some(s) = state else {
+        return json!({"enabled":false,"runner":runner,"realtime":realtime});
+    };
+    let mut last = json!(s.last);
+    if let Some(obj) = last.as_object_mut() {
+        obj.remove("live");
+    }
+    json!({"enabled":true,"runner":runner,"realtime":realtime,"interval_minutes":60,
        "recipient":format!("@{}",s.target.role),"board_port":s.board_port,
        "monitoring_from_ms":s.from_ms,
-       "last":s.last,"next_due_ms":s.last.as_ref().map(|scan|scan.checked_ms.saturating_add(HOUR)),
+       "last":last,"next_due_ms":s.last.as_ref().map(|scan|scan.checked_ms.saturating_add(HOUR)),
        "last_alert":s.receipt,"recipient_unavailable":s.blocked,
        "pending_alert":s.pending.is_some()})
 }
@@ -171,7 +201,14 @@ pub(crate) fn command(c: Option<Command>, project: Option<&Path>) -> Result<Valu
             let state = read(&profile)?;
             let at = now();
             let from = state.as_ref().map_or(at - HOUR, |s| s.from_ms);
-            let report = scan::collect(&profile, from, at, None, state.and_then(|s| s.board_port))?;
+            let report = scan::collect(
+                &profile,
+                from,
+                at,
+                None,
+                state.and_then(|s| s.board_port),
+                Mode::Standard,
+            )?;
             Ok(json!({"mode":"read_only","report":report}))
         }
         Command::Enable { to, board_port } => {
@@ -353,11 +390,28 @@ fn due(state: &State, at: i64) -> i64 {
     })
 }
 
+// A cooldown may batch several incident changes, but can never postpone
+// the full check. Status and the scheduler use the same confirmation time.
+fn confirmation(state: &State) -> Option<i64> {
+    let last = state.last.as_ref()?;
+    let deadline = last.live.as_ref()?.due_ms?;
+    let quiet = state
+        .receipt
+        .as_ref()
+        .map_or(0, |r| r.at_ms.saturating_add(live::QUIET_MS));
+    Some(
+        deadline
+            .max(quiet)
+            .min(last.checked_ms.saturating_add(HOUR)),
+    )
+}
+
 // Save the ticket before dispatch. On ambiguous outcomes keep the mailbox's
 // existing key. Never send a second copy to a fallback recipient.
 fn apply(
     state: &mut State,
     report: Snapshot,
+    activity: bool,
     mut save: impl FnMut(&State) -> Result<()>,
     send: impl FnOnce(&Target, &Pending, i64) -> Result<Receipt>,
 ) -> Result<()> {
@@ -365,13 +419,28 @@ fn apply(
     let previous = state
         .last
         .as_ref()
-        .map(|r| r.issues.as_slice())
+        .map(Snapshot::baseline)
         .unwrap_or_default();
-    let mut changes = report.new_issues(previous);
+    let current = if activity {
+        let last = state.last.as_mut().context("缺少小时巡检基线")?;
+        last.live = report.live;
+        last.baseline()
+    } else {
+        let current = report.baseline();
+        state.last = Some(report);
+        current
+    };
+    let mut changes = Snapshot::new_issues(&current, &previous);
+    // Only the hourly run can confirm unrelated pending service issues.
+    let mixed = state
+        .pending
+        .as_ref()
+        .is_some_and(|old| old.issues.iter().any(|i| i.code != Code::Delivery));
+    let interrupted = state.pending.is_some() && !state.blocked;
+    let dispatch = !activity || (!mixed && (interrupted || !changes.is_empty()));
     if let Some(old) = state.pending.take() {
         for old_item in old.issues {
-            if let Some(current) = report
-                .issues
+            if let Some(current) = current
                 .iter()
                 .find(|i| i.project == old_item.project && i.code == old_item.code)
                 && !changes.contains(current)
@@ -393,7 +462,9 @@ fn apply(
             issues: changes,
         });
     }
-    state.last = Some(report);
+    if !dispatch && state.pending.is_some() {
+        return save(state);
+    }
     state.blocked = false;
     if let Some(ref item) = state.pending {
         save(state)?;
@@ -406,49 +477,4 @@ fn apply(
         }
     }
     save(state)
-}
-
-fn tick(ports: Ports, at: i64) -> Result<Duration> {
-    let profile = Profile::discover()?;
-    if profile.health_bytes()?.is_none() {
-        return Ok(INTERVAL);
-    }
-    let Ok(_guard) = profile.lock_health() else {
-        return Ok(Duration::from_secs(30));
-    };
-    let Some(mut s) = read(&profile)? else {
-        return Ok(INTERVAL);
-    };
-    let left = due(&s, at);
-    if left > 0 {
-        return Ok(Duration::from_millis(left as u64));
-    }
-    let snapshot = scan::collect(&profile, s.from_ms, at, Some(ports), s.board_port)?;
-    let prior = reconcile(&profile, &mut s);
-    apply(
-        &mut s,
-        snapshot,
-        |state| profile.save_health(&serde_json::to_vec(state)?, false),
-        |target, item, at| {
-            prior?;
-            deliver(&profile, target, item, at)
-        },
-    )?;
-    Ok(Duration::from_millis(due(&s, now()).max(1000) as u64))
-}
-
-pub(crate) fn start(ports: Ports, changed: Arc<Notify>) {
-    tokio::spawn(async move {
-        let mut delay = Duration::from_secs(1);
-        loop {
-            let _ = tokio::time::timeout(delay, changed.notified()).await;
-            delay = match tokio::task::spawn_blocking(move || tick(ports, now())).await {
-                Ok(Ok(next)) => next,
-                _ => {
-                    eprintln!("HIAI 巡检未完成，请在本机检查 health status");
-                    INTERVAL
-                }
-            };
-        }
-    });
 }

@@ -1,5 +1,5 @@
 'use strict';
-// node tests/ui/gravity.cjs [--shots] [--case=focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|kinds|stats|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
+// node tests/ui/gravity.cjs [--shots] [--case=daemon|focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|kinds|stats|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
 // Real HTML, CSS, JS and SSE. Only the API is a deterministic in-memory fixture.
 // No HIAI process, user profile, persistent browser, credentials or model required.
 const assert = require('node:assert/strict');
@@ -37,6 +37,7 @@ function fixture(scenario) {
   const initial=scenario==='initial';
   const started=Date.now(), secret=crypto.randomBytes(24).toString('hex');
   const projects=[], states=new Map(), streams=new Set(), actions=[], requests=[], faults=[];
+  const daemonReplies=[];
   const catalog={initial:initial?a:null,global_installed:true,version:'0.8.0-qa',picker:false,projects,
     presets:{development:{members:fixtureMembers},writing:{members:[['editor','主编','codex'],['writer','撰稿人','agy-cli']].map(member)}}};
   function insert(id,name,state,input){
@@ -144,6 +145,17 @@ function fixture(scenario) {
     }
     if(route==='/api/board-link')return json({url:'http://127.0.0.1:17472/#'+crypto.randomBytes(20).toString('hex')});
     if(route==='/api/projects')return json(catalog);
+    if(route==='/api/daemon'){
+      assert.equal(scenario,'daemon');
+      assert.equal(req.method,'POST');
+      assert.equal(project,undefined,'daemon must not inherit a project');
+      assert.match(req.headers['content-type'],/^application\/json/);
+      const reply=daemonReplies.shift();
+      assert.ok(reply,'unexpected or duplicate daemon operation');
+      assert.deepEqual(payload,{op:reply.op});
+      if(deferred?.route===route){const wait=deferred.waiting;deferred=null;await wait}
+      return json(reply.value)
+    }
     if(route==='/api/project'){
       assert.ok(['create','attach','detach'].includes(payload.op),'unexpected project action '+payload.op);
       if(payload.op==='detach'){const row=projects.findIndex(x=>x.id===payload.id);assert.ok(row>=0);projects.splice(row,1);return json({})}
@@ -198,6 +210,8 @@ function fixture(scenario) {
     faults.push(err.message.split('\n')[0]);if(!res.headersSent)res.writeHead(500);res.end('{}')
   }));
   return {append,states,requests,actions,faults,notify,hold,nativePhase,
+    daemon(value,publish=true){catalog.daemon=value;if(publish)notify()},
+    replyDaemon(op,value){daemonReplies.push({op,value})},
     addTeam(n){insert('qa-add-'+n,['','甲','乙','丙','数据分析','供应链协调','产品研究','交付保障','独立编辑'][n],'ready',fixtureMembers)},
     async start(){server.listen(0,'127.0.0.1');await once(server,'listening');origin='http://127.0.0.1:'+server.address().port;return {origin,url:origin+'/#'+secret}},
     async close(){unblock?.();for(const stream of streams)stream.end();server.closeAllConnections();await new Promise(resolve=>server.close(resolve))}
@@ -841,7 +855,81 @@ async function checkStats(page,f){
   assert.equal(f.actions.length,0,'stats must be read-only');
 }
 
+async function checkDaemon(page,f){
+  const stopped={state:'stopped',running:false,version:null,pid:null,autostart:false};
+  const starting={...stopped,state:'starting'};
+  const running={state:'running',running:true,version:'0.8.3',pid:8123,autostart:true};
+  const state=s=>visible(page,'#daemon[data-state="'+s+'"]');
+  const control=op=>page.locator('#daemon'+op);
+  const metadata=pid=>page.locator('#daemonMeta').filter({hasText:'PID '+pid}).waitFor();
+  const daemonRequest=()=>page.waitForRequest(req=>req.url().endsWith('/api/daemon'));
+  const confirm=async op=>{
+    await click(page,'#daemon'+op);await visible(page,'#confirm');
+    const description=await page.locator('#confirmText').innerText();
+    assert.match(description,/所有工作台/);assert.match(description,/巡检/);
+    assert.ok(await page.locator('#cancel').evaluate(el=>el===document.activeElement))
+  };
+  await openSpace(page);
+  await click(page,nav('library'));await visible(page,'#projectRows [data-id]');
+  await hidden(page,'#daemon');
+  f.daemon(stopped);await state('stopped');
+  assert.ok(await control('Start').isEnabled());
+  assert.ok(await control('Stop').isDisabled());
+  assert.equal(await control('Login').textContent(),'未启用');
+  assert.equal(await page.locator('.daemon-login :is(button,input,select,a)').count(),0);
+  assert.match(await page.locator('.daemon-login code').textContent(),/hiai daemon autostart/);
+  await control('Start').evaluate(el=>el.click());
+  assert.equal(f.actions.length,0);
+
+  // Hold the POST while pressing Enter twice. Only a later catalog event
+  // can complete the transition from starting to running.
+  f.replyDaemon('start',starting);
+  const release=f.hold(undefined,'/api/daemon'),request=daemonRequest();
+  await control('Start').focus();await page.keyboard.press('Enter');await request;
+  await state('starting');assert.ok(await control('Start').isDisabled());
+  await page.keyboard.press('Enter');
+  const response=page.waitForResponse(r=>r.url().endsWith('/api/daemon'));
+  release();await (await response).finished();await frames(page);
+  await state('starting');assert.equal(f.actions.length,1);
+  f.daemon(running);await state('running');await metadata(8123);
+  assert.match(await control('Meta').textContent(),/v0\.8\.3/);
+  assert.equal(await control('Login').textContent(),'已启用');
+  await overflow(page,'daemon desktop');await capture(page,'daemon-desktop');
+
+  await confirm('Stop');await page.keyboard.press('Escape');await hidden(page,'#confirm');
+  await confirm('Stop');
+  f.daemon({...running,pid:8124});await metadata(8124);
+  await click(page,'#accept');await hidden(page,'#confirm');
+  assert.equal(f.actions.length,1,'a stale confirmation must not stop another instance');
+
+  f.replyDaemon('restart',starting);
+  const complete=f.hold(undefined,'/api/daemon'),restart=daemonRequest();
+  await confirm('Restart');await click(page,'#accept');await restart;
+  await state('restarting');assert.ok(await control('Stop').isDisabled());
+  f.daemon({...running,pid:8125,autostart:null});
+  await control('Login').filter({hasText:'未知'}).waitFor();
+  complete();await state('running');await metadata(8125);
+
+  await page.setViewportSize({width:360,height:800});await overflow(page,'daemon mobile');
+  assert.ok(await page.locator('#daemon').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await capture(page,'daemon-mobile');
+  f.replyDaemon('stop',{...stopped,state:'stopping'});
+  await confirm('Stop');await click(page,'#accept');await state('stopping');
+  assert.ok(await control('Stop').isDisabled());
+  f.daemon(stopped);await state('stopped');
+
+  f.replyDaemon('start',{unexpected:true});
+  await click(page,'#daemonStart');await visible(page,'#daemonError');await state('unavailable');
+  await click(page,'#daemonCheck');await state('stopped');await hidden(page,'#daemonError');
+  f.daemon({...stopped,state:'unavailable',autostart:null});await state('unavailable');
+  assert.ok(await control('Check').isEnabled());
+  f.daemon(running,false);await click(page,'#daemonCheck');await state('running');
+  f.daemon(undefined);await hidden(page,'#daemon');
+  assert.deepEqual(f.actions.map(a=>a.payload.op),['start','restart','stop','start'])
+}
+
 const cases={
+  async daemon(page,f){await checkDaemon(page,f)},
   async kinds(page,f){await checkKinds(page,f)},
   async stats(page,f){await checkStats(page,f)},
   async wake(page,f){await checkWake(page,f)},

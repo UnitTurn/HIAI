@@ -15,6 +15,105 @@ const configured=p=>enabled(p)&&p.state!=='empty';
 const pathName=p=>p?.path||'';
 const avatarGroup=p=>p.members?'<span class="mini-stack" aria-hidden="true">'+Array.from({length:Math.min(3,p.members)},(_,i)=>avatar(i)).join('')+'</span><span>'+p.members+' 人</span>':'<span class="absent">—</span>';
 const newPath=(path,name)=>path.replace(/[\\/]+$/,'')+(path.startsWith('/')?'/':'\\')+name;
+// The daemon belongs to this user, independently of the selected project.
+const Daemon=(()=>{
+  const panel=$('daemon'),badge=$('daemonState'),error=$('daemonError');
+  const buttons={start:$('daemonStart'),restart:$('daemonRestart'),stop:$('daemonStop'),check:$('daemonCheck')};
+  const titles={running:'运行中',stopped:'已停止',starting:'启动中',stopping:'停止中',restarting:'重启中',unavailable:'暂不可用',offline:'连接已断开',checking:'检查中'};
+  const notes={
+    running:'关闭工作台后，后台仍会重试推送并执行已启用的巡检。',
+    stopped:'启动后，关闭工作台也能重试推送并执行已启用的巡检。',
+    unavailable:'暂时无法确认后台状态，请重新检查。',
+    offline:'工作台已断开连接，无法确认后台状态。',
+    checking:'正在读取本机后台状态。'
+  };
+  let pending='',fault='',write=null;
+  const provided=d=>d&&typeof d==='object'&&!Array.isArray(d);
+  const valid=d=>provided(d)&&typeof d.running==='boolean'&&
+    (['starting','stopping','unavailable'].includes(d.state)||d.state===(d.running?'running':'stopped'));
+  const settled=d=>valid(d)&&['running','stopped'].includes(d.state);
+  const same=(a,b)=>a?.state===b?.state&&a?.pid===b?.pid&&a?.version===b?.version;
+  const reached=d=>settled(d)&&!same(d,write.before)&&d.running===(write.op!=='stop');
+  function receive(next,ticket){
+    // A read overlapping a restart may contain the old PID or its temporary
+    // stopped state. A later SSE read is always authoritative.
+    if(write&&ticket<=write.through&&provided(next.daemon)&&provided(catalog?.daemon)&&
+      !reached(next.daemon))next.daemon=catalog.daemon;
+    else fault=''
+  }
+  function state(){
+    if(!streamReady)return 'offline';
+    if(pending)return {start:'starting',stop:'stopping',restart:'restarting',check:'checking'}[pending];
+    const d=catalog?.daemon;
+    return fault||!valid(d)?'unavailable':d.state
+  }
+  // A supervisor that exhausted its recovery attempts reports unavailable.
+  // An explicit start reuses an existing instance. An ambiguous POST must
+  // first be reconciled with a fresh read.
+  const canRecover=d=>!fault&&d.state==='unavailable'&&d.running===false;
+  function allowed(op){
+    if(shownTab!=='library'||!provided(catalog?.daemon)||!streamReady||pending)return false;
+    if(op==='start'&&canRecover(catalog.daemon))return true;
+    return state()===({start:'stopped',restart:'running',stop:'running',check:'unavailable'})[op]
+  }
+  function render(){
+    const d=catalog?.daemon;
+    panel.hidden=!provided(d);
+    if(panel.hidden)return;
+    const s=state(),text=titles[s],label=badge.querySelector('span');
+    panel.dataset.state=s;
+    if(label.textContent!==text)label.textContent=text;
+    const info=[];
+    if(s==='running'&&typeof d.version==='string'&&d.version)info.push('v'+d.version.replace(/^v/,''));
+    if(s==='running'&&Number.isSafeInteger(d.pid)&&d.pid>0)info.push('PID '+d.pid);
+    $('daemonMeta').textContent=info.join(' · ');
+    const recover=s==='unavailable'&&canRecover(d);
+    const paused=recover&&Number.isSafeInteger(d.restarts)&&d.restarts>0;
+    $('daemonNote').textContent=paused?'已自动重启 '+d.restarts+' 次，恢复已暂停。请排查后手动启动。':
+      recover?'可重新检查或尝试启动后台。已有实例会继续运行。':
+      notes[s]||'操作完成后，状态会自动更新。';
+    $('daemonLogin').textContent=d.autostart===true?'已启用':d.autostart===false?'未启用':'未知';
+    if(error.textContent!==fault)error.textContent=fault;
+    error.hidden=!fault||pending==='check';
+    for(const [op,btn] of Object.entries(buttons)){
+      const show=op==='start'?recover||['stopped','starting'].includes(s):op==='check'?['unavailable','checking','offline'].includes(s):
+        ['running','stopping','restarting'].includes(s);
+      const enabled=allowed(op);
+      if(!enabled&&document.activeElement===btn)badge.focus({preventScroll:true});
+      btn.hidden=!show;btn.disabled=!enabled
+    }
+  }
+  async function run(op,before){
+    if(!allowed(op)||!same(before,catalog.daemon)){
+      toast('后台状态已变化，未执行操作。请检查当前状态。');return
+    }
+    pending=op;render();
+    try{
+      if(op==='check'){await loadLibrary();return}
+      const result=await request('daemon',{op});
+      if(!valid(result))throw Error('后台返回的状态无效。');
+      const current=catalog?.daemon;
+      if(!provided(current))return;
+      write={before,op,through:listing};
+      if(!reached(current))catalog.daemon=result
+    }catch(e){
+      if(provided(catalog?.daemon))fault='未能确认操作结果。'+e.message
+    }finally{
+      pending='';render()
+    }
+  }
+  for(const [op,btn] of Object.entries(buttons))btn.onclick=e=>{
+    if(!e.isTrusted||e.detail>1||!allowed(op))return;
+    const before=catalog.daemon;
+    if(op==='stop'||op==='restart'){
+      const restart=op==='restart';
+      ask(restart?'重启独立后台？':'停止独立后台？',
+        '同一用户的所有工作台共用此后台。'+(restart?'重启期间，推送重试和巡检可能短暂延迟。':'停止后台后，若关闭所有全局工作台，推送重试和巡检将暂停。')+
+        '此操作不会关闭工作台。',()=>run(op,before))
+    }else run(op,before)
+  };
+  return {receive,render}
+})();
 async function refreshView(){
   const state=activeProject?reload():null;
   await Promise.all([loadLibrary(),state])
@@ -31,6 +130,7 @@ async function loadLibrary(){
   try{
     const next=await request('projects');
     if(n!==listing)return;
+    Daemon.receive(next,n);
     catalog=next;
     CommsStats.invalidate();
     const initial=firstLoad&&next.initial;
@@ -92,6 +192,7 @@ function renderLibrary(){
   if(shownTab!=='library')return;
   document.title='项目工作台 · HIAI';
   if(!catalog)return;
+  Daemon.render();
   const projects=rows(), items=visibleProjects();
   const valid=projects.filter(enabled), registered=valid.filter(p=>p.registered).length;
   const total=valid.filter(p=>p.state==='ready').length;
