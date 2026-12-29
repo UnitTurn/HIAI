@@ -12,6 +12,7 @@ const { once } = require('node:events');
 const { chromium } = require('playwright-core');
 const usageSample = require('./usage-fixture.cjs');
 const workloadSample = require('./workload-fixture.cjs');
+const taskFixture = require('./task-fixture.cjs');
 const ui = path.resolve(__dirname, '../../ui');
 const shots = process.argv.includes('--shots');
 const shotDir=process.env.HIAI_QA_SHOTS||path.join(__dirname,'../../target/ui-shots');
@@ -61,6 +62,10 @@ function fixture(scenario) {
   insert(c,'待办组','draft',fixtureMembers);
   insert(d,'新目录','empty',[]);
   insert(e,'已失效目录','unavailable',[]);
+  if(scenario==='tasks'){
+    states.get(a).desk=taskFixture(a);
+    states.get(b).desk=taskFixture(b,true)
+  }
   if(scenario==='workload'){
     for(const [id,name] of [['limited','春山'],['broken','远航'],['local','未登记样本']])insert(id,name,'ready',fixtureMembers);
     projects.find(p=>p.id==='local').registered=false;
@@ -174,6 +179,12 @@ function fixture(scenario) {
       return json({id})
     }
     if(!s || s.snap.team.state==='unavailable')return json({error:'测试项目不可访问'},400);
+    if(route==='/api/tasks'){
+      assert.equal(scenario,'tasks');assert.ok(s.desk);
+      const output=s.desk.handle(req.method,url,payload);
+      if(deferred?.id===project&&deferred.route===route){const wait=deferred.waiting;deferred=null;await wait}
+      return json(output)
+    }
     if(route==='/api/usage'){
       assert.ok(['usage','workload'].includes(scenario));assert.equal(req.method,'GET');
       const range=req.headers['x-hiai-hours'];
@@ -1146,6 +1157,7 @@ async function checkWorkload(page,f){
 }
 
 const cases={
+  async tasks(page,f){await require('./task-scenario.cjs')(page,f,{a,b,c,nav,byId,click,visible,hidden,frames,openSpace,shots,shotDir})},
   async workload(page,f){await checkWorkload(page,f)},
   async usage(page,f){await checkUsage(page,f)},
   async daemon(page,f){await checkDaemon(page,f)},

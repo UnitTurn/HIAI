@@ -99,6 +99,22 @@ pub(crate) fn running() -> bool {
         .unwrap_or(false)
 }
 
+/// An older supervisor can own both locks without understanding task pulses.
+/// Unknown versions use the idempotent foreground path for native tasks only.
+pub(crate) fn handles_tasks() -> bool {
+    let Ok(Some(dir)) = Dir::open(false) else {
+        return false;
+    };
+    let Ok(Some(report)) = dir.report() else {
+        return false;
+    };
+    report.version == env!("CARGO_PKG_VERSION")
+        && !report.failed
+        && report.worker.is_some()
+        && dir.held("worker.lock").unwrap_or(false)
+        && dir.wanted(report.generation).unwrap_or(false)
+}
+
 fn status() -> Result<Value> {
     let launch = startup::status().ok();
     let mut s = json!({"state":"stopped","running":false,"pid":null,"version":null,

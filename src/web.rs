@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 #[path = "board.rs"]
 mod board;
+mod task_api;
 #[path = "traffic.rs"]
 mod traffic;
 
@@ -725,6 +726,24 @@ fn open(url: &str) -> Result<()> {
 fn site(panel: Panel) -> Router {
     Router::new()
         .route(
+            "/tasks.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../ui/tasks.js"),
+                )
+            }),
+        )
+        .route(
+            "/tasks.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../ui/tasks.css"),
+                )
+            }),
+        )
+        .route(
             "/workload.js",
             get(|| async {
                 (
@@ -886,6 +905,7 @@ fn site(panel: Panel) -> Router {
         .route("/api/project", post(manage))
         .route("/api/details", get(details))
         .route("/api/state", get(snapshot))
+        .route("/api/tasks", get(task_api::read).post(task_api::write))
         .route("/api/stats", get(stats))
         .route("/api/usage", get(usage))
         .route("/api/traffic", get(traffic::snapshot))

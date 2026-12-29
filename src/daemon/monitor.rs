@@ -65,6 +65,8 @@ pub(super) fn run(generation: Uuid) -> Result<()> {
     let control = Arc::new(Notify::new());
     let meter = crate::meter::Signals::default();
     let counter = meter.clone();
+    let tasks = crate::task_io::Signals::default();
+    let task_events = tasks.clone();
     let (push, health, traffic, stop) = (
         recovery.clone(),
         config.clone(),
@@ -74,6 +76,7 @@ pub(super) fn run(generation: Uuid) -> Result<()> {
     let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let Ok(e) = event else {
             counter.refresh();
+            task_events.refresh();
             stop.notify_one();
             push.refresh();
             health.notify_one();
@@ -85,6 +88,7 @@ pub(super) fn run(generation: Uuid) -> Result<()> {
         }
         for path in e.paths {
             counter.project_event(&path);
+            task_events.changed(&path);
             if path.ends_with("intent.json") || path.ends_with("state.pulse") {
                 stop.notify_one();
             }
@@ -115,6 +119,7 @@ pub(super) fn run(generation: Uuid) -> Result<()> {
         if !dir.wanted(generation)? {
             return Ok(());
         }
+        tasks.start(library.clone());
         recovery.start_daemon(library, move || {
             if let Some(watch) = watch.upgrade()
                 && let Ok(mut w) = watch.lock()

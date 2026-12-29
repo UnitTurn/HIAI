@@ -392,8 +392,19 @@ fn native_receipt(to: Peer, output: Result<Vec<u8>>) -> NativeOutcome {
 }
 
 fn submit_native(to: Peer, cmd: Command, kind: &'static str) -> NativeOutcome {
+    submit_with_guard(to, cmd, kind, || Ok(()))
+}
+
+fn submit_with_guard<G>(
+    to: Peer,
+    cmd: Command,
+    kind: &'static str,
+    admit: impl FnOnce() -> Result<G>,
+) -> NativeOutcome {
     let deadline = Instant::now() + CHILD_TIMEOUT;
-    let child = match spawn_child(cmd, kind, deadline) {
+    // The guard protects only the transition to an externally visible
+    // write. It must be dropped before waiting on any host I/O.
+    let child = match admit().and_then(|_guard| spawn_child(cmd, kind, deadline)) {
         Ok(child) => child,
         Err(e) => return NativeOutcome::NotSent(format!("{e:#}")),
     };
@@ -406,6 +417,68 @@ pub(crate) fn attempt_native(db: &Store, id: &str, to: Peer) -> NativeOutcome {
         Ok((cmd, kind)) => submit_native(to, cmd, kind),
         Err(e) => NativeOutcome::NotSent(format!("{e:#}")),
     }
+}
+
+pub(crate) fn attempt_task_native(db: &Store, id: &str, to: Peer) -> NativeOutcome {
+    match native_command(db, id, to) {
+        Ok((cmd, kind)) => submit_with_guard(to, cmd, kind, || crate::task_io::admit(db, id, to)),
+        Err(e) => NativeOutcome::NotSent(format!("{e:#}")),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn task_guard_drops_before_receipt_and_denial_never_spawns() -> Result<()> {
+    const KEY: &str = "HIAI_TEST_TASK_ADMIT_CHILD";
+    if let Some(dir) = std::env::var_os(KEY) {
+        let root = Path::new(&dir);
+        let start = Instant::now();
+        loop {
+            if let Ok(_lock) = crate::global::enrollment_lock(root) {
+                std::fs::write(root.join("available"), b"ok")?;
+                return Ok(());
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(3),
+                "enrollment locked while waiting for receipt"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    std::fs::create_dir(root.join(".hiai"))?;
+    let to = Peer {
+        host: Host::Codex,
+        id: uuid::Uuid::new_v4(),
+    };
+    let fixture = || -> Result<Command> {
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.env_clear().current_dir(root);
+        for name in ["SystemRoot", "WINDIR", "LANG", "SystemDrive"] {
+            if let Some(v) = std::env::var_os(name) {
+                cmd.env(name, v);
+            }
+        }
+        cmd.args([
+            "--exact",
+            "transport::task_guard_drops_before_receipt_and_denial_never_spawns",
+        ])
+        .env(KEY, root);
+        Ok(cmd)
+    };
+    let denied = submit_with_guard(to, fixture()?, "fixture", || -> Result<()> {
+        anyhow::bail!("expired")
+    });
+    assert!(matches!(denied, NativeOutcome::NotSent(_)) && !root.join("available").exists());
+    // The test child can only produce its marker if another task writer can
+    // acquire the same project lock while the parent is still awaiting I/O.
+    let out = submit_with_guard(to, fixture()?, "fixture", || {
+        crate::global::enrollment_lock(root)
+    });
+    assert!(matches!(out, NativeOutcome::Unknown(_)));
+    assert!(root.join("available").is_file());
+    Ok(())
 }
 
 fn finish_native(
@@ -440,6 +513,18 @@ pub fn dispatch(
     m: &Message,
     no_push: bool,
 ) -> Result<(&'static str, Option<String>)> {
+    dispatch_inner::<false>(db, m, no_push)
+}
+
+pub(crate) fn dispatch_task(db: &mut Store, m: &Message) -> Result<(&'static str, Option<String>)> {
+    dispatch_inner::<true>(db, m, false)
+}
+
+fn dispatch_inner<const TASK: bool>(
+    db: &mut Store,
+    m: &Message,
+    no_push: bool,
+) -> Result<(&'static str, Option<String>)> {
     if m.silent {
         return Ok(("silent", None));
     }
@@ -455,7 +540,12 @@ pub fn dispatch(
             std::slice::from_ref(&m.id),
             Duration::from_millis(1800),
             || {
-                reservation = db.reserve_steer(to, &turn, &m.id);
+                reservation = if TASK {
+                    crate::task_io::admit(db, &m.id, to)
+                        .and_then(|_guard| db.reserve_steer(to, &turn, &m.id))
+                } else {
+                    db.reserve_steer(to, &turn, &m.id)
+                };
                 matches!(reservation, Ok(true))
             },
         );
@@ -491,7 +581,11 @@ pub fn dispatch(
             Ok((s, None))
         }
         Route::Native => {
-            let outcome = attempt_native(db, &m.id, to);
+            let outcome = if TASK {
+                attempt_task_native(db, &m.id, to)
+            } else {
+                attempt_native(db, &m.id, to)
+            };
             finish_native(db, &m.id, outcome, |db| crate::recovery::enqueue(db, m, to))
         }
     }

@@ -58,6 +58,20 @@ In 0.7.9, a sleeping Codex member keeps its role. Sending a message can resume t
 
 Run `hiai board --port 17472 --fps 60 --no-open` for a separate read-only view. Its display uses anonymous endpoints. Repeated conversations bring roles closer, and each message's influence decays by 10% per hour. Both the workbench and board use loopback links containing credentials. Keep those links private.
 
+## Delegate a task or transfer control
+
+In an enrolled project with an active team, open the task panel, choose an owner and define the acceptance criteria. Use `hiai task mine` in the original session to see work that needs attention. Use `hiai task list` to see visible tasks and `hiai task --help` for commands.
+
+![Sample task tree and a pending handoff between two fictional team members](docs/images/hiai-tasks.png)
+
+- Ask for advice with `hiai ask`. Responsibility stays with the caller.
+- Delegate a child task for a specific result. The parent owner can plan parallel work, define dependencies, review the outputs and request revisions.
+- Offer a handoff to transfer control of the same task. The recipient takes over after accepting. A decline or timeout leaves the original owner responsible.
+
+Assignments can use model quota. Before repeating a request, check its task state and reuse its operation key. [Task rules](docs/tasks.md) · [CLI](docs/task-cli.md) · [Managed roles](docs/task-managed.md)
+
+Managed task decisions require the standalone daemon. To pause new managed task requests, set `per_project_24h = 0` in `.hiai-user/task-limits.toml` under the user profile. Native participants can continue working.
+
 ## Background operation and delivery
 
 Run `hiai daemon start` to keep notification recovery and configured health checks active when all workbenches close. Use `hiai daemon status`, `restart` or `stop` to manage the shared per-user instance. The global project library offers the same controls. Windows sign-in startup is opt-in through `hiai daemon autostart enable` and reversible with `hiai daemon autostart disable`. [Background service guide in Chinese](docs/daemon.md)

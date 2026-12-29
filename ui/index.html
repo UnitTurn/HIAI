@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="/comms.css">
   <link rel="stylesheet" href="/usage.css">
   <link rel="stylesheet" href="/workload.css">
+  <link rel="stylesheet" href="/tasks.css">
   <script defer src="/particles.js"></script>
   <script defer src="/relations.js"></script>
   <script defer src="/app.js"></script>
@@ -22,6 +23,7 @@
   <script defer src="/usage.js"></script>
   <script defer src="/workload.js"></script>
   <script defer src="/comms.js"></script>
+  <script defer src="/tasks.js"></script>
   <script defer src="/projects.js"></script>
 </head>
 <body data-view="space">
@@ -32,7 +34,7 @@
           <ellipse rx="18" ry="6"/><ellipse rx="18" ry="6" transform="rotate(60)"/><ellipse rx="18" ry="6" transform="rotate(120)"/>
         </g><circle r="3.2" fill="currentColor"/><circle cx="14.5" cy="-10" r="2.3" fill="#fff"/>
       </svg>
-      <b>HIAI</b><span id="version">v0.8.5</span>
+      <b>HIAI</b><span id="version">v0.9.0</span>
     </div>
     <nav aria-label="工作区">
       <button data-tab="space" class="active" aria-pressed="true"><i data-icon="orbit"></i>引力场</button>
@@ -155,6 +157,7 @@
         <div class="name-row"><h1 id="teamName">团队协作台</h1><span id="health" class="tag">连接中</span></div>
       </div>
       <div class="actions">
+        <button id="teamTasks" class="action" aria-haspopup="dialog" disabled><i data-icon="list"></i>任务</button>
         <button id="assignNative" class="action" disabled><i data-icon="person"></i>绑定原会话</button>
         <button id="edit" class="action"><i data-icon="code"></i>team.toml</button>
         <button id="up" class="action primary" disabled><i data-icon="play"></i>启动团队</button>
@@ -210,6 +213,46 @@
     </section>
     <footer><span><i data-icon="lock"></i>仅限本机访问</span><span id="foot">等待本地服务</span></footer>
   </main>
+  <dialog id="taskDesk" aria-labelledby="taskHeading">
+    <header class="task-header">
+      <h2 id="taskHeading"><i data-icon="list"></i>任务工作台</h2>
+      <select id="taskProject" aria-label="任务所属项目"></select>
+      <span class="task-actor"><i data-icon="person"></i>本机操作员</span>
+      <button class="icon" id="taskRefresh" title="刷新任务" aria-label="刷新任务"><i data-icon="retry"></i></button>
+      <button class="icon" id="taskClose" title="关闭任务工作台" aria-label="关闭任务工作台"><i data-icon="close"></i></button>
+    </header>
+    <div class="task-toolbar">
+      <div id="taskFilters" role="group" aria-label="筛选任务"></div>
+      <button id="taskNew" class="action primary" disabled><i data-icon="plus"></i>新建任务</button>
+    </div>
+    <div id="taskFeedback" role="status" hidden></div>
+    <div class="task-body">
+      <section class="task-list" aria-label="任务树">
+        <label class="task-search"><i data-icon="search"></i><input type="search" id="taskSearch" aria-label="按任务名或负责人搜索" placeholder="搜索任务或负责人" autocomplete="off"></label>
+        <div id="taskTree"></div>
+      </section>
+      <section class="task-side" aria-label="任务详情">
+        <button id="taskBack" class="link"><i data-icon="left"></i>返回任务树</button>
+        <div id="taskDetail" tabindex="-1"></div>
+        <div id="taskActions" role="group" aria-label="操作员可执行操作"></div>
+      </section>
+    </div>
+  </dialog>
+  <dialog id="taskEditor" aria-labelledby="taskEditorTitle">
+    <form id="taskForm">
+      <h2 id="taskEditorTitle"></h2>
+      <p id="taskSubject"></p>
+      <label id="taskTitleBox">任务名称<input id="taskTitle" maxlength="160" autocomplete="off" placeholder="简述需要交付的成果"></label>
+      <label id="taskOwnerBox">指派给<select id="taskOwner"></select></label>
+      <p id="taskManaged" hidden></p>
+      <label id="taskCriteriaBox">验收标准<textarea id="taskCriteria" maxlength="2000" rows="3" placeholder="写明交付内容、验收条件和所需证据"></textarea></label>
+      <label id="taskContextBox">执行背景（可选）<textarea id="taskContext" maxlength="8000" rows="3" placeholder="提供必要背景，请勿填写凭据或敏感信息"></textarea></label>
+      <label id="taskReasonBox">操作理由<textarea id="taskReason" maxlength="2000" rows="3"></textarea></label>
+      <p id="taskEffect"></p>
+      <p role="alert" id="taskFormError" hidden></p>
+      <div class="dialog-actions"><button id="taskDismiss" type="button" class="action">返回</button><button id="taskCommit" type="submit" class="action primary"></button></div>
+    </form>
+  </dialog>
   <dialog id="commsStats" aria-label="项目统计">
     <header>
       <div class="report-tabs" role="tablist" aria-label="统计类别">

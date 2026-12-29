@@ -56,6 +56,11 @@ fn binding(db: &Store, id: &str, dest: Peer) -> Result<Option<String>> {
     let Some((seq, role)) = message else {
         return Ok(None);
     };
+    // Task notices may outlive the action they originally announced.
+    // This is a no-op for ordinary messages and pre-task mailboxes.
+    if !crate::task_io::current_message(db, id, dest)? {
+        return Ok(None);
+    }
     if let Some(pin) = native_roles::pins(&db.conn)?
         .into_iter()
         .find(|p| p.peer == dest)
@@ -123,12 +128,13 @@ fn recover(
     at: i64,
     send: impl FnOnce(&Store, &str, Peer) -> NativeOutcome,
 ) -> Result<()> {
-    let _enroll = global::enrollment_lock(&db.root)?;
+    let enrollment = global::enrollment_lock(&db.root)?;
     let _team = team::gate(&db.root, false)?;
     ensure!(library.resolve(grant)? == db.root, "项目登记已变化");
     let current = grant == item.grant
         && Uuid::parse_str(&item.id).is_ok()
         && binding(db, &item.id, item.dest)?.as_deref() == Some(&item.binding);
+    let task = current && crate::task_io::is_notice(db, &item.id)?;
     if !current || !queue::claim(db, item, at)? {
         // Also cleans up a ticket won by an earlier hook. A stale runner
         // cannot affect a different attempt or another runner's reservation.
@@ -136,7 +142,15 @@ fn recover(
         db.traffic_changed();
         return Ok(());
     }
-    match send(db, &item.id, item.dest) {
+    let outcome = if task {
+        // A reserved retry cannot be submitted by another worker. Task
+        // writes re-check their own authority immediately before spawn.
+        drop(enrollment);
+        transport::attempt_task_native(db, &item.id, item.dest)
+    } else {
+        send(db, &item.id, item.dest)
+    };
+    match outcome {
         NativeOutcome::NotSent(_) => {
             queue::defer(db, item, now())?;
         }

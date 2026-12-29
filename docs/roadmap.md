@@ -30,13 +30,13 @@ HIAI 正从跨宿主通信工具向多智能体协作平台发展。本轮优先
 
 ## v0.9.0 · 让实施者负责交付
 
-每项工作记录目标、唯一负责人、可修改范围、依赖、验收条件和证据。项目负责人协调边界和优先级，实施者自行开发、测试和返工，审查员独立复核。区分已签收、实施中、待验收、需返工和已通过。移交时保留原因和责任变更。
+每项工作记录目标、唯一负责人、依赖、验收条件和证据。把可修改范围写在任务上下文中，实际权限仍由宿主控制。项目负责人协调边界和优先级，实施者自行开发、测试和返工，审查员独立复核。签收通知、开始执行、提交结果和验收通过分别记录。移交时保留原因和责任变更。
 
 验收时能从任务追到产出和测试，能区分负责人亲自实施、协调和验收。比较独立完成、返工与接管情况时，同时显示样本和任务差异。
 
-### 委派与移交的设计方向
+### 委派与移交
 
-参考 OpenAI Agents SDK 的[协作模式](https://openai.github.io/openai-agents-python/multi_agent/)和[控制权移交](https://openai.github.io/openai-agents-python/handoffs/)，以下是 HIAI 的后续设计。v0.8.5 只提供观察这些协作活动的基础指标。
+HIAI 参考 OpenAI Agents SDK 的[协作模式](https://openai.github.io/openai-agents-python/multi_agent/)和[控制权移交](https://openai.github.io/openai-agents-python/handoffs/)，在 Rust 运行时中管理任务。具体流程见[任务规则](tasks.md)和[操作示例](task-cli.md)。v0.8.5 的参与度视图继续按会话统计活动。
 
 | 操作 | 谁继续负责当前任务 | 记录和结果 |
 | --- | --- | --- |

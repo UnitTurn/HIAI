@@ -29,6 +29,9 @@ mod sidebar_guard;
 mod sidebar_native;
 mod stats;
 mod store;
+mod task_io;
+mod task_managed;
+mod tasks;
 mod team;
 mod team_registry;
 #[cfg(test)]

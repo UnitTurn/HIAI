@@ -154,6 +154,7 @@ async function boardLink(live){
 function connection(live){
   streamReady=live;
   if(!live)CommsStats.close();
+  if(!live&&$('taskDesk')?.open)TaskDesk.close();
   boardLink(live);
   $('online').querySelector('em').className=live?'green':'red';
   $('online').querySelector('span').textContent=live?'本机在线':stopped?'服务已关闭':'已断开';
@@ -270,6 +271,7 @@ function controls(){
   $('down').hidden=!data.team.revision;$('down').disabled=loading||!streamReady;
   $('details').disabled=!current();$('exit').disabled=!streamReady;
   $('teamStats').disabled=$('logStats').disabled=!streamReady||!activeProject;
+  $('teamTasks').disabled=!streamReady||!activeProject;
   $('fresh').disabled=loading||!streamReady;
   $('fresh').hidden=!data.config||['empty','draft','invalid'].includes(state)||!members().some(m=>m.mode==='managed')||plan.desktop.length>0||plan.unbound.length>0;
   $('replace').disabled=loading||!streamReady;

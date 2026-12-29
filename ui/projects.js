@@ -133,6 +133,7 @@ async function loadLibrary(){
     Daemon.receive(next,n);
     catalog=next;
     CommsStats.invalidate();
+    if($('taskDesk')?.open)TaskDesk.invalidate();
     const initial=firstLoad&&next.initial;
     firstLoad=false;
     if(!rowFor(highlight))highlight=rowFor(initial)?.id||rows().find(x=>x.state==='ready')?.id||rows()[0]?.id||'';
@@ -238,6 +239,7 @@ function renderInspector(p){
        (p.state==='ready'&&(p.sleeping||p.offline)?'<p>已就绪 '+p.ready+' · 休眠 '+(p.sleeping||0)+' · 离线 '+(p.offline||0)+'</p>':''):''):
     '<strong>尚未配置团队</strong><p>编辑角色和职责，或使用默认的研发团队。</p>')+
     '</div><div class="inspector-main">'+button('enter','进入协作台','arrow','action primary enter',off)+
+    button('tasks','任务工作台','list','action project-tasks',off)+
     '<div>'+button('edit','团队配置','settings','action',off||p.busy)+
     (p.state==='ready'?button('stop','停用团队','stop','action',off||p.busy):button('start','启动团队','play','action',off||p.busy||p.state==='invalid'))+'</div>'+
     '<div class="inspector-links">'+button('bind','给已有会话分配角色','person','link bind-link',off||p.busy)+
@@ -309,6 +311,7 @@ $('inspector').onclick=async e=>{
   if(!p||!cmd)return;
   if(cmd==='copy')return copyText(p.path);
   if(cmd==='stats')return CommsStats.open(p.id);
+  if(cmd==='tasks')return TaskDesk.open(p.id);
   if(cmd==='usage')return CommsStats.open(p.id,true);
   if(cmd==='workload')return CommsStats.open(p.id,'workload');
   if(cmd==='details')return diagnosis(p);

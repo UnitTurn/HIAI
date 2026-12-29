@@ -1,6 +1,6 @@
 [package]
 name = "hiai"
-version = "0.8.5"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Project-local Codex and Antigravity teams, role routing and messaging"

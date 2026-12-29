@@ -28,10 +28,13 @@ $env:NODE_PATH = (Resolve-Path .local/uiqa/node_modules).Path
 $env:HIAI_QA_BIN = (Resolve-Path target/release/hiai.exe).Path
 node tests/ui/gravity.cjs --case=proximity
 node tests/ui/gravity.cjs --case=workload
+node tests/ui/gravity.cjs --case=tasks
 node tests/ui/board.cjs
 ```
 
 Set `HIAI_QA_CHROME` to the browser executable if it is in a nonstandard location. Run `node tests/ui/gravity.cjs` without a case selector for all workbench scenarios.
+
+For role tasks run `cargo test --locked --bin hiai task` and `cargo test --locked --test task_core --test task_io --test task_web`. Use the isolated team fixtures for delegation, concurrency, handoff, managed request limits and authorization tests. Do not point test providers at a signed-in desktop session.
 
 For desktop metering, `cargo test --locked --test usage --test usage_coverage --test workload` exercises synthetic usage records, multi-root checks and both time windows. The coverage tests create hard links inside disposable test directories. Run them on a filesystem that permits this operation. A setup permission error leaves the link checks unverified. Never use a real conversation or account directory as a fixture.
 

@@ -160,6 +160,11 @@ pub enum Action {
         #[arg(long,value_parser=clap::value_parser!(u64).range(1..=87600))]
         hours: Option<u64>,
     },
+    /// 管理项目任务、拆分委派、验收与控制权移交。
+    Task {
+        #[command(subcommand)]
+        command: crate::task_io::TaskCommand,
+    },
     /// 只读查看当前项目自 0.8 起记录的分类、宿主调用和已报告模型用量。
     Stats {
         /// 仅统计最近 N 小时。
@@ -443,7 +448,10 @@ fn received_view(db: &Store, who: Peer, row: &Message, read: bool) -> Result<Val
             let _ = crate::team::emit(db, "received", Some(&member.role), "原会话已签收");
         }
     }
-    if fresh.reply_id.is_none() && !fresh.silent {
+    if !crate::task_io::receipt(db, &fresh.id, who, &mut v)?
+        && fresh.reply_id.is_none()
+        && !fresh.silent
+    {
         v["reply_command"] = json!(format!(
             "{} reply {} -",
             transport::cli(&db.root, who)?,
@@ -648,6 +656,7 @@ fn role_gate(db: &Store, target: &str) -> Result<Option<std::fs::File>> {
 // (not a display title) under the team gate and again at insertion.
 fn mixed_action(cmd: &Action) -> bool {
     match cmd {
+        Action::Task { .. } => true,
         Action::Read { .. } | Action::Inbox { all: false, .. } | Action::Reply { .. } => true,
         Action::Send { to, .. } | Action::Ask { to, .. } => {
             to.strip_prefix('@').is_some_and(|role| {
@@ -689,6 +698,90 @@ fn mixed_mailbox(cli: &Cli, agy: Peer, readonly: bool, verify: fn() -> bool) -> 
         "无法确认命令由 AGY 桌面服务发起，拒绝在双宿主环境中选取身份"
     );
     Ok(db)
+}
+
+// Never route a task command through the implicit CLI registration path.
+// Keep the grant and binding generation across potentially blocking stdin.
+fn task_identity(
+    cli: &Cli,
+    root: &Path,
+    verify: fn() -> bool,
+) -> Result<(Option<Peer>, String, Option<String>)> {
+    let profile = Profile::discover()?;
+    let root = profile.checked_root(root)?;
+    let grant = profile
+        .registered_id(&root)
+        .context("任务仅限已登记的本机项目")?;
+    let origin = identity::origin()?;
+    let (db, peer) = match origin {
+        identity::Origin::None => {
+            ensure!(cli.as_peer.is_none(), "任务不接受单独使用 --as 指定角色");
+            // A malformed or incomplete host identity cannot become a local operator.
+            for name in [
+                "CODEX_THREAD_ID",
+                "CODEX_SESSION_ID",
+                "ANTIGRAVITY_CONVERSATION_ID",
+                "AGY_CONVERSATION_ID",
+                "ANTIGRAVITY_SESSION_ID",
+                "ANTIGRAVITY_AGENT_ID",
+                "GEMINI_CONVERSATION_ID",
+                "ANTIGRAVITY_PARENT_CONVERSATION_ID",
+            ] {
+                ensure!(
+                    env::var_os(name).is_none_or(|v| v.is_empty()),
+                    "任务宿主身份不完整"
+                );
+            }
+            return Ok((None, grant, None));
+        }
+        identity::Origin::Mixed { agy } => {
+            let db = mixed_mailbox(cli, agy, true, verify)?;
+            ensure!(
+                crate::routing::from_dir(&env::current_dir()?).as_deref() == Some(root.as_path()),
+                "双宿主任务仅限当前原会话所属项目"
+            );
+            (db, agy)
+        }
+        identity::Origin::Native(peer) => {
+            ensure!(
+                cli.as_peer.is_none_or(|specified| specified == peer),
+                "会话身份与宿主不符"
+            );
+            match peer.host {
+                Host::Codex => {
+                    for name in ["CODEX_THREAD_ID", "CODEX_SESSION_ID"] {
+                        ensure!(
+                            env::var_os(name).is_none_or(|v| v.is_empty()
+                                || v.to_str().and_then(|s| Peer::new(Host::Codex, s).ok())
+                                    == Some(peer)),
+                            "Codex 原会话标识不一致"
+                        );
+                    }
+                }
+                Host::Agy => ensure!(
+                    identity::primary_desktop(peer),
+                    "AGY 任务需要桌面原会话主身份"
+                ),
+                _ => anyhow::bail!("仅支持已绑定的桌面原会话"),
+            }
+            (Store::inspect(&root)?, peer)
+        }
+    };
+    ensure!(
+        db.root == root && !crate::team::managed(&db, peer)?,
+        "无法核实任务原会话"
+    );
+    if peer.host == Host::Agy {
+        ensure!(
+            db.active_agy_hook(peer)?,
+            "需要当前 AGY 原会话的有效接收钩子"
+        );
+    }
+    let pin = crate::native_roles::pins(&db.conn)?
+        .into_iter()
+        .find(|p| p.peer == peer)
+        .context("当前原会话尚未绑定任务角色")?;
+    Ok((Some(peer), grant, Some(pin.token)))
 }
 
 pub fn run(cli: Cli) -> Result<Value> {
@@ -807,6 +900,15 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
     if let Action::Usage { hours } = cli.cmd {
         ensure!(cli.as_peer.is_none(), "桌面用量不接受 --as 指定会话");
         return crate::meter::report(&root, hours);
+    }
+    if let Action::Task { ref command } = cli.cmd {
+        let identity = task_identity(&cli, &root, verify)?;
+        let request = command.request(stdin)?;
+        ensure!(
+            task_identity(&cli, &root, verify)? == identity,
+            "任务身份、项目或角色已发生变化，请重新查看"
+        );
+        return crate::task_io::execute(&root, identity.0, request);
     }
     if let Action::WakeReceiver { id } = cli.cmd {
         ensure!(
@@ -1012,6 +1114,151 @@ mod receipt_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn mixed_task_requires_the_desktop_and_never_refreshes_its_own_proof() -> Result<()> {
+        const CHILD: &str = "HIAI_TASK_CLI_FIXTURE";
+        if env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir()?;
+            let mut cmd = std::process::Command::new(env::current_exe()?);
+            cmd.env_clear().current_dir(dir.path());
+            for name in ["SystemRoot", "WINDIR", "LANG", "SystemDrive"] {
+                if let Some(value) = env::var_os(name) {
+                    cmd.env(name, value);
+                }
+            }
+            for name in [
+                "USERPROFILE",
+                "HOME",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "TEMP",
+                "TMP",
+                "TMPDIR",
+                "PATH",
+            ] {
+                cmd.env(name, dir.path());
+            }
+            let child = cmd
+                .args([
+                    "--exact",
+                    "cli::tests::mixed_task_requires_the_desktop_and_never_refreshes_its_own_proof",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("CODEX_THREAD_ID", Uuid::new_v4().to_string())
+                .env("ANTIGRAVITY_CONVERSATION_ID", Uuid::new_v4().to_string())
+                .env("CODEX_HOME", dir.path().join("codex"))
+                .env(
+                    "CODEX_APP_RUNTIME_CLI_PATH",
+                    dir.path().join("missing/codex.exe"),
+                )
+                .output()?;
+            ensure!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "isolated task assertion failed: {}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return Ok(());
+        }
+        let agy = Peer::new(Host::Agy, &env::var("ANTIGRAVITY_CONVERSATION_ID")?)?;
+        let codex = Peer::new(Host::Codex, &env::var("CODEX_THREAD_ID")?)?;
+        let root = env::current_dir()?.join("project");
+        std::fs::create_dir(&root)?;
+        env::set_current_dir(&root)?;
+        let profile = Profile::discover()?;
+        let db = Store::open(&root)?;
+        ensure!(profile.enroll_project(&db.root)?, "fixture project");
+        crate::team::bootstrap(&db)?;
+        let spec = crate::team::write_config(
+            &db.root,
+            None,
+            "version=1\n[team]\nname='fixture'\n[[members]]\nrole='owner'\nharness='agy'\nmode='existing'\ninstructions='test'\n[[members]]\nrole='left'\nharness='codex'\nmode='existing'\ninstructions='test'\n",
+        )?;
+        db.conn.execute(
+            "UPDATE hiai_team_runtime SET revision=?,spec=?,published_ms=1",
+            rusqlite::params![Uuid::new_v4().to_string(), serde_json::to_string(&spec)?],
+        )?;
+        for (role, peer) in [("owner", agy), ("left", codex)] {
+            db.register(peer, "active", "hook")?;
+            db.conn.execute("INSERT INTO hiai_native_roles(role,address,bound_ms,after_seq,token) VALUES(?,?,1,0,?)",
+                rusqlite::params![role,peer.to_string(),Uuid::new_v4().to_string()])?;
+        }
+        let stamp = || {
+            db.conn.query_row(
+                "SELECT touched FROM peers WHERE address=?",
+                [agy.to_string()],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        let original = stamp()?;
+        let command = |id: Peer| {
+            Cli::try_parse_from([
+                "hiai",
+                "--project",
+                root.to_str().unwrap(),
+                "--as",
+                &id.to_string(),
+                "task",
+                "create",
+                "@left",
+                "fixture",
+                "--criteria",
+                "check",
+                "-k",
+                "test",
+            ])
+        };
+        assert!(run_checked(command(agy)?, || false).is_err());
+        assert!(run_checked(command(codex)?, crate::agy_origin::test_parent).is_err());
+        let created = run_checked(command(agy)?, crate::agy_origin::test_parent)?;
+        assert_eq!(created["actor"], "owner");
+        assert_eq!(created["task"]["owner"], "left");
+        assert_eq!(stamp()?, original);
+        // A live synthetic receiver consumes the opposite direction locally.
+        // Never discover an AGY hub or submit anything to a real host.
+        let lease = events::Lease::acquire(&db.root, agy)?;
+        db.conn.execute(
+            "INSERT INTO receivers(address,role,nonce,expires) VALUES(?,'hook',?,?)",
+            rusqlite::params![agy.to_string(), lease.nonce, crate::store::now() + 120_000],
+        )?;
+        let to_agy = crate::task_io::execute(
+            &db.root,
+            Some(codex),
+            json!({
+                "op":"create","to":"@owner","title":"synthetic","criteria":"done","key":"reverse"
+            }),
+        )?;
+        assert_eq!(to_agy["notifications"][0]["status"], "hook_signal");
+        let mine = Cli::try_parse_from([
+            "hiai",
+            "--project",
+            root.to_str().unwrap(),
+            "--as",
+            &agy.to_string(),
+            "task",
+            "mine",
+        ])?;
+        let owned = run_checked(mine, crate::agy_origin::test_parent)?;
+        assert!(
+            owned["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"] == to_agy["task"]["id"])
+        );
+        db.release(&lease)?;
+        assert_eq!(stamp()?, original);
+        db.conn.execute(
+            "UPDATE peers SET touched=0 WHERE address=?",
+            [agy.to_string()],
+        )?;
+        assert!(run_checked(command(agy)?, crate::agy_origin::test_parent).is_err());
+        assert_eq!(stamp()?, 0);
+        Ok(())
+    }
 
     #[test]
     fn mixed_outgoing_requires_an_explicit_role_before_opening_mail() {

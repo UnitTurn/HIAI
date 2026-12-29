@@ -120,7 +120,7 @@ pub fn run(
         )? {
             return Ok(empty());
         }
-        let ids = events
+        let mut ids = events
             .wait(Instant::now() + Duration::from_secs(seconds), |last| {
                 // A native hook can be armed before the harness reports its
                 // managed session ID. Re-check ownership when the event arrives.
@@ -131,6 +131,7 @@ pub fn run(
                 db.claim(peer, Some(&lease), last)
             })?
             .unwrap_or_default();
+        ids.retain(|id| crate::task_io::current_message(db, id, peer).unwrap_or(false));
         if ids.is_empty() {
             return Ok(empty());
         }
@@ -145,7 +146,7 @@ pub fn run(
     };
     let before = db.state(peer)?;
     let first = before.is_none();
-    let ids = if host == Host::Codex {
+    let mut ids = if host == Host::Codex {
         let Some(ids) = crate::codex_turn::boundary(
             db,
             peer,
@@ -182,6 +183,7 @@ pub fn run(
         }
         db.claim(peer, None, true)?.unwrap_or_default()
     };
+    ids.retain(|id| crate::task_io::current_message(db, id, peer).unwrap_or(false));
     let mut body = if !ids.is_empty() {
         transport::hint(&db.root, peer, &ids)?
     } else if event == "SessionStart" || (first && event != "Stop") {

@@ -5,6 +5,8 @@ HIAI assumes a trusted local operating-system account, a trusted executable, and
 ## Keep private data out of Git
 
 - Each project stores messages in plaintext under `.hiai/mail.sqlite3`. Keep the entire `.hiai/` directory local, including database side files.
+- Task titles, context, results, evidence and handoff history are project data. Use short references to approved material and keep secrets out of task fields. Task assignment can trigger notifications or managed inference. Reviewing a plan or accepting control does not grant new filesystem, account or external communication privileges.
+- Keep task execution permits and local model budgets private in the user profile. An uncertain provider outcome may have consumed quota. Inspect the recorded decision and its task version before creating another request. A message receipt confirms neither a transfer nor a completed task.
 - The user's `.hiai-user/` directory can contain project grants, board keys and recovery backups. Avoid sharing it, including in bug reports.
 - The workbench and read-only board listen on loopback and use separate credentials. Keep the full launch URLs private. Avoid exposing these services through proxies or port forwarding.
 - Local `team.toml` files may contain private instructions. Share an edited template if other contributors need to reproduce a setup.
