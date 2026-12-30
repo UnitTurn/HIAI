@@ -34,6 +34,7 @@ use uuid::Uuid;
 #[path = "board.rs"]
 mod board;
 mod collab_api;
+mod coord_api;
 mod task_api;
 #[path = "traffic.rs"]
 mod traffic;
@@ -759,6 +760,24 @@ fn open(url: &str) -> Result<()> {
 fn site(panel: Panel) -> Router {
     Router::new()
         .route(
+            "/coord.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../ui/coord.js"),
+                )
+            }),
+        )
+        .route(
+            "/coord.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../ui/coord.css"),
+                )
+            }),
+        )
+        .route(
             "/collab.js",
             get(|| async {
                 (
@@ -957,6 +976,7 @@ fn site(panel: Panel) -> Router {
         .route("/api/details", get(details))
         .route("/api/state", get(snapshot))
         .route("/api/tasks", get(task_api::read).post(task_api::write))
+        .route("/api/coord", get(coord_api::read).post(coord_api::write))
         .route(
             "/api/capabilities",
             get(collab_api::cards).post(collab_api::card_action),

@@ -1,5 +1,6 @@
 //! In-process policy checks and a completely disposable task project.
 use super::*;
+mod coord_cases;
 
 #[test]
 fn reject_identity_and_unversioned_mutations() {

@@ -105,11 +105,9 @@ fn tick(ports: Option<Ports>, at: i64) -> Result<Option<Schedule>> {
         &mut s,
         snapshot,
         activity,
+        prior,
         |state| profile.save_health(&serde_json::to_vec(state)?, false),
-        |target, item, at| {
-            prior?;
-            deliver(&profile, target, item, at)
-        },
+        |target, item, at| deliver(&profile, target, item, at),
     )?;
     Ok(Some(Schedule::next(&s, now(), daemon)))
 }

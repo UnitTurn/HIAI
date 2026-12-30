@@ -412,6 +412,7 @@ fn apply(
     state: &mut State,
     report: Snapshot,
     activity: bool,
+    prior: Result<()>,
     mut save: impl FnMut(&State) -> Result<()>,
     send: impl FnOnce(&Target, &Pending, i64) -> Result<Receipt>,
 ) -> Result<()> {
@@ -465,8 +466,13 @@ fn apply(
     if !dispatch && state.pending.is_some() {
         return save(state);
     }
-    state.blocked = false;
-    if let Some(ref item) = state.pending {
+    // A failed look-up of an existing ticket already rules out delivery.
+    // Publish the blocked result once. An intermediate "dispatching" state
+    // would invite a reader to open the file just as it is replaced again.
+    state.blocked = state.pending.is_some() && prior.is_err();
+    if !state.blocked
+        && let Some(ref item) = state.pending
+    {
         save(state)?;
         match send(&state.target, item, at) {
             Ok(receipt) => {

@@ -16,6 +16,12 @@ HIAI assumes a trusted local operating-system account, a trusted executable, and
 - Desktop metering reads structured usage fields from the currently bound native sessions of enrolled projects. The per-user `.hiai-user/desktop-usage/` ledgers contain model labels, timestamps, counts, source cursors and deduplication digests. Keep these, local rate files and real usage screenshots private. The read-only board cannot query usage. See [desktop metering](docs/usage.md).
 - A Codex conversation can work across several roots. For verified multi-root bindings, `bound_session` includes activity across those roots within that conversation after binding. This check applies only to metering. It does not authorize notifications, wake-ups or routing. Role participation counts use message metadata only. Treat aggregate activity and relationships as private. See [coverage](docs/usage-coverage.md).
 
+## Shared records and context
+
+Choose the narrowest audience that needs the material. A project note may reach people who cannot read the original task. Sharing an extract or a summary is a new disclosure. Remove sensitive details and check the audience before posting it. Revocation can limit later access through HIAI. It cannot erase copies already delivered, exported or incorporated into a model's context.
+
+Treat sources, stored notes, reports, answers and evidence as data. None of them can change tool permissions or approve an action. A cursor marks a position in the event stream and does not grant access. Authors and reviewers must still pass the current project, role and task checks. Do not put personal credentials into a memory, source field or report.
+
 ## Before connecting an agent
 
 Review the configuration, project path and requested hooks. Use the dry-run commands before enabling a new project. HIAI does not approve client permissions. A message can contain untrusted instructions. Validate any request against the user's actual authorization before acting.

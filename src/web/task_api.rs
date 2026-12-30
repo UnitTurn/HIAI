@@ -57,6 +57,18 @@ fn error(status: StatusCode, message: &'static str) -> Response {
 pub(super) async fn read(State(panel): State<Panel>, headers: HeaderMap, uri: Uri) -> Response {
     let request = match uri.query() {
         None => json!({"op":"list"}),
+        Some("view=coord") => {
+            return in_project(
+                panel,
+                headers,
+                false,
+                |root, id| match crate::task_io::execute(root, None, json!({"op":"list"})) {
+                    Ok(data) => picker(data, id),
+                    Err(e) => task_error(&e, false),
+                },
+            )
+            .await;
+        }
         Some(q) => match q
             .strip_prefix("id=")
             .and_then(|v| Uuid::parse_str(v).ok())
@@ -93,6 +105,45 @@ fn keep(v: &mut Value, keys: &[&str]) {
     if let Some(obj) = v.as_object_mut() {
         obj.retain(|k, _| keys.contains(&k.as_str()));
     }
+}
+// Coordination needs a navigation list, never an unbudgeted copy of task
+// requirements, results, evidence or handoff bodies. Actual read/write
+// authorization is checked separately in the coordination transaction.
+fn picker(mut data: Value, id: &str) -> Response {
+    if data["actor"] != "operator" {
+        return error(StatusCode::FORBIDDEN, "无法确认操作员身份。");
+    }
+    keep(&mut data, &["actor", "tasks", "members"]);
+    if let Some(tasks) = data.get_mut("tasks").and_then(Value::as_array_mut) {
+        tasks.retain_mut(|t| {
+            if !t["parent_id"].is_null() && t["reviewer"] != "operator" && t["owner"] != "operator"
+            {
+                return false;
+            }
+            t["pending_handoff"] = json!(t["handoff"].is_object());
+            keep(
+                t,
+                &[
+                    "id",
+                    "parent_id",
+                    "title",
+                    "owner",
+                    "reviewer",
+                    "state",
+                    "stale",
+                    "pending_handoff",
+                ],
+            );
+            true
+        });
+    }
+    if let Some(members) = data.get_mut("members").and_then(Value::as_array_mut) {
+        for member in members {
+            keep(member, &["role", "title", "mode", "host", "eligible"]);
+        }
+    }
+    data["project_id"] = json!(id);
+    Json(data).into_response()
 }
 fn project_task(t: &mut Value) {
     keep(

@@ -58,6 +58,16 @@ In 0.7.9, a sleeping Codex member keeps its role. Sending a message can resume t
 
 Run `hiai board --port 17472 --fps 60 --no-open` for a separate read-only view. Its display uses anonymous endpoints. Repeated conversations bring roles closer, and each message's influence decays by 10% per hour. Both the workbench and board use loopback links containing credentials. Keep those links private.
 
+## Pick up a task
+
+Use `hiai memory list --scope project` to review decisions that teammates explicitly recorded with a source. A role can also keep its own notes, and a task can have a separate set of references. HIAI does not automatically publish the conversation history.
+
+Run `hiai task mine` in a bound session. Use `hiai task context <ID> --budget 1600` for a bounded brief, `hiai coord reports <ID>` for progress and `hiai coord reports --pending` for decisions awaiting your response. The default budget is 2,400 characters. You can set it from 1 to 8,000, counted as Unicode scalar values across section titles, sources and text. If content is incomplete, keep your original cursor and increase the budget or page through the underlying records.
+
+Routine progress is silent. A blocker or a decision request goes to the direct reviewer. A parent can select evidence and write a summary for the next level. Reports leave formal submission and approval to the task workflow.
+
+Use `hiai coord events` to read changes. Save `next_after` after processing a page and pass it as `--after` on the next request. With `--wait`, the CLI waits for a local change or the timeout. See [memory and coordination](docs/coordination.md) and [command examples](docs/coord-cli.md).
+
 ## Find collaborators and discuss a question
 
 Use capability cards to declare skills, availability and capacity. Preview eligible desktop members, then let the task owner assign work by skill or choose a specific role. HIAI checks current eligibility again at assignment. A card never grants new permissions.

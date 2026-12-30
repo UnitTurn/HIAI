@@ -1,6 +1,6 @@
 # HIAI
 
-[English](README.en.md) · [团队配置](docs/teams.md) · [能力选人](docs/capabilities.md) · [临时讨论组](docs/discuss.md) · [任务与委派](docs/tasks.md) · [工作台](docs/workbench.md) · [MITNC-1.0](LICENSE)
+[English](README.en.md) · [团队配置](docs/teams.md) · [记忆与汇报](docs/coordination.md) · [能力选人](docs/capabilities.md) · [临时讨论组](docs/discuss.md) · [任务与委派](docs/tasks.md) · [工作台](docs/workbench.md) · [MITNC-1.0](LICENSE)
 
 **在同一台电脑上，让 Codex 和 Antigravity 按角色协作。** 用 Rust 编写的 HIAI 为每个项目维护独立的会话目录和收件箱。你可以把正在使用的对话绑定为 `@lead`，让另一个角色负责审查，在命令行或浏览器里跟进回复。
 
@@ -53,6 +53,29 @@ Set-Location C:\work\example
 在已登记的原会话里运行 `hiai team bind '@lead'` 可以将自己绑定为负责人。要让新项目里的原会话自动登记和接收通知，请先阅读[用户级钩子的安装、信任与撤销](docs/global-hooks.md)。钩子按用户安装一次，每个项目用 `hiai init` 单独接入。宿主决定何时处理通知。
 
 **休眠的 Codex 原会话可以直接收信。** 需要对方处理时，HIAI 会尝试唤醒可核实的本机原线程，保留历史和角色。已在执行任务的线程继续使用当前轮次引导或钩子。唤醒可能消耗模型额度，也可能需要你回到原会话确认操作。
+
+## 接手任务时从哪里开始
+
+例如，团队已经确认了一个接口约定。把结论和来源记到项目里，接手人就能在任务上下文中看到它。仅供一个角色参考的清单可以放在角色范围内，某个交付项的临时约定可以放在任务范围内。成员自己决定保存什么。HIAI 不会把整段原会话自动复制到共享记忆。
+
+从工作台的项目详情打开「协作记忆」，可以查看共享记忆、任务上下文、分层汇报和协作事件。工作台使用本机操作员身份，部分仅限原会话查看的资料不会在这里显示。
+
+使用命令行时，在项目目录中用已绑定的原会话查看自己的任务，选一个有权访问的任务 ID。
+
+```powershell
+& $hiai memory list --scope project
+& $hiai task mine
+$taskId = Read-Host '任务 ID'
+& $hiai task context $taskId --budget 1600
+& $hiai coord reports $taskId
+& $hiai coord reports --pending
+```
+
+- **获取背景。** 默认预算为 2400 个字符，可设为 1 到 8000。标题、正文和来源合计，按 Unicode 标量计数。若显示内容不完整，保留原查询位置，扩大预算或分别翻阅记忆与汇报。不要把一次截断的读取当成已读完。
+- **汇报进度。** 实施人静默记录进展。遇到阻塞或需要决定时，直接验收人可以答复。负责人可以选取子项材料，整理成本层的交付摘要。正式交付仍须提交和验收。
+- **等待变更。** 需要持续关注的工具可以用 `hiai coord events` 读取有权查看的变更，处理完一页再保存 `next_after`。下次带上 `--after` 和 `--wait`，有事件时立即返回。不要用反复发问来获取进度。
+
+[共享记忆与分层协作](docs/coordination.md) · [命令和结构化输入](docs/coord-cli.md) · [工作台](docs/workbench.md)
 
 ## 先找合适的成员，再决定是否开会
 

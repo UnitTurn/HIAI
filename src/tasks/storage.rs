@@ -81,7 +81,7 @@ fn history(db: &Connection, grant: &str, root: &str) -> Result<Vec<Value>> {
 
 // A terminal task has exactly one approval. Missing or ambiguous evidence
 // stays unknown, never inferred from the current parent, sponsor or title.
-fn approvals(
+pub(super) fn approvals(
     db: &Connection,
     grant: &str,
     done: &[&str],
@@ -174,6 +174,7 @@ fn persist(db: &Connection, grant: &str, flow: &Flow<'_>, root: &str) -> Result<
             params![grant, root, e.id, flow.at, e.actor, e.kind, e.detail],
         )?;
     }
+    super::coord::task_changes(db, grant, flow)?;
     // All related rows are stable before a managed permit snapshots them.
     let mut ids = Vec::new();
     for &index in &flow.dirty {

@@ -128,6 +128,9 @@ const TaskDesk=(()=>{
     const historyOpen=detail.querySelector('.task-history')?.open;
     const html='<div class="task-kicker">'+badge(t)+'<small>版本 '+esc(t.version)+' · '+esc(when(t.updated_ms))+' 更新</small></div>'+
       '<h3>'+esc(t.title)+'</h3><div class="task-people">'+[['负责人',t.owner],['创建人',t.creator],['验收人',t.reviewer]].map(([k,v])=>'<span>'+k+' <b>'+esc(role(v))+'</b></span>').join('')+'</div>'+
+      (!t.parent_id||t.reviewer==='operator'?'<div class="task-coord">'+
+        (t.stale?'':'<button class="link" data-open-coord="context" data-focus="context">'+icon('list')+'分层上下文</button>')+
+        '<button class="link" data-open-coord="reports" data-focus="reports">'+icon('pulse')+'直属汇报</button></div>':'')+
       '<section class="task-next'+(t.stale?' task-error':h?' pending-handoff':'')+'">'+
       (t.stale?'<strong>需要恢复责任</strong>':h?'<strong>等待接手 · '+esc(role(t.owner))+' → '+esc(role(h.to))+'</strong>':'')+
       '<p>'+esc(nextStep(t))+'</p>'+
@@ -382,6 +385,10 @@ const TaskDesk=(()=>{
   }
   picker.onchange=()=>switchProject(picker.value);
   tree.onclick=detail.onclick=e=>{const b=e.target.closest('[data-task]');if(b)select(b.dataset.task)};
+  detail.addEventListener('click',e=>{
+    const next=e.target.closest('[data-open-coord]')?.dataset.openCoord;
+    if(next&&view&&live()&&valid)Coord.open(project,next,view.id)
+  });
   function applyFilter(){
     if(view&&!visibleTask(view)){
       selected='';drawDetail(null)

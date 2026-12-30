@@ -2,8 +2,8 @@ use super::*;
 use crate::identity::{Host, Peer};
 use std::{fs, process::Command};
 
-const NEW: Version = [0, 9, 1];
-const OLD: Version = [0, 9, 0];
+const NEW: Version = [0, 9, 2];
+const OLD: Version = [0, 9, 1];
 
 #[test]
 fn current_release_has_matching_copy_and_parseable_entries_without_fallback() -> Result<()> {
@@ -19,10 +19,17 @@ fn current_release_has_matching_copy_and_parseable_entries_without_fallback() ->
         note.starts_with(&format!("HIAI {package} ")),
         "说明须准确标明当前版本"
     );
-    for command in ["hiai discuss list", "hiai capability list"] {
+    assert_ne!(body(OLD), Some(note));
+    for command in [
+        "hiai memory list",
+        "hiai task context <ID>",
+        "hiai coord reports --pending",
+        "hiai coord events",
+    ] {
         assert!(note.contains(command), "发行说明缺少入口 {command}");
         // Parse the documented invocation, without executing it or loading a profile.
-        crate::cli::Cli::try_parse_from(command.split_ascii_whitespace())?;
+        let example = command.replace("<ID>", &Uuid::new_v4().to_string());
+        crate::cli::Cli::try_parse_from(example.split_ascii_whitespace())?;
     }
 
     // An unlisted upgrade must not create a batch or borrow older text.
@@ -216,7 +223,7 @@ fn global_upgrade_silent_once_across_projects_crash_and_downgrade() -> Result<()
     process(&dir, &profile, NEW)?;
     assert_eq!(
         status(&dir).unwrap(),
-        json!({"version":"0.9.1","written":2,"skipped":4,"pending":0,"state":"complete"})
+        json!({"version":"0.9.2","written":2,"skipped":4,"pending":0,"state":"complete"})
     );
     let (late, _) = project(&home, "late", "lead", Host::Codex)?;
     stage(&dir, OLD, Some(NEW))?;

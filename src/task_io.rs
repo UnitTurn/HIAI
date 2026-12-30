@@ -7,11 +7,15 @@ use std::path::Path;
 use uuid::Uuid;
 
 mod command;
+mod coord;
+mod coord_command;
 mod notices;
 #[cfg(test)]
 mod tests;
 mod worker;
 pub(crate) use command::{TaskCommand, parse as parse_request};
+pub(crate) use coord::{coordinate, enqueue_coord};
+pub(crate) use coord_command::{CoordCommand, MemoryCommand};
 pub(crate) use notices::{admit, current_message, is_notice, receipt};
 pub(crate) use worker::Signals;
 
@@ -22,7 +26,14 @@ pub(crate) fn execute(root: &Path, actor: Option<Peer>, request: Value) -> Resul
         .registered_id(&root)
         .context("任务仅供已登记的本机项目使用")?;
     let write = !matches!(request["op"].as_str(), Some("list" | "mine" | "show"));
-    let result = crate::tasks::run(&root, actor, request)?;
+    let transfer = matches!(request["op"].as_str(), Some("accept" | "takeover"));
+    let mut result = crate::tasks::run(&root, actor, request)?;
+    if transfer
+        && let Some(id) = result["task"]["id"].as_str()
+        && Uuid::parse_str(id).is_ok_and(|v| !v.is_nil() && v.to_string() == id)
+    {
+        result["context_command"] = json!(format!("task context {id}"));
+    }
     Ok(after_commit(&root, &grant, write, result))
 }
 
@@ -179,8 +190,8 @@ pub(crate) fn enqueue(
             message_id TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, created INTEGER NOT NULL,
             PRIMARY KEY(grant_id,task_id,version,dest)
         ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS hiai_native_pending ON hiai_task_notices(created,message_id)
-        WHERE phase IN ('pending','discuss_pending');",
+        CREATE INDEX IF NOT EXISTS hiai_action_pending ON hiai_task_notices(created,message_id)
+        WHERE phase IN ('pending','discuss_pending','coord_pending');",
     )?;
     conn.execute(
         "INSERT INTO hiai_task_notices(grant_id,task_id,version,role,dest,binding,message_id,phase,created)

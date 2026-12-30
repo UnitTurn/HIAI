@@ -41,6 +41,8 @@ For role tasks run `cargo test --locked --bin hiai task` and `cargo test --locke
 
 For discussions and capability matching, run `cargo test --locked --test capabilities --test capability_cli --test discuss_cli --test task_web`. Use the collaboration browser scenario above to check the matching preview, invitations, read positions and archived discussions.
 
+For shared memory and reporting, exercise the same role before and after a binding change. Include a revoked record, a multibyte character at the context limit, a repeated write key and a disconnected event reader. With a three-level task tree, check both the direct reviewer's view and the summary the next level can read. Count notifications separately from stored progress. Use disposable mailboxes and synthetic recipients.
+
 When bumping the package version, include the matching fixed release note in `src/daemon/release_notices.rs` and update the command examples in its tests. Run `cargo test --locked --bin hiai daemon::release_notices::tests::` and confirm that the current-version check actually ran. A missing note, a failed check or a filter matching zero tests blocks publication. See [release notes and delivery checks](docs/release-notices.md). Use a disposable installation for upgrade tests.
 
 For desktop metering, `cargo test --locked --test usage --test usage_coverage --test workload` exercises synthetic usage records, multi-root checks and both time windows. The coverage tests create hard links inside disposable test directories. Run them on a filesystem that permits this operation. A setup permission error leaves the link checks unverified. Never use a real conversation or account directory as a fixture.

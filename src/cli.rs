@@ -165,6 +165,16 @@ pub enum Action {
         #[command(subcommand)]
         command: crate::task_io::TaskCommand,
     },
+    /// 按项目、角色或任务查阅和维护显式共享记忆。
+    Memory {
+        #[command(subcommand)]
+        command: crate::task_io::MemoryCommand,
+    },
+    /// 分层汇报、答复及按游标等待本项目的可见事件。
+    Coord {
+        #[command(subcommand)]
+        command: crate::task_io::CoordCommand,
+    },
     /// 查看、声明能力卡，按技能与可用容量预览选人。
     Capability {
         #[command(subcommand)]
@@ -666,7 +676,11 @@ fn role_gate(db: &Store, target: &str) -> Result<Option<std::fs::File>> {
 // (not a display title) under the team gate and again at insertion.
 fn mixed_action(cmd: &Action) -> bool {
     match cmd {
-        Action::Task { .. } | Action::Capability { .. } | Action::Discuss { .. } => true,
+        Action::Task { .. }
+        | Action::Memory { .. }
+        | Action::Coord { .. }
+        | Action::Capability { .. }
+        | Action::Discuss { .. } => true,
         Action::Read { .. } | Action::Inbox { all: false, .. } | Action::Reply { .. } => true,
         Action::Send { to, .. } | Action::Ask { to, .. } => {
             to.strip_prefix('@').is_some_and(|role| {
@@ -913,11 +927,17 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
     }
     if matches!(
         cli.cmd,
-        Action::Task { .. } | Action::Discuss { .. } | Action::Capability { .. }
+        Action::Task { .. }
+            | Action::Memory { .. }
+            | Action::Coord { .. }
+            | Action::Discuss { .. }
+            | Action::Capability { .. }
     ) {
         let identity = task_identity(&cli, &root, verify)?;
         let request = match &cli.cmd {
             Action::Task { command } => command.request(stdin)?,
+            Action::Memory { command } => command.request(stdin)?,
+            Action::Coord { command } => command.request(stdin)?,
             Action::Discuss { command } => command.request(stdin)?,
             Action::Capability { command } => command.request(stdin)?,
             _ => unreachable!(),
@@ -926,7 +946,23 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
             task_identity(&cli, &root, verify)? == identity,
             "任务身份、项目或角色已发生变化，请重新查看"
         );
-        return match cli.cmd {
+        return match &cli.cmd {
+            Action::Memory { .. }
+            | Action::Coord { .. }
+            | Action::Task {
+                command: crate::task_io::TaskCommand::Context { .. },
+            } => {
+                let waiting =
+                    request["op"] == "events" && request["wait"].as_u64().is_some_and(|n| n > 0);
+                let result = crate::task_io::coordinate(&root, identity.0, request)?;
+                if waiting {
+                    ensure!(
+                        task_identity(&cli, &root, verify)? == identity,
+                        "等待期间身份或登记已变化，请重新连接"
+                    );
+                }
+                Ok(result)
+            }
             Action::Task { .. } => crate::task_io::execute(&root, identity.0, request),
             Action::Discuss { .. } => crate::discuss::run(&root, identity.0, request),
             Action::Capability { .. } => crate::capabilities::run(&root, identity.0, request),
@@ -1239,6 +1275,41 @@ mod tests {
         let created = run_checked(command(agy)?, crate::agy_origin::test_parent)?;
         assert_eq!(created["actor"], "owner");
         assert_eq!(created["task"]["owner"], "left");
+        let coord = |peer: Peer, args: &[&str]| {
+            Cli::try_parse_from(
+                [
+                    "hiai",
+                    "--project",
+                    root.to_str().unwrap(),
+                    "--as",
+                    &peer.to_string(),
+                ]
+                .into_iter()
+                .chain(args.iter().copied()),
+            )
+        };
+        let note = json!({"op":"remember","scope":"role","role":"@owner",
+            "key":"self-note","title":"fixture","text":"fixture","source":"fixture"})
+        .to_string();
+        let write = ["memory", "apply", &note];
+        assert!(run_checked(coord(agy, &write)?, || false).is_err());
+        assert!(run_checked(coord(codex, &write)?, crate::agy_origin::test_parent).is_err());
+        let saved = run_checked(coord(agy, &write)?, crate::agy_origin::test_parent)?;
+        assert_eq!(saved["memory"]["author"], "owner");
+        assert_eq!(saved["duplicate"], false);
+        let events = run_checked(
+            coord(agy, &["coord", "events"])?,
+            crate::agy_origin::test_parent,
+        )?;
+        assert_eq!(events["actor"], "owner");
+        let context = run_checked(
+            coord(
+                agy,
+                &["task", "context", created["task"]["id"].as_str().unwrap()],
+            )?,
+            crate::agy_origin::test_parent,
+        )?;
+        assert_eq!(context["actor"], "owner");
         assert_eq!(stamp()?, original);
         // A live synthetic receiver consumes the opposite direction locally.
         // Never discover an AGY hub or submit anything to a real host.
@@ -1279,6 +1350,7 @@ mod tests {
             [agy.to_string()],
         )?;
         assert!(run_checked(command(agy)?, crate::agy_origin::test_parent).is_err());
+        assert!(run_checked(coord(agy, &write)?, crate::agy_origin::test_parent).is_err());
         assert_eq!(stamp()?, 0);
         Ok(())
     }

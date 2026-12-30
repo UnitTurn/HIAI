@@ -1,5 +1,6 @@
 //! Atomic task operations for one enrolled project. The caller establishes
 //! the process identity. We resolve its published seat inside the transaction.
+pub(crate) mod coord;
 mod flow;
 mod input;
 pub(crate) mod roster;

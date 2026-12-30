@@ -45,6 +45,9 @@ fn label([a, b, c]: Version) -> String {
 // the previous release's features under a new version number.
 fn body(v: Version) -> Option<&'static str> {
     match v {
+        [0, 9, 2] => Some(
+            "HIAI 0.9.2 · 新增共享记忆、分层任务上下文与汇报、事件驱动协调。hiai memory list 查看可见记录，hiai task context <ID> 按需查看任务材料，hiai coord reports --pending 查看待决事项，hiai coord events 读取可见事件。进度和汇总默认静默，明确阻塞、决策与答复只提示直接责任人。这是本项目的静默版本说明，仅存入静默收件箱，不唤醒会话，无需回复。",
+        ),
         [0, 9, 1] => Some(
             "HIAI 0.9.1 · 新增临时讨论组、能力卡与按技能选人。hiai discuss list 查看本人讨论，hiai capability list 查看能力与容量，hiai capability pick --skill 技能名 预览人选。创建、委派或拆分任务可使用 auto 与 skills。讨论中的普通发言保持静默，只有明确征询才提示指定成员。这是本项目的静默版本说明，仅存入静默收件箱，不唤醒会话，无需回复。",
         ),

@@ -93,7 +93,7 @@ impl<'a> Flow<'a> {
 
     // This is both the display policy and the mandatory precondition for a
     // mutation. Target- and payload-specific guards run again on the input.
-    fn allowed(&self, i: usize) -> Vec<&'static str> {
+    pub(super) fn allowed(&self, i: usize) -> Vec<&'static str> {
         let t = &self.items[i];
         let mut ops = Vec::new();
         if t.state.closed() {

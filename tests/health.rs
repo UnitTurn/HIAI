@@ -172,8 +172,17 @@ impl Lab {
         let _event = run();
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap();
+            if let Err(err) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                let end = self.state();
+                panic!(
+                    "health event {err:?}: previous_scan={} advanced={} pending={} blocked={} projects={}",
+                    prior["last"].is_object(),
+                    end["last"]["checked_ms"] != prior["last"]["checked_ms"],
+                    end["pending"].is_object(),
+                    end["blocked"],
+                    end["last"]["projects"],
+                );
+            }
             let s = self.state();
             if s["last"]["checked_ms"] != prior["last"]["checked_ms"]
                 && (s["pending"].is_null() || s["blocked"] == true)
@@ -315,11 +324,28 @@ fn rebind_and_revocation_cannot_redirect_alerts_or_grant_monitoring() {
     );
     lab.seed("delivery_unknown", 8);
     let s = lab.tick(true);
-    assert!(s["pending"].is_object());
+    assert_eq!(s["last"]["projects"], 2);
+    assert!(s["pending"]["id"].is_string());
+    assert!(s["receipt"].is_null());
     assert_eq!(lab.global(&["health", "status"])["binding_valid"], false);
     assert!(lab.alerts().is_empty());
-    lab.call(&lab.project, &["detach"]);
-    lab.tick(true);
+    assert_eq!(lab.call(&lab.project, &["detach"])["revoked"], true);
+    let revoked = lab.tick(true);
+    assert_eq!(revoked["last"]["projects"], 1);
+    assert_eq!(revoked["last"]["teams"], 0);
+    assert_eq!(revoked["target"], s["target"]);
+    assert_eq!(revoked["pending"]["id"], s["pending"]["id"]);
+    assert!(revoked["receipt"].is_null());
+    assert!(
+        revoked["last"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| {
+                issue["code"] == "delivery" && issue["project"] != s["target"]["project"]
+            })
+    );
+    assert_eq!(lab.global(&["health", "status"])["binding_valid"], false);
     assert!(lab.alerts().is_empty());
 }
 

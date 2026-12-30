@@ -100,7 +100,7 @@ impl Origin {
             .unwrap_or_else(|e| panic!("fixture {method} {path}: {e}"));
         let (head, raw) = wire.split_once("\r\n\r\n").unwrap();
         let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-        if status == 200 && path.starts_with("/api/tasks") {
+        if status == 200 && (path.starts_with("/api/tasks") || path.starts_with("/api/coord")) {
             assert!(
                 head.to_ascii_lowercase()
                     .contains("cache-control: no-store")
@@ -120,7 +120,29 @@ impl Origin {
 impl Lab {
     fn start() -> Self {
         let base = std::env::var_os("HIAI_WEB_TEST_DIR")
-            .unwrap_or_else(|| env!("CARGO_TARGET_TMPDIR").into());
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        assert!(base.is_absolute());
+        for ancestor in base.ancestors() {
+            let meta = fs::symlink_metadata(ancestor).unwrap();
+            assert!(!meta.is_symlink(), "unsafe temporary root");
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                assert_eq!(
+                    meta.file_attributes()
+                        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+                    0
+                );
+            }
+            for marker in [".git", ".hiai", "team.toml"] {
+                assert!(
+                    fs::symlink_metadata(ancestor.join(marker))
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                    "test user cannot be inside a project"
+                );
+            }
+        }
         let home = tempfile::tempdir_in(base).unwrap();
         // Own a synthetic worker lease in the disposable profile. HTTP
         // commits enqueue notices; no host dispatch or retry worker runs.
@@ -159,6 +181,9 @@ impl Lab {
         }
     }
     fn team(&self, name: &str) -> String {
+        self.team_seat(name).0
+    }
+    fn team_seat(&self, name: &str) -> (String, Uuid) {
         let parent = self.home.path();
         let id = self.ui.ok(
             "/api/project",
@@ -170,8 +195,12 @@ impl Lab {
             .to_owned();
         let root = parent.join(name);
         fs::write(root.join("team.toml"),"version=1\n[team]\nname='Demo'\n[[members]]\nrole='lead'\nharness='codex'\nmode='existing'\ninstructions='Synthetic'\n[[members]]\nrole='dev'\nharness='codex'\nmode='existing'\ninstructions='Synthetic'\nskills=['File Skill']\ncapacity=6\n").unwrap();
+        let mut assigned = Uuid::nil();
         for role in ["lead", "dev"] {
             let uid = Uuid::new_v4();
+            if role == "dev" {
+                assigned = uid
+            }
             let mut proc = cli(parent)
                 .arg("--project")
                 .arg(&root)
@@ -208,10 +237,190 @@ impl Lab {
                 .unwrap()
                 .success()
         );
-        id
+        (id, assigned)
     }
 }
 const TASKS: &str = "/api/tasks";
+const COORD: &str = "/api/coord";
+
+#[test]
+fn coord_web_enforces_read_and_write_boundaries() {
+    let lab = Lab::start();
+    let ui = &lab.ui;
+    let board = Origin::from(
+        ui.ok("/api/board-link", "", Value::Null)["url"]
+            .as_str()
+            .unwrap(),
+    );
+    let read = "/api/coord?op=events";
+    for path in ["/coord.js", "/coord.css"] {
+        assert_eq!(board.api(path, "", Value::Null).0, 404);
+        assert_eq!(ui.api(path, "", Value::Null).0, 200);
+    }
+    for (path, body) in [(read, Value::Null), (COORD, json!({"op":"answer"}))] {
+        assert_eq!(ui.request(path, "", body.clone(), "", true).0, 403);
+        assert_eq!(
+            ui.request(path, "", body.clone(), &board.access, true).0,
+            403
+        );
+        let expected = if body.is_null() { 404 } else { 403 };
+        assert_eq!(board.api(path, "", body).0, expected);
+    }
+    assert_eq!(ui.request(COORD, "", json!({}), &ui.access, false).0, 403);
+    assert_eq!(ui.api(read, "", Value::Null).0, 400);
+    let (a, dev) = lab.team_seat("coord-main");
+    let b = lab.team("coord-other");
+    let remember = json!({"op":"remember","scope":"project","key":"store","title":"项目参考","text":"样本🔖","source":"test"});
+    for key in ["actor", "role_id", "project_id", "address", "as", "allowed"] {
+        let mut bogus = remember.clone();
+        bogus[key] = json!("dev");
+        assert_eq!(ui.api(COORD, &a, bogus).0, 400)
+    }
+    for q in [
+        "op=report",
+        "op=events&wait=3",
+        "op=events&op=context",
+        "op=memories&actor=dev",
+    ] {
+        assert_eq!(ui.api(&format!("{COORD}?{q}"), &a, Value::Null).0, 400)
+    }
+    let item = ui.ok(COORD, &a, remember.clone());
+    assert_eq!(item["actor"], "operator");
+    assert_eq!(item["project_id"], a);
+    assert_eq!(ui.ok(COORD, &a, remember)["duplicate"], true);
+    let id = item["memory"]["id"].as_str().unwrap();
+    let chain = format!("{COORD}?op=history&id={id}");
+    assert!(ui.api(&chain, &b, Value::Null).0 >= 400);
+    let found = ui.ok(
+        "/api/coord?op=memories&query=%E6%A0%B7%E6%9C%AC&limit=1",
+        &a,
+        Value::Null,
+    );
+    assert_eq!(found["memories"][0]["id"], id);
+    let revise = json!({"op":"revise","id":id,"version":1,"title":"updated","source":"test","text":"updated sample","key":"replace"});
+    ui.ok(COORD, &a, revise.clone());
+    let mut old = revise;
+    old["key"] = json!("outdated");
+    assert_eq!(ui.api(COORD, &a, old).0, 409);
+    assert_eq!(
+        ui.ok(&chain, &a, Value::Null)["memories"][0]["state"],
+        "superseded"
+    );
+    ui.ok(
+        COORD,
+        &a,
+        json!({"op":"revoke","id":id,"version":2,"reason":"outdated","key":"revoke"}),
+    );
+    let revoked = ui.ok(&chain, &a, Value::Null);
+    for m in revoked["memories"].as_array().unwrap() {
+        assert_eq!(m["state"], "revoked");
+        assert!(m["text"].is_null() && m["source"].is_null() && m["title"].is_null());
+    }
+    let created = ui.ok(
+        TASKS,
+        &a,
+        json!({"op":"create","to":"@dev","title":"合成任务","criteria":"合成依据","key":"assign"}),
+    );
+    let task = created["task"]["id"].as_str().unwrap();
+    let index = ui.ok("/api/tasks?view=coord", &a, Value::Null);
+    assert_eq!(index["tasks"][0]["id"], task);
+    for hidden in ["criteria", "context", "result", "evidence", "handoff"] {
+        assert!(index["tasks"][0].get(hidden).is_none());
+    }
+    // This peer exists only in the temporary fixture, never in the real host.
+    let apply = |domain: &str, body: Value| {
+        let mut child = cli(lab.home.path())
+            .arg("--project")
+            .arg(lab.home.path().join("coord-main"))
+            .env("CODEX_THREAD_ID", dev.to_string())
+            .args([domain, "apply", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.to_string().as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success());
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let start = apply(
+        "task",
+        json!({"op":"start","id":task,"version":created["task"]["version"],"key":"start"}),
+    );
+    let version = &start["task"]["version"];
+    let report = json!({"op":"report","kind":"decision","task_id":task,"summary":"选定验收范围","version":version,"key":"decision"});
+    assert_eq!(ui.api(COORD, &a, report.clone()).0, 400);
+    assert_eq!(
+        ui.api(
+            COORD,
+            &a,
+            json!({"op":"rollup","key":"forbidden","task_id":task,"version":version})
+        )
+        .0,
+        400
+    );
+    apply("coord", report);
+    let pending = "/api/coord?op=reports&pending=true";
+    let queue = ui.ok(pending, &a, Value::Null);
+    let entry = &queue["reports"][0];
+    assert_eq!(entry["to"], "operator");
+    assert_eq!(entry["allowed"], json!(["answer"]));
+    assert_eq!(ui.ok(pending, &b, Value::Null)["reports"], json!([]));
+    let tiny = ui.ok(
+        &format!("{COORD}?op=context&task_id={task}&budget=1"),
+        &a,
+        Value::Null,
+    );
+    assert_eq!(tiny["used"], 1);
+    assert_eq!(
+        tiny["sections"][0]["text"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count(),
+        1
+    );
+    assert!(tiny["partial"] == true);
+    let answer = json!({"op":"answer","id":entry["id"],"version":entry["version"],"answer":"保留样本","key":"resolve"});
+    assert!(ui.api(COORD, &b, answer.clone()).0 >= 400);
+    let posted = ui.ok(COORD, &a, answer.clone());
+    assert_eq!(posted["report"]["state"], "answered");
+    assert_eq!(ui.ok(COORD, &a, answer)["duplicate"], true);
+    assert_eq!(ui.ok(pending, &a, Value::Null)["reports"], json!([]));
+    let detail = ui.ok(
+        &format!("{COORD}?op=reports&task_id={task}"),
+        &a,
+        Value::Null,
+    );
+    assert_eq!(detail["task"]["version"], *version);
+    let first = ui.ok("/api/coord?op=events&limit=1", &a, Value::Null);
+    let cursor = first["next_after"].as_u64().unwrap();
+    let next = ui.ok(
+        &format!("{COORD}?op=events&after={cursor}"),
+        &a,
+        Value::Null,
+    );
+    assert!(next["events"][0]["seq"].as_u64().unwrap() > cursor);
+    for response in [&next, &posted, &detail, &tiny] {
+        let raw = response.to_string();
+        for field in [
+            "codex:",
+            "binding_token",
+            "address",
+            "notice_ids",
+            "grant_id",
+        ] {
+            assert!(!raw.contains(field))
+        }
+    }
+    ui.ok("/api/project", "", json!({"op":"detach","id":a}));
+    assert!(ui.api(read, &a, Value::Null).0 >= 400)
+}
 
 #[test]
 fn tasks_are_operator_only_and_never_on_the_anonymous_origin() {

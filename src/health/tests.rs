@@ -56,7 +56,7 @@ fn interval_restarts_and_incident_lifecycle() -> Result<()> {
         .enumerate()
     {
         let at = HOUR * (5 + i as i64);
-        apply(&mut state, sample(at, n), false, |_| Ok(()), accept)?;
+        apply(&mut state, sample(at, n), false, Ok(()), |_| Ok(()), accept)?;
         assert_eq!(calls.get(), expected);
         state = serde_json::from_slice(&serde_json::to_vec(&state)?)?;
         assert_eq!(due(&state, at), HOUR);
@@ -75,6 +75,7 @@ fn failed_acknowledgement_keeps_one_ticket_and_never_falls_back() -> Result<()> 
         &mut s,
         sample(HOUR, 1),
         false,
+        Ok(()),
         |v| {
             saved = serde_json::to_vec(v)?;
             Ok(())
@@ -91,6 +92,7 @@ fn failed_acknowledgement_keeps_one_ticket_and_never_falls_back() -> Result<()> 
         &mut recovered,
         sample(2 * HOUR, 1),
         false,
+        Ok(()),
         |_| Ok(()),
         |t, p, at| {
             assert_eq!(p.id, token);
@@ -107,6 +109,7 @@ fn failed_acknowledgement_keeps_one_ticket_and_never_falls_back() -> Result<()> 
         &mut recovered,
         sample(3 * HOUR, 1),
         false,
+        Ok(()),
         |_| Ok(()),
         |_, _, _| panic!("unknown must not replay"),
     )?;
@@ -114,10 +117,40 @@ fn failed_acknowledgement_keeps_one_ticket_and_never_falls_back() -> Result<()> 
         &mut s,
         sample(4 * HOUR, 0),
         false,
+        Ok(()),
         |_| Ok(()),
         |_, _, _| panic!("recovered incident"),
     )?;
     assert!(s.pending.is_none());
+    Ok(())
+}
+
+#[test]
+fn unverified_ticket_publishes_only_the_blocked_outcome() -> Result<()> {
+    let mut state = initial();
+    state.last = Some(sample(HOUR, 1));
+    let id = Uuid::new_v4().to_string();
+    state.pending = Some(Pending {
+        id: id.clone(),
+        issues: sample(HOUR, 1).issues,
+    });
+    state.blocked = true;
+    let mut writes = 0;
+    apply(
+        &mut state,
+        sample(2 * HOUR, 1),
+        false,
+        Err(anyhow::anyhow!("revoked target")),
+        |saved| {
+            writes += 1;
+            assert!(saved.blocked && saved.receipt.is_none());
+            assert_eq!(saved.pending.as_ref().unwrap().id, id);
+            assert_eq!(saved.last.as_ref().unwrap().checked_ms, 2 * HOUR);
+            Ok(())
+        },
+        |_, _, _| panic!("unverified ticket cannot be dispatched"),
+    )?;
+    assert_eq!(writes, 1);
     Ok(())
 }
 
@@ -129,6 +162,7 @@ fn a_failed_ticket_write_cannot_start_delivery() {
             &mut s,
             sample(HOUR, 1),
             false,
+            Ok(()),
             |_| anyhow::bail!("write failed"),
             |_, _, _| panic!("uncommitted ticket")
         )
@@ -302,6 +336,7 @@ fn legacy_snapshot_event_restart_and_hourly_tick_share_one_baseline() -> Result<
             &mut s,
             live_sample(at, count, seq),
             true,
+            Ok(()),
             |_| Ok(()),
             accept,
         )?;
@@ -319,6 +354,7 @@ fn legacy_snapshot_event_restart_and_hourly_tick_share_one_baseline() -> Result<
         &mut s,
         live_sample(2 * HOUR, 1, 12),
         false,
+        Ok(()),
         |_| Ok(()),
         accept,
     )?;
@@ -335,6 +371,7 @@ fn traffic_cannot_replay_a_blocked_service_ticket_or_hide_a_recovery() -> Result
         &mut s,
         outage,
         false,
+        Ok(()),
         |_| Ok(()),
         |_, _, _| anyhow::bail!("unavailable"),
     )?;
@@ -344,6 +381,7 @@ fn traffic_cannot_replay_a_blocked_service_ticket_or_hide_a_recovery() -> Result
             &mut s,
             live_sample(HOUR + 1000, n, 7),
             true,
+            Ok(()),
             |_| Ok(()),
             |_, _, _| panic!("revalidate services hourly"),
         )?;
@@ -354,6 +392,7 @@ fn traffic_cannot_replay_a_blocked_service_ticket_or_hide_a_recovery() -> Result
         &mut s,
         live_sample(2 * HOUR, 0, 7),
         false,
+        Ok(()),
         |_| Ok(()),
         |_, _, _| panic!("service recovered"),
     )?;
@@ -370,6 +409,7 @@ fn interrupted_event_reuses_the_saved_key_and_confirmation_respects_the_hour() -
         &mut s,
         live_sample(HOUR + 100, 1, 7),
         true,
+        Ok(()),
         |v| {
             if v.pending.is_some() && !v.blocked {
                 interrupted = serde_json::to_vec(v)?;
@@ -385,6 +425,7 @@ fn interrupted_event_reuses_the_saved_key_and_confirmation_respects_the_hour() -
         &mut restart,
         live_sample(HOUR + 200, 1, 7),
         true,
+        Ok(()),
         |_| Ok(()),
         |_, p, at| {
             assert_eq!(p.id, key);
@@ -403,6 +444,7 @@ fn interrupted_event_reuses_the_saved_key_and_confirmation_respects_the_hour() -
         &mut restart,
         waiting,
         true,
+        Ok(()),
         |_| Ok(()),
         |_, _, _| panic!("same incident"),
     )?;

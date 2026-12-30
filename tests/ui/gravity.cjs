@@ -1,5 +1,5 @@
 'use strict';
-// node tests/ui/gravity.cjs [--shots] [--case=collab|tasks|workload|usage|daemon|focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|kinds|stats|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
+// node tests/ui/gravity.cjs [--shots] [--case=coord|collab|tasks|workload|usage|daemon|focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|kinds|stats|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
 // Real HTML, CSS, JS and SSE. Only the API is a deterministic in-memory fixture.
 // No HIAI process, user profile, persistent browser, credentials or model required.
 const assert = require('node:assert/strict');
@@ -70,9 +70,13 @@ function fixture(scenario) {
     snap.team.members.find(m=>m.role==='dev').declaration={skills:['File Skill','导出预览'],capacity:6};
     snap.config=snap.config.replace('role = "dev"','role = "dev"\nskills = ["File Skill","导出预览"]\ncapacity = 6')
   }
-  if(scenario==='tasks'||scenario==='collab'){
+  if(scenario==='tasks'||scenario==='collab'||scenario==='coord'){
     states.get(a).desk=taskFixture(a);
     states.get(b).desk=taskFixture(b,true)
+  }
+  if(scenario==='coord'){
+    const coordFixture=require('./coord-fixture.cjs');
+    for(const id of [a,b])states.get(id).coord=coordFixture(id,states.get(id).desk)
   }
   if(scenario==='workload'){
     for(const [id,name] of [['limited','春山'],['broken','远航'],['local','未登记样本']])insert(id,name,'ready',fixtureMembers);
@@ -187,8 +191,8 @@ function fixture(scenario) {
       return json({id})
     }
     if(!s || s.snap.team.state==='unavailable')return json({error:'测试项目不可访问'},400);
-    if(route==='/api/tasks'||route==='/api/discuss'||route==='/api/capabilities'){
-      const api=route==='/api/tasks'?s.desk:s.collab;assert.ok(api);
+    if(route==='/api/tasks'||route==='/api/discuss'||route==='/api/capabilities'||route==='/api/coord'){
+      const api=route==='/api/coord'?s.coord:route==='/api/tasks'?s.desk:s.collab;assert.ok(api);
       const output=api.handle(req.method,url,payload,s.collab);
       if(deferred?.id===project&&deferred.route===route){const wait=deferred.waiting;deferred=null;await wait}
       return json(output)
@@ -1165,6 +1169,7 @@ async function checkWorkload(page,f){
 }
 
 const cases={
+  async coord(page,f){await require('./coord-scenario.cjs')(page,f,{a,b,c,nav,byId,click,visible,hidden,frames,openSpace,shots,shotDir})},
   async collab(page,f){await require('./collab-scenario.cjs')(page,f,{a,b,c,nav,byId,click,visible,hidden,frames,openSpace,shots,shotDir})},
   async tasks(page,f){await require('./task-scenario.cjs')(page,f,{a,b,c,nav,byId,click,visible,hidden,frames,openSpace,shots,shotDir})},
   async workload(page,f){await checkWorkload(page,f)},
@@ -1429,6 +1434,15 @@ async function run(browser,key){
     'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe','/usr/bin/chromium','/usr/bin/google-chrome'].filter(Boolean).find(x=>fs.existsSync(x));
   assert.ok(exe,'Provide an existing Chromium binary via HIAI_QA_CHROME');
   const parent=fs.realpathSync(os.tmpdir());
+  if(selected.includes('coord')){
+    let dir=path.resolve(os.tmpdir());
+    for(;;){
+      assert.ok(!fs.lstatSync(dir).isSymbolicLink(),'unexpected link in the test root');
+      assert.ok(!['.hiai','.git','team.toml'].some(f=>fs.existsSync(path.join(dir,f))),'temporary user must be outside all projects');
+      if(path.dirname(dir)===dir)break;
+      dir=path.dirname(dir)
+    }
+  }
   const home=fs.mkdtempSync(path.join(parent,'hiai-gravity-test-'));
   const env={HOME:home,USERPROFILE:home,APPDATA:path.join(home,'AppData','Roaming'),LOCALAPPDATA:path.join(home,'AppData','Local'),TMP:home,TEMP:home,TMPDIR:home};
   for(const dir of [env.APPDATA,env.LOCALAPPDATA])fs.mkdirSync(dir,{recursive:true});

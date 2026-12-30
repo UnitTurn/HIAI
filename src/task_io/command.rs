@@ -51,6 +51,14 @@ pub(crate) enum TaskCommand {
     Mine,
     /// 查看任务、相关任务树、历史与可执行操作。
     Show { id: Uuid },
+    /// 按字符预算获取当前任务的分层上下文，after 使用上次返回的增量序号。
+    Context {
+        id: Uuid,
+        #[arg(long,value_parser=clap::value_parser!(u64).range(1..=8000))]
+        budget: Option<u64>,
+        #[arg(long)]
+        after: Option<u64>,
+    },
     /// 执行单个 JSON 对象，用 - 从标准输入读取。
     Apply { request: String },
     /// 创建顶层任务，指定 @角色名、标题和验收标准。
@@ -220,6 +228,16 @@ impl TaskCommand {
             List => json!({"op":"list"}),
             Mine => json!({"op":"mine"}),
             Show { id } => json!({"op":"show","id":id}),
+            Context { id, budget, after } => {
+                let mut request = json!({"op":"context","task_id":id});
+                if let Some(n) = budget {
+                    request["budget"] = json!(n)
+                }
+                if let Some(n) = after {
+                    request["after"] = json!(n)
+                }
+                request
+            }
             Apply { request } => parse(request, stdin)?,
             Create { assignment, key } => assignment.add(json!({"op":"create","key":key})),
             Delegate {
