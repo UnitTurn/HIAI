@@ -8,7 +8,7 @@ use crate::{
     intent, native_roles,
     projects::Library,
     store::{Store, now},
-    tasks, team, transport,
+    tasks, team,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -92,7 +92,7 @@ pub(crate) fn admit_batch(db: &Store, ids: &[String], dest: Peer) -> Result<std:
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Channel {
+pub(super) enum Channel {
     Task,
     Discussion,
     Coordination,
@@ -402,7 +402,7 @@ fn send_one(db: &mut Store, n: &Notice, grant: &str) -> Result<()> {
     }
     // Bypass managed delivery entirely. Transport has the original hook,
     // active-turn, native wake and NotSent-only recovery rules.
-    let (route, _) = transport::dispatch_task(db, &message)?;
+    let (route, _) = crate::delivery::native(db, &message, false, crate::delivery::Origin::Notice)?;
     if matches!(route, "push_failed" | "wake_deferred") && !n.current(db)? {
         return n.settle(db, "stale");
     }
@@ -507,20 +507,7 @@ pub(super) fn summary(root: &Path, grant: &str, ids: &[String]) -> Result<Vec<Va
         let route: Option<String> = db.conn.query_row(
             "SELECT CASE WHEN read_at IS NOT NULL THEN 'read' ELSE route END FROM messages WHERE id=? AND dest=?",
             params![id,n.to.to_string()],|r|r.get(0)).optional()?;
-        let status = match (n.phase.as_str(), route.as_deref()) {
-            ("stale", _) => "stale",
-            (
-                _,
-                Some(
-                    s @ ("read" | "delivery_unknown" | "retry_pending" | "push_failed"
-                    | "stored_offline" | "hook_pending" | "hook_signal" | "hook_notice"
-                    | "peer_signal" | "codex_queued" | "codex_steered" | "agentapi_accepted"
-                    | "wake_pending" | "wake_queued" | "wake_deferred" | "wake_attention"
-                    | "codex_resumed"),
-                ),
-            ) => s,
-            _ => "pending",
-        };
+        let status = crate::delivery::status::notification(n.phase == "stale", route.as_deref());
         items.push(json!({"task_id":n.task,"version":n.version,"role":n.role,"status":status}));
     }
     Ok(items)

@@ -7,10 +7,11 @@ mod scan;
 mod tests;
 
 use crate::{
-    cli::{self, Text},
+    delivery::status,
     global::Profile,
     identity::{Host, Peer},
     intent::Kind,
+    mailbox::{self, Text},
     native_roles,
     projects::Library,
     store::{Store, now},
@@ -162,11 +163,16 @@ fn describe(state: Option<&State>, daemon: bool) -> Value {
     if let Some(obj) = last.as_object_mut() {
         obj.remove("live");
     }
+    let receipt = s.receipt.as_ref().map(|r| {
+        json!({
+            "at_ms":r.at_ms,"message_id":r.message_id,"route":status::code(&r.route)
+        })
+    });
     json!({"enabled":true,"runner":runner,"realtime":realtime,"interval_minutes":60,
        "recipient":format!("@{}",s.target.role),"board_port":s.board_port,
        "monitoring_from_ms":s.from_ms,
        "last":last,"next_due_ms":s.last.as_ref().map(|scan|scan.checked_ms.saturating_add(HOUR)),
-       "last_alert":s.receipt,"recipient_unavailable":s.blocked,
+       "last_alert":receipt,"recipient_unavailable":s.blocked,
        "pending_alert":s.pending.is_some()})
 }
 
@@ -190,9 +196,7 @@ pub(crate) fn command(c: Option<Command>, project: Option<&Path>) -> Result<Valu
                     && let Ok(Some((read, route))) = alert_status(&db, &s.target, receipt)
                 {
                     view["last_alert_read"] = json!(read);
-                    if valid_route(&route) {
-                        view["last_alert"]["route"] = json!(route);
-                    }
+                    view["last_alert"]["route"] = json!(status::code(&route));
                 }
             }
             Ok(view)
@@ -288,12 +292,6 @@ fn target_store(profile: &Profile, target: &Target) -> Result<Store> {
     Store::inspect(&root)
 }
 
-fn valid_route(route: &str) -> bool {
-    !route.is_empty()
-        && route.len() <= 48
-        && route.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
-}
-
 fn alert_status(db: &Store, target: &Target, receipt: &Receipt) -> Result<Option<(bool, String)>> {
     let op = team::operator_id(db)?.context("缺少操作员")?;
     Ok(db
@@ -334,9 +332,11 @@ fn reconcile(profile: &Profile, state: &mut State) -> Result<()> {
             },
         )
         .optional()?;
-    if let Some(receipt) = prior {
+    if let Some(mut receipt) = prior {
         Uuid::parse_str(&receipt.message_id)?;
-        ensure!(valid_route(&receipt.route), "告警状态异常");
+        // The immutable ticket already exists. A foreign route is not
+        // permission to replay it or to display the raw mailbox value.
+        receipt.route = status::code(&receipt.route).to_owned();
         state.receipt = Some(receipt);
         state.pending = None;
         state.blocked = false;
@@ -359,7 +359,7 @@ fn deliver(profile: &Profile, target: &Target, notice: &Pending, at: i64) -> Res
     // One local operator channel, no impersonation of a native team member.
     // The immutable ticket lets the mailbox handle a crash after insertion.
     let key = ticket(&notice.id)?;
-    let r = cli::send(
+    let r = mailbox::send(
         &mut db,
         from,
         recipient,

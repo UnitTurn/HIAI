@@ -89,29 +89,7 @@ pub(crate) fn coordinate(root: &Path, actor: Option<Peer>, mut request: Value) -
             }
         }
         let (items, failed) = deliver(&root, &grant, &ids);
-        if items.iter().any(|n| n["status"] == "delivery_unknown") {
-            result["notification_warning"] = json!(
-                "协作变更已提交，通知送达未确认，不会自动重投。接收方可用 hiai coord reports <任务ID> 或 hiai task context <任务ID> 核对。"
-            );
-        } else if incomplete
-            || failed
-            || items.iter().any(|n| {
-                matches!(
-                    n["status"].as_str(),
-                    Some("push_failed" | "wake_attention" | "wake_deferred" | "stored_offline")
-                )
-            })
-        {
-            result["notification_warning"] = json!(
-                "协作变更已提交，部分通知暂不可用。请检查新版后台并由接收方核对任务，请勿重复提交。"
-            );
-        }
-        result["notifications"] = Value::Array(
-            items
-                .iter()
-                .map(|n| json!({"role":n["role"],"status":n["status"]}))
-                .collect(),
-        );
+        notices::Channel::Coordination.publish(&mut result, items, incomplete || failed);
     }
     Ok(result)
 }

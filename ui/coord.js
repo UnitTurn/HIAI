@@ -396,11 +396,9 @@ const Coord=(()=>{
     return data
   }
   function confirmation(data,op){
-    const delivery={delivery_unknown:'送达待确认，请勿重发',pending:'等待投递',stale:'通知已失效',retry_pending:'自动恢复中',
-      push_failed:'通知失败，请在原记录中核对',codex_queued:'已入队',hook_pending:'等待原会话接收',read:'已签收'};
-    const notes=(data.notifications||[]).map(n=>person(n.role)+' '+(delivery[n.status]||'已登记通知'));
+    const notes=Delivery.notices(data.notifications,person);
     return [data.duplicate?'该操作已处理，未重复提交':({remember:'已保存记忆',revoke:'已撤销记忆',revise:'已保存新版本',answer:'答复已记录，任务状态不变'})[op],
-      ...notes,data.notification_warning].filter(Boolean).join(' · ')
+      notes,data.notification_warning].filter(Boolean).join(' · ')
   }
   form.onsubmit=async e=>{
     e.preventDefault();

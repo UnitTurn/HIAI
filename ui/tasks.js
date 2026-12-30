@@ -328,10 +328,8 @@ const TaskDesk=(()=>{
   }
   function noticeText(data){
     const notes=[data.duplicate?'该操作已处理，没有重复创建或执行。':'任务已更新。'];
-    const delivery={pending:'等待投递',stale:'已失效',hook_pending:'等待原会话接收',agentapi_accepted:'已通知',codex_queued:'已入队',
-      retry_pending:'自动恢复中',push_failed:'通知失败',delivery_unknown:'结果待确认',read:'已签收',team_failed:'托管处理失败'};
-    const messages=(data.notifications||[]).map(n=>role(n.role)+' '+(delivery[n.status]||'已登记通知'));
-    if(messages.length)notes.push(messages.join('、')+'。');
+    const messages=Delivery.notices(data.notifications,role);
+    if(messages)notes.push(messages);
     if(data.notification_warning)notes.push(data.notification_warning);
     return notes.join(' ')
   }

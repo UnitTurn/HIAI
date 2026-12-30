@@ -7,7 +7,6 @@ const Gravity=(()=>{
   let frozen=false,collapsed=innerWidth<700,available=false,noticeTimer;
   let replays=[],resizeId=0,replayQueue=false,manualFold=false,glowingRow=0;
   const TAU=Math.PI*2, clamp=(x,min,max)=>Math.min(max,Math.max(min,x));
-  const failed=route=>['push_failed','team_failed','delivery_unknown'].includes(route);
   const teamName=p=>p.team_name||p.name;
   const ready=phase=>['ready','verified','reused'].includes(phase);
   const position=(node,p)=>{node.style.left=p.x+'px';node.style.top=p.y+'px'};
@@ -425,22 +424,15 @@ const Gravity=(()=>{
     const filter=$('spaceFilter').value;
     return collection.filter(m=>filter==='all'||(filter==='mine')===(m.from==='operator'||m.to==='operator'))
   }
-  const feedLabels={
-    retry_pending:'恢复中',push_failed:'通知失败',delivery_unknown:'结果待确认',team_failed:'托管失败',
-    agentapi_accepted:'已通知',hook_signal:'已通知',hook_notice:'已通知',peer_signal:'已通知',
-    codex_queued:'已入队',codex_steered:'已提交',codex_resumed:'已恢复',
-    read:'已签收',replied:'已回复',silent:'静默',team_receipt:'已签收',team_replied:'已回复',
-    team_queued:'排队中',team_running:'处理中'
-  };
   function updateLine(line,m){
-    const route=m.route||'unknown';
+    const state=Delivery.get(m.route),route=state.code;
     if(line.dataset.route===route)return;
     line.dataset.route=route;
-    const label=Object.hasOwn(feedLabels,route)?feedLabels[route]:m.reply?'回复':'发送';
+    const label=m.reply&&route==='operator_inbox'?'回复':state.label;
     const [sender,dest]=edgeCaption(m);
     line.querySelector('span').textContent=label;
     line.style.setProperty('--ink',m.fail?'#ff866c':shades(m.projectId)[3]);
-    line.title=m.title+' · '+stamp(m.ts,true)+(m.reply&&label!=='回复'?' · 回复':'')+' · '+label+' · 回放这条通信';
+    line.title=m.title+' · '+stamp(m.ts,true)+(m.reply?' · 回复':'')+' · '+Delivery.describe(state)+' · 回放这条通信';
     line.setAttribute('aria-label',line.title+' '+sender+' → '+dest)
   }
   function renderFeed(){
@@ -532,7 +524,11 @@ const Gravity=(()=>{
   async function edgePage(p,prev){
     let state=prev;
     const {accept,arrivals:delta}=Relations.traffic(p.id,prev,{
-      status:m=>typeof m.route==='string'?{route:m.route,fail:failed(m.route)}:null,
+      status:m=>{
+        if(typeof m.route!=='string')return null;
+        const state=Delivery.get(m.route);
+        return {route:state.code,fail:state.failure===true}
+      },
       details:m=>({title:teamName(p),reply:m.reply===true})
     });
     for(let batch=0;batch<32;batch++){

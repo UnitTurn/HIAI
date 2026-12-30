@@ -1,19 +1,20 @@
 //! Retry only a native notification that provably never left this machine.
 //! The sole durable identity is the original message. No prompt or message
-//! body is loaded by the worker, and it never invokes a managed provider.
+//! body is stored in a recovery ticket. Only the authorized adapter may
+//! expand content at submission time. No managed provider is invoked.
 mod queue;
 mod runner;
 #[cfg(test)]
 mod tests;
 
 use crate::{
+    delivery::{self, Origin},
     global::{self, Profile},
     identity::{Host, Peer},
     native_roles,
     projects::Library,
-    store::{Message, Store, now},
-    team,
-    transport::{self, NativeOutcome},
+    store::{Store, now},
+    team, transport,
 };
 use anyhow::{Result, ensure};
 use queue::Entry;
@@ -91,13 +92,6 @@ fn binding(db: &Store, id: &str, dest: Peer) -> Result<Option<String>> {
     Ok((trusted && role.is_none()).then(|| dest.id.to_string()))
 }
 
-pub(crate) fn enqueue(db: &Store, m: &Message, to: Peer) -> Result<bool> {
-    if m.silent || m.to != to.to_string() {
-        return Ok(false);
-    }
-    enqueue_reserved(db, &m.id, to)
-}
-
 // Followers are reserved by the core. Do not load their bodies to schedule
 // delivery of a reference after a proven pre-spawn failure.
 pub(crate) fn enqueue_reserved(db: &Store, id: &str, to: Peer) -> Result<bool> {
@@ -129,14 +123,7 @@ pub(crate) fn enqueue_reserved(db: &Store, id: &str, to: Peer) -> Result<bool> {
 // Claims race with foreground hooks, ask receipts and other workbenches.
 // Both locks are non-blocking. Neither is a SQLite transaction: reads and
 // acknowledgements remain available while the native call is in progress.
-fn recover(
-    library: &Library,
-    db: &Store,
-    grant: &str,
-    item: &Entry,
-    at: i64,
-    send: impl FnOnce(&Store, &str, Peer) -> NativeOutcome,
-) -> Result<()> {
+fn recover(library: &Library, db: &Store, grant: &str, item: &Entry, at: i64) -> Result<()> {
     let enrollment = global::enrollment_lock(&db.root)?;
     let _team = team::gate(&db.root, false)?;
     ensure!(library.resolve(grant)? == db.root, "项目登记已变化");
@@ -151,21 +138,20 @@ fn recover(
         db.traffic_changed();
         return Ok(());
     }
-    let outcome = if task {
+    let origin = if task {
         // A reserved retry cannot be submitted by another worker. Task
         // writes re-check their own authority immediately before spawn.
         drop(enrollment);
-        transport::attempt_task_native(db, &item.id, item.dest)
+        Origin::Notice
     } else {
-        send(db, &item.id, item.dest)
+        Origin::Mailbox
     };
-    match outcome {
-        NativeOutcome::NotSent(_) => {
-            queue::defer(db, item, now())?;
-        }
-        NativeOutcome::Accepted(route) => queue::finish(db, item, route)?,
-        NativeOutcome::Unknown(_) => queue::finish(db, item, "delivery_unknown")?,
-    }
+    let outcome = transport::submit(db, std::slice::from_ref(&item.id), item.dest, origin);
+    delivery::settle(
+        &outcome,
+        || queue::defer(db, item, now()),
+        |route| queue::finish(db, item, route),
+    )?;
     db.traffic_changed();
     Ok(())
 }
@@ -202,7 +188,7 @@ fn drain(library: &Library, grant: &str, root: &Path) -> Result<Option<Duration>
         if item.due > at {
             break;
         }
-        recover(library, &db, grant, &item, at, transport::attempt_native)?;
+        recover(library, &db, grant, &item, at)?;
     }
     Ok(queue::deadline(&db)?.map(wait))
 }

@@ -23,6 +23,7 @@ const SNAPSHOT: usize = 64;
 const PAGE: usize = 128;
 const MAX_SAFE: i64 = 9_007_199_254_740_991;
 const HOUR_MS: i64 = 3_600_000;
+const OPERATOR_HALF_LIFE_MS: i64 = 10 * 60_000;
 
 #[derive(Serialize)]
 struct Edge {
@@ -34,50 +35,9 @@ struct Edge {
     reply: bool,
 }
 
-// Route strings from old or foreign mailboxes are not trusted UI content.
-fn route(s: &str) -> &'static str {
-    const ROUTES: &[&str] = &[
-        "stored",
-        "silent",
-        "stored_offline",
-        "read",
-        "replied",
-        "retry_pending",
-        "hook_notice",
-        "reply_signal",
-        "peer_signal",
-        "hook_signal",
-        "operator_inbox",
-        "hook_pending",
-        "pushing",
-        "agentapi_accepted",
-        "codex_queued",
-        "steering",
-        "codex_steered",
-        "waking",
-        "wake_pending",
-        "wake_queued",
-        "wake_deferred",
-        "codex_resumed",
-        "wake_attention",
-        "push_failed",
-        "delivery_unknown",
-        "team_queued",
-        "team_running",
-        "team_replied",
-        "team_failed",
-        "team_receipt",
-    ];
-    ROUTES
-        .iter()
-        .copied()
-        .find(|r| *r == s)
-        .unwrap_or("unknown")
-}
-
-pub(super) fn failed(route: &str) -> bool {
-    matches!(route, "push_failed" | "team_failed" | "delivery_unknown")
-}
+// Unknown mailbox text must not reach the authenticated UI or the board.
+use crate::delivery::status::code as route;
+pub(super) use crate::delivery::status::is_failure as failed;
 
 struct Endpoint {
     address: String,
@@ -172,8 +132,13 @@ fn edges(
         ensure!(from < nodes.len() && to < nodes.len(), "invalid endpoint");
         let route = route(r.get_ref(4)?.as_str()?);
         if matches!(window, Window::History) && !failed(route) {
-            let hours = (at - ts).max(0) as f64 / HOUR_MS as f64;
-            let mass = 0.9_f64.powf(hours);
+            // Match ui/relations.js for both directions of each conversation.
+            let half_life = if nodes[from].role == "operator" || nodes[to].role == "operator" {
+                OPERATOR_HALF_LIFE_MS
+            } else {
+                HOUR_MS
+            };
+            let mass = (-(at - ts).max(0) as f64 / half_life as f64).exp2();
             if mass > 0.0 {
                 *masses.entry((from.min(to), from.max(to))).or_default() += mass;
             }
@@ -595,7 +560,7 @@ mod tests {
         assert_eq!(view["messages"][0]["seq"], 44);
         assert_eq!(view["cursor"], 107); // Last failure is still visible in the log.
         let at = view["gravity"]["at"].as_i64().unwrap();
-        let elapsed = 0.9_f64.powf((at - base) as f64 / HOUR_MS as f64);
+        let hours = (at - base) as f64 / HOUR_MS as f64;
         let pairs = view["gravity"]["pairs"].as_array().unwrap();
         assert_eq!(pairs.len(), 2);
         let check = |i: usize, from: &str, to: &str, expected: f64| {
@@ -604,8 +569,9 @@ mod tests {
             assert!((pairs[i]["mass"].as_f64().unwrap() - expected).abs() < 1e-9);
         };
         // Future timestamps are clamped. Edge 7 predates managed verification.
-        check(0, "operator", "dev", 1.0 + 0.9_f64.sqrt() * elapsed);
-        check(1, "lead", "review", 97.0 * 0.9 * elapsed);
+        // A half-hour-old reply to the operator has passed three half-lives.
+        check(0, "operator", "dev", 1.0 + 0.125 * (-6.0 * hours).exp2());
+        check(1, "lead", "review", 97.0 * 0.5 * (-hours).exp2());
         assert!(!view.to_string().contains("private-"));
 
         f.edge(108, &f.review, &f.lead, None)?;

@@ -2,8 +2,50 @@ use super::*;
 use crate::identity::{Host, Peer};
 use std::{fs, process::Command};
 
-const NEW: Version = [0, 9, 3];
-const OLD: Version = [0, 9, 2];
+const NEW: Version = Version::Preview([0, 9, 4, 1]);
+const OLD: Version = Version::Final([0, 9, 3]);
+
+#[test]
+fn preview_is_an_independent_upgrade_and_reads_legacy_watermarks() -> Result<()> {
+    assert_eq!(version("0.9.3")?, OLD);
+    assert_eq!(version("0.9.4-pre.1")?, NEW);
+    let final_release = version("0.9.4")?;
+    assert!(OLD < NEW && NEW < version("0.9.4-pre.2")?);
+    assert!(version("0.9.4-pre.2")? < version("0.9.4-pre.10")?);
+    assert!(version("0.9.4-pre.4294967295")? < final_release);
+    for bad in [
+        "0.9.4-pre",
+        "0.9.4-pre.01",
+        "0.9.4-rc.1",
+        "0.9.4-pre.1.2",
+        "+0.9.4",
+        "0.9.4-pre.4294967296",
+    ] {
+        assert!(version(bad).is_err(), "{bad}");
+    }
+    let tmp = tempfile::tempdir()?;
+    let dir = Dir(tmp.path().to_owned());
+    fs::write(
+        dir.0.join(JOURNAL),
+        br#"{"highest":[0,9,3],"started_ms":1,"upgrade":false,"batch":null}"#,
+    )?;
+    assert_eq!(load(&dir)?.unwrap().highest, OLD);
+    stage(&dir, NEW, Some(OLD))?;
+    let staged = load(&dir)?.unwrap();
+    assert!(staged.upgrade);
+    assert_eq!(serde_json::to_value(staged.highest)?, json!([0, 9, 4, 1]));
+    assert_eq!(status(&dir).unwrap()["version"], "0.9.4-pre.1");
+    stage(&dir, OLD, Some(NEW))?;
+    assert_eq!(load(&dir)?.unwrap().highest, NEW);
+    stage(&dir, final_release, Some(NEW))?;
+    let stable = load(&dir)?.unwrap();
+    assert_eq!(stable.highest, final_release);
+    assert_eq!(serde_json::to_value(stable.highest)?, json!([0, 9, 4]));
+    assert_ne!(body(final_release), body(NEW));
+    stage(&dir, NEW, Some(final_release))?;
+    assert_eq!(load(&dir)?.unwrap().highest, final_release);
+    Ok(())
+}
 
 #[test]
 fn current_release_has_matching_copy_and_parseable_entries_without_fallback() -> Result<()> {
@@ -33,7 +75,7 @@ fn current_release_has_matching_copy_and_parseable_entries_without_fallback() ->
     }
 
     // An unlisted upgrade must not create a batch or borrow older text.
-    let unlisted = [u32::MAX; 3];
+    let unlisted = Version::Final([u32::MAX; 3]);
     assert!(body(unlisted).is_none());
     let tmp = tempfile::tempdir()?;
     let dir = Dir(tmp.path().to_owned());
@@ -120,6 +162,11 @@ fn global_upgrade_silent_once_across_projects_crash_and_downgrade() -> Result<()
     if env::var_os(CHILD).is_none() {
         let home = tempfile::tempdir()?;
         let mut cmd = Command::new(env::current_exe()?);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
         cmd.current_dir(home.path()).env_clear();
         for key in ["SystemRoot", "WINDIR", "SystemDrive", "LANG"] {
             if let Some(v) = env::var_os(key) {
@@ -223,7 +270,7 @@ fn global_upgrade_silent_once_across_projects_crash_and_downgrade() -> Result<()
     process(&dir, &profile, NEW)?;
     assert_eq!(
         status(&dir).unwrap(),
-        json!({"version":"0.9.3","written":2,"skipped":4,"pending":0,"state":"complete"})
+        json!({"version":"0.9.4-pre.1","written":2,"skipped":4,"pending":0,"state":"complete"})
     );
     let (late, _) = project(&home, "late", "lead", Host::Codex)?;
     stage(&dir, OLD, Some(NEW))?;

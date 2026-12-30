@@ -22,17 +22,31 @@ test('the lead has a small attraction to the core, with no distance ranking',()=
   assert(bias>0&&bias<20);
   assert(marked.slice(1).some(p=>distance(p,center)<distance(marked[0],center)));
 });
-test('a valid message contributes one unit in either direction and loses 10% per hour',()=>{
+test('role messages add in either direction and halve every hour',()=>{
   const at=1810000000000;
   const edge={from:'ui',to:'lead',ts:at};
   const rows=[edge,{from:'lead',to:'ui',ts:at-3600000},{...edge,fail:true}];
   const links=r.weights(rows,at);
-  assert.equal(links.pair('ui','lead'),1.9);
-  assert.equal(links.pair('lead','ui'),1.9);
+  assert.equal(links.pair('ui','lead'),1.5);
+  assert.equal(links.pair('lead','ui'),1.5);
   const later=r.weights([],at+3600000,links);
-  assert(Math.abs(later.pair('ui','lead')-1.71)<1e-8);
-  assert(Math.abs(r.weights(rows,at+3600000).pair('lead','ui')-1.71)<1e-8);
+  assert.equal(later.pair('ui','lead'),.75);
+  assert.equal(r.weights(rows,at+3600000).pair('lead','ui'),.75);
   assert.equal(r.weights([{...edge,ts:at+1000}],at).pair('ui','lead'),1);
+});
+test('operator messages halve every ten minutes through snapshots, deltas and corrections',()=>{
+  const at=1810000000000,ten=600000;
+  const edge={from:'operator',to:'r0',ts:at};
+  const reverse={from:'r0',to:'operator',ts:at};
+  const snap={at,pairs:[{...reverse,mass:1},{from:'r0',to:'r1',mass:1}]};
+  const initial=r.weights([],at+ten,null,snap);
+  assert.equal(initial.pair('operator','r0'),.5);
+  const added=r.weights([edge],at+2*ten,initial);
+  assert.equal(added.pair('r0','operator'),.5);
+  const corrected=r.weights([],at+6*ten,added,null,[{...edge,fail:true}]);
+  assert.equal(corrected.pair('r0','operator'),1/64);
+  assert.equal(corrected.pair('r0','operator'),r.weights([reverse],at+6*ten).pair('operator','r0'));
+  assert(Math.abs(corrected.pair('r0','r1')-.5)<1e-12)
 });
 test('a reset uses the pair totals instead of replaying its last 64 messages',()=>{
   const now=1810000000000;

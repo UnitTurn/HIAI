@@ -30,6 +30,12 @@
 .delivery-meta+.native-status{margin:0;line-height:1.6}
 .record .delivery-meta{margin-top:7px}
 .record .native-status{display:block;margin-top:4px}
+.native-status[data-phase=failed]{color:#ffab96}
+.native-status:is([data-phase=unknown],[data-phase=stale]){color:#efc98d}
+.native-status:is([data-phase=read],[data-phase=replied]){color:#83dfc6}
+.native-status[data-phase=silent]{color:#9cabc4}
+:is(#collabNote,#coNotice,#taskFeedback){max-height:15vh;overflow:auto;overflow-wrap:anywhere;white-space:pre-line;overscroll-behavior:contain}
+:is(#collabNote,#coNotice,#taskFeedback):focus-visible{outline:2px solid #83dfc6;outline-offset:-3px}
 
 /* Keep the report legible at the narrowest workspace width without a second scroll axis. */
 #commsStats{width:min(790px,95vw);max-height:92dvh;padding:0 26px 22px;background:radial-gradient(ellipse 66% 260px at 92% 0,#20365452,transparent),#0e1521;border-color:#34465f;--stats-line:#243247;font-variant-numeric:tabular-nums}

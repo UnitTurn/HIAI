@@ -58,7 +58,7 @@ fn after_commit(root: &Path, grant: &str, write: bool, mut result: Value) -> Val
         (vec![], false)
     };
     incomplete |= failed;
-    report_notifications(&mut result, notices, incomplete);
+    notices::Channel::Task.publish(&mut result, notices, incomplete);
     if crate::task_managed::annotate(root, &mut result).is_err() {
         result["managed_warning"] = json!("暂时无法查看托管处理状态");
     }
@@ -92,28 +92,7 @@ fn deliver(root: &Path, grant: &str, ids: &[String]) -> (Vec<Value>, bool) {
 
 pub(crate) fn discussion_notices(root: &Path, grant: &str, ids: &[String], result: &mut Value) {
     let (items, incomplete) = deliver(root, grant, ids);
-    if items.iter().any(|n| n["status"] == "delivery_unknown") {
-        result["notification_warning"] = json!(
-            "征询已保存，有通知送达未确认，不会自动重投。请接收方使用 discuss list 和 discuss read 查看。"
-        );
-    } else if incomplete
-        || items.iter().any(|n| {
-            matches!(
-                n["status"].as_str(),
-                Some("push_failed" | "wake_attention" | "wake_deferred" | "stored_offline")
-            )
-        })
-    {
-        result["notification_warning"] = json!(
-            "征询已保存，部分通知未能确认。请检查后台版本并由接收方使用 discuss read 查看，请勿重复征询。"
-        );
-    }
-    result["notifications"] = Value::Array(
-        items
-            .into_iter()
-            .map(|item| json!({"role":item["role"],"status":item["status"]}))
-            .collect(),
-    );
+    notices::Channel::Discussion.publish(result, items, incomplete);
 }
 
 /// Separate phase names keep a pre-0.9.1 task worker from taking a
@@ -139,32 +118,45 @@ pub(crate) fn enqueue_discussion(
     Ok(id)
 }
 
-// A successful outbox drain can still yield a missing host receipt. Keep
-// warning text independent of raw errors, identities and user-supplied data.
-fn report_notifications(result: &mut Value, notices: Vec<Value>, incomplete: bool) {
-    let mut unknown = false;
-    let mut failed = false;
-    let mut deferred = false;
-    for item in &notices {
-        match item["status"].as_str() {
-            Some("delivery_unknown") => unknown = true,
-            Some("push_failed" | "team_failed") => failed = true,
-            Some("stored_offline" | "wake_deferred" | "wake_attention") => deferred = true,
-            _ => (),
+// Business commits and transport receipts are independent. All outboxes
+// use this projection; only the recovery instructions and public fields vary.
+impl notices::Channel {
+    fn publish(self, result: &mut Value, mut items: Vec<Value>, mut incomplete: bool) {
+        let (mut uncertain, mut failed, mut deferred) = (false, false, false);
+        for item in &mut items {
+            let s = crate::delivery::status::get(item["status"].as_str().unwrap_or_default());
+            uncertain |= s.code == "delivery_unknown";
+            failed |= s.phase == "failed";
+            deferred |= s.deferred;
+            incomplete |= s.code == "unknown";
+            // Never forward an arbitrary code or unrelated task identifiers.
+            if self == Self::Task {
+                item["status"] = json!(s.code);
+            } else {
+                *item = json!({"role":item["role"],"status":s.code});
+            }
         }
+        result["notifications"] = Value::Array(items);
+        let reason = match (uncertain, failed) {
+            (true, true) => "有通知投递失败，另有通知送达未确认。未确认的通知不会自动重投。",
+            (true, false) => "有通知送达未确认，宿主可能已收到，不会自动重投该通知。",
+            (false, true) => "有通知投递失败，接收方可能尚未获知。",
+            _ if deferred => "有原会话暂未唤醒，请接收方主动核对。",
+            _ if incomplete => "部分通知状态暂不可用。",
+            _ => return,
+        };
+        let (subject, check) = match self {
+            Self::Task => ("任务变更", "hiai task mine 和 hiai task show <ID>"),
+            Self::Discussion => ("征询", "hiai discuss list 和 hiai discuss read <ID>"),
+            Self::Coordination => (
+                "协作变更",
+                "hiai coord reports <任务ID> 或 hiai task context <任务ID>",
+            ),
+        };
+        result["notification_warning"] = json!(format!(
+            "{subject}已提交。{reason}请勿重复提交。请用 hiai daemon status 检查新版后台是否运行，接收方可在原会话用 {check} 核对。"
+        ));
     }
-    result["notifications"] = Value::Array(notices);
-    let reason = match (unknown, failed) {
-        (true, true) => "有通知投递失败，另有通知送达未确认。未确认的通知不会自动重投。",
-        (true, false) => "有通知送达未确认，宿主可能已收到，不会自动重投该通知。",
-        (false, true) => "有通知投递失败，接收方可能尚未获知任务。",
-        (false, false) if deferred => "有原会话暂未唤醒，请接收方主动查看任务。",
-        (false, false) if incomplete => "部分通知状态暂不可用。",
-        _ => return,
-    };
-    result["notification_warning"] = json!(format!(
-        "任务变更已提交。{reason}请勿重复提交。请用 hiai daemon status 检查新版后台是否运行，接收方可在原会话用 hiai task mine 和 hiai task show <ID> 核对任务。"
-    ));
 }
 
 /// Stage only identifiers under the task writer's transaction. No host side

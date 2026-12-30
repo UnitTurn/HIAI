@@ -378,9 +378,7 @@ const Collab=(()=>{
     return p
   }
   function receipt(data,op){
-    const states={pending:'待投递',delivery_unknown:'结果待确认，请勿重发',retry_pending:'恢复中',push_failed:'通知失败',
-      hook_pending:'等待接收',stale:'通知失效',codex_queued:'已入队',agentapi_accepted:'已通知',read:'已签收'};
-    const info=(data.notifications||[]).map(n=>name(n.role)+' '+(states[n.status]||'已登记通知')).join('、');
+    const info=Delivery.notices(data.notifications,name);
     const action={set:'能力卡已更新',post:'已静默发言',request:'征询已保存',ack:'已签收',create:'讨论已创建',invite:'已静默邀请',archive:'讨论已归档',close:'讨论已关闭'};
     return [data.duplicate?'该操作已处理，未重复提交':action[op],info,data.notification_warning].filter(Boolean).join(' · ')
   }

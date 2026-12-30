@@ -98,6 +98,7 @@ module.exports=async function coordination(page,f,t){
   await body.locator('[data-answer]').click();await edit('answer').fill('保留筛选条件，返回列表时恢复选择。');
   await finish();await waitBody('暂无待答复');
   assert.match(await page.locator('#coNotice').textContent(),/待确认/);
+  await require('./delivery-fixture.cjs').checkNotices(page.locator('#coNotice'));
   assert.equal(write('answer').length,1);
   await page.locator('#coTask').selectOption(sample.task.id);await waitBody('恢复选择');
   assert.equal(await body.locator('[data-answer]').count(),0);

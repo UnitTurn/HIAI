@@ -10,21 +10,10 @@ pub(crate) fn owned_route(db: &Store, to: Peer, id: &str) -> Result<&'static str
         params![id, to.to_string()],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if read {
-        return Ok("read");
-    }
-    Ok(match route.as_str() {
-        "pushing" => "pushing",
-        "codex_queued" => "codex_queued",
-        "agentapi_accepted" => "agentapi_accepted",
-        "delivery_unknown" => "delivery_unknown",
-        "retry_pending" => "retry_pending",
-        "push_failed" => "push_failed",
-        "hook_notice" => "hook_notice",
-        "hook_pending" => "hook_pending",
-        "hook_signal" => "hook_signal",
-        "silent" => "silent",
-        _ => "delivery_unknown",
+    Ok(if read {
+        "read"
+    } else {
+        crate::delivery::status::code(&route)
     })
 }
 

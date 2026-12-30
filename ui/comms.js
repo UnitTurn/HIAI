@@ -45,17 +45,19 @@ const Comms=(()=>{
     if($('intro'))$('intro').hidden=quiet||!!relay;
     return quiet
   }
-  const silent=m=>m.silent===true||m.route==='silent';
+  const silent=m=>m.silent===true||Delivery.get(m.route).phase==='silent';
   const read=m=>Number.isSafeInteger(m.read_at)&&m.read_at>0&&m.read_at<=8640000000000000;
-  const replied=(m,answer)=>answer||m.route==='replied'||m.route==='team_replied';
-  function progress(m,native,answered){
-    if(m.parent)return '';
-    if(replied(m,answered))return routeText('replied');
-    if(read(m))return routeText('read');
-    if(m.route==='read'||m.route==='team_receipt')return '签收待确认';
-    if(silent(m))return routeText('silent');
-    if(native||['retry_pending','push_failed','team_failed','delivery_unknown'].includes(m.route))return routeText(m.route);
-    return ''
+  const replied=(m,answer)=>answer||Delivery.get(m.route).phase==='replied';
+  function outcome(m,answered){
+    if(m.parent)return null;
+    if(replied(m,answered))return Delivery.get('replied');
+    if(read(m))return Delivery.get('read');
+    if(silent(m))return Delivery.get('silent');
+    const status=Delivery.get(m.route);
+    // Only read_at proves receipt in a mailbox row. A legacy route alone
+    // cannot add a receipt to the conversation or its history.
+    if(status.phase==='read')return {...Delivery.get('unknown'),label:'签收待确认'};
+    return status
   }
   // The sender knows what was prepared. Receipt belongs to one message,
   // independently of the transport route and of every other batch member.
@@ -69,7 +71,7 @@ const Comms=(()=>{
     if(!d||silent(m)||typeof d.mode!=='string'||!Object.hasOwn(modes,d.mode)||
        !Number.isSafeInteger(d.batch_size)||d.batch_size<1||d.batch_size>16||typeof d.truncated!=='boolean')return '';
     const [name,hint]=modes[d.mode],signed=read(m);
-    const status=signed?'已签收':'未签收';
+    const status=signed?Delivery.get('read').label:'未签收';
     const time=signed?stamp(m.read_at,new Date(m.read_at).toDateString()!==new Date(m.time).toDateString()):'';
     const title=hint+'。准备状态不代表已送达，合并消息逐条签收。'+(time?'签收时间 '+stamp(m.read_at,true):'');
     return '<span class="delivery-meta" data-delivery="'+d.mode+'" title="'+esc(title)+'">'+
@@ -77,13 +79,14 @@ const Comms=(()=>{
       (d.batch_size>1?'<span>合并 '+d.batch_size+' 条</span>':'')+
       (d.truncated?'<span class="delivery-cut">已截断</span>':'')+
       '<span class="delivery-receipt'+(signed?' signed':'')+'">'+status+(time?' '+esc(time):'')+'</span>'+
-      (replied(m,answered)?'<span class="signed">已回复</span>':'')+'</span>'
+      (replied(m,answered)?'<span class="signed">'+esc(Delivery.get('replied').label)+'</span>':'')+'</span>'
   }
-  function presentation(m,native,answered,history=false){
-    const meta=delivery(m,answered);
-    if(history&&!meta)return '';
-    const route=meta&&(read(m)||replied(m,answered)||m.route==='read'||m.route==='team_receipt')?'':progress(m,native,answered);
-    return meta+(route?'<span class="native-status">'+esc(route)+'</span>':'')
+  function presentation(m,answered=false){
+    const meta=delivery(m,answered),status=outcome(m,answered);
+    if(!status||meta&&(read(m)||replied(m,answered)||Delivery.get(m.route).phase==='read'))return meta;
+    const explain=['failed','unknown','stale'].includes(status.phase)||status.deferred||status.health==='retry';
+    const text=explain?Delivery.describe(status):status.label;
+    return meta+'<span class="native-status" data-phase="'+status.phase+'" title="'+esc(status.detail)+'">'+esc(text)+'</span>'
   }
   function badge(x){
     const name=Object.hasOwn(kinds,x.kind)?kinds[x.kind]:'';
@@ -92,7 +95,7 @@ const Comms=(()=>{
     return '<span class="message-kind'+(quiet?' silent':'')+'">'+name+
       (quiet?(name?' · ':'')+'静默':x.kind==='result'&&!x.parent?' · 主动':'')+'</span>'
   }
-  return {kinds,draft,restore,intent,same,controlsFor,silent,progress,presentation,badge}
+  return {kinds,draft,restore,intent,same,controlsFor,silent,outcome,presentation,badge}
 })();
 
 // Only the project-scoped aggregate projection enters this dialog.

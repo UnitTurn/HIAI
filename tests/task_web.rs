@@ -111,7 +111,16 @@ impl Origin {
                     .contains("cache-control: no-store")
             );
         }
-        (status, serde_json::from_str(raw).unwrap_or(Value::Null))
+        let value = if path == "/delivery.js" && status == 200 {
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains("content-type: text/javascript")
+            );
+            Value::String(raw.to_owned())
+        } else {
+            serde_json::from_str(raw).unwrap_or(Value::Null)
+        };
+        (status, value)
     }
     fn api(&self, path: &str, project: &str, data: Value) -> (u16, Value) {
         self.request(path, project, data, &self.access, true)
@@ -170,6 +179,7 @@ impl Lab {
         .unwrap();
         let mut child = cli(home.path())
             .args(["ui", "--all", "--no-open"])
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -189,6 +199,10 @@ impl Lab {
         self.team_seat(name).0
     }
     fn team_seat(&self, name: &str) -> (String, Uuid) {
+        let (id, _, dev) = self.team_pair(name);
+        (id, dev)
+    }
+    fn team_pair(&self, name: &str) -> (String, Uuid, Uuid) {
         let parent = self.home.path();
         let id = self.ui.ok(
             "/api/project",
@@ -200,12 +214,9 @@ impl Lab {
             .to_owned();
         let root = parent.join(name);
         fs::write(root.join("team.toml"),"version=1\n[team]\nname='Demo'\n[[members]]\nrole='lead'\nharness='codex'\nmode='existing'\ninstructions='Synthetic'\n[[members]]\nrole='dev'\nharness='codex'\nmode='existing'\ninstructions='Synthetic'\nskills=['File Skill']\ncapacity=6\n").unwrap();
-        let mut assigned = Uuid::nil();
-        for role in ["lead", "dev"] {
-            let uid = Uuid::new_v4();
-            if role == "dev" {
-                assigned = uid
-            }
+        let lead = Uuid::new_v4();
+        let dev = Uuid::new_v4();
+        for (role, uid) in [("lead", lead), ("dev", dev)] {
             let mut proc = cli(parent)
                 .arg("--project")
                 .arg(&root)
@@ -242,11 +253,146 @@ impl Lab {
                 .unwrap()
                 .success()
         );
-        (id, assigned)
+        (id, lead, dev)
     }
 }
 const TASKS: &str = "/api/tasks";
 const COORD: &str = "/api/coord";
+
+#[test]
+fn literal_dash_survives_web_send_and_native_relay() {
+    use std::time::Instant;
+    let lab = Lab::start();
+    let ui = &lab.ui;
+    let (project, lead, dev) = lab.team_pair("literal");
+    let root = lab.home.path().join("literal");
+    let state = || ui.ok("/api/state", &project, Value::Null);
+    let revision = state()["team"]["revision"].clone();
+    assert!(revision.is_string());
+    let action = "/api/action";
+    let send =
+        json!({"action":"send","role":"dev","body":"-","revision":revision,"key":Uuid::new_v4()});
+    let relay = json!({"action":"relay","role":"dev","to":"lead","body":"-","revision":revision,"key":Uuid::new_v4()});
+    for body in [&send, &relay] {
+        assert_eq!(ui.request(action, &project, body.clone(), "", true).0, 403);
+        let mut old = body.clone();
+        old["revision"] = json!("stale");
+        assert_eq!(ui.api(action, &project, old).0, 400);
+    }
+    assert_eq!(state()["messages"], json!([]));
+
+    // Real disposable hook listeners, not host queues. Synchronize on a
+    // committed receiver lease before allowing the HTTP request to run.
+    let dir = root.join(".hiai");
+    let db = rusqlite::Connection::open_with_flags(
+        dir.join("mail.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let watch = |uid: Uuid| {
+        let mut hook = cli(lab.home.path())
+            .arg("--project")
+            .arg(&root)
+            .args(["hook", "codex", "--watch", "--seconds", "15"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let event = json!({"cwd":root,"session_id":uid,"hook_event_name":"PostToolUse","turn_id":"synthetic-turn"});
+        hook.stdin
+            .take()
+            .unwrap()
+            .write_all(event.to_string().as_bytes())
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(8);
+        while !db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM receivers WHERE address=? AND role='hook')",
+                [format!("codex:{uid}")],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        {
+            // A WAL commit need not generate a directory change on Windows.
+            // Check only the disposable child's lease, never a live mailbox.
+            assert!(
+                hook.try_wait().unwrap().is_none(),
+                "hook exited before arming"
+            );
+            assert!(Instant::now() < end, "hook did not arm");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        hook
+    };
+    let receive = |hook: Child| {
+        let out = hook.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let cue: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let text = cue["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .expect("hook packet");
+        let packet: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(packet.as_array().unwrap().len(), 1);
+        assert_eq!(packet[0]["mode"], "direct");
+        packet[0].clone()
+    };
+    let submit = |body: &Value| ui.ok(action, &project, body.clone());
+    let hook = watch(dev);
+    let first = submit(&send);
+    let item = receive(hook);
+    assert_eq!(item["id"], first["id"]);
+    assert_eq!(item["data"]["body"], "-");
+    assert_eq!(submit(&send)["duplicate"], true);
+    assert!(state()["messages"][0]["read_at"].is_null());
+    let mut conflict = send.clone();
+    conflict["body"] = json!("changed");
+    assert_eq!(ui.api(action, &project, conflict).0, 400);
+
+    let author = watch(dev);
+    let recipient = watch(lead);
+    let result = std::thread::scope(|scope| {
+        let request = scope.spawn(|| submit(&relay));
+        let draft = receive(author);
+        assert!(draft["data"]["body"].as_str().unwrap().ends_with("\n-"));
+        // The CLI alone resolves '-' via stdin. The first recipient supplies
+        // the actual forwarded text, never the browser on the author's behalf.
+        let mut reply = cli(lab.home.path())
+            .arg("--project")
+            .arg(&root)
+            .env("CODEX_THREAD_ID", dev.to_string())
+            .args(["reply", draft["id"].as_str().unwrap(), "-", "--no-push"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        reply.stdin.take().unwrap().write_all(b"-").unwrap();
+        let out = reply.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let result = request.join().unwrap();
+        assert_eq!(result["source_message"], answer["id"]);
+        result
+    });
+    assert_eq!(result["state"], "forwarded");
+    let forwarded = receive(recipient);
+    assert_eq!(forwarded["id"], result["message_id"]);
+    assert_eq!(forwarded["data"]["body"], "-");
+    assert_eq!(submit(&relay)["duplicate"], true);
+    let view = state();
+    let rows = view["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[3]["from"], "dev");
+    assert_eq!(rows[3]["to"], "lead");
+    assert_eq!(rows[3]["body"], "-");
+    let traffic = ui.ok("/api/traffic", &project, Value::Null);
+    assert!(
+        traffic["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m.get("body").is_none() && m.get("id").is_none())
+    );
+}
 
 #[test]
 fn delivery_state_is_scoped_to_visible_rows_with_independent_receipts() {
@@ -260,6 +406,18 @@ fn delivery_state_is_scoped_to_visible_rows_with_independent_receipts() {
     );
     let (a, dev) = lab.team_seat("delivery-main");
     let b = lab.team("delivery-old");
+    // A second project header must never be silently resolved to the first.
+    let ambiguous = format!("{a}\r\nX-HIAI-Project: {b}");
+    for path in [
+        "/api/state",
+        "/api/stats",
+        "/api/usage",
+        TASKS,
+        COORD,
+        "/api/discuss",
+    ] {
+        assert_eq!(ui.api(path, &ambiguous, Value::Null).0, 400, "{path}");
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -319,6 +477,12 @@ fn delivery_state_is_scoped_to_visible_rows_with_independent_receipts() {
     put(&db, &hidden, "hidden-sample", true);
     put(&db, &reference, "reference-sample", false);
     put(&legacy, &direct, "other-sample", false);
+    legacy
+        .execute(
+            "UPDATE messages SET route='untrusted-sample' WHERE id=?",
+            [&direct],
+        )
+        .unwrap();
     let before = ui.ok("/api/state", &a, Value::Null);
     assert_eq!(before["messages"].as_array().unwrap().len(), 3);
     assert!(before["messages"][0].get("delivery").is_none());
@@ -397,6 +561,8 @@ fn delivery_state_is_scoped_to_visible_rows_with_independent_receipts() {
     assert_eq!(after_read["messages"][2]["read_at"], read["read_ms"]);
     let other = ui.ok("/api/state", &b, Value::Null);
     assert_eq!(other["messages"][0]["body"], "other-sample");
+    assert_eq!(other["messages"][0]["route"], "unknown");
+    assert!(!other.to_string().contains("untrusted-sample"));
     assert!(other["messages"][0].get("delivery").is_none());
     let has_meta: bool = legacy
         .query_row(
@@ -654,6 +820,12 @@ fn tasks_are_operator_only_and_never_on_the_anonymous_origin() {
         assert_eq!(ui.api(TASKS, "", data).0, 400);
     }
     assert_eq!(ui.request(TASKS, "", write, &ui.access, false).0, 403);
+    let script = ui.ok("/delivery.js", "", Value::Null);
+    let script = script.as_str().unwrap();
+    assert!(script.contains(include_str!("../ui/delivery-status.json")));
+    assert!(script.contains("const Delivery = createDeliveryView("));
+    assert_eq!(board.api("/delivery.js", "", Value::Null).0, 404);
+    assert_eq!(board.api("/delivery-status.json", "", Value::Null).0, 404);
     for resource in ["/tasks.js", "/tasks.css", "/collab.js", "/collab.css"] {
         assert_eq!(board.api(resource, "", Value::Null).0, 404);
         assert_eq!(ui.api(resource, "", Value::Null).0, 200);

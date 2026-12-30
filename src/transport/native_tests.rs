@@ -1,6 +1,13 @@
+use super::child::submit_with_guard;
 use super::*;
+use crate::store::Message;
 use crate::store::Outgoing;
 use serde_json::json;
+use std::{
+    io,
+    process::Command,
+    time::{Duration, Instant},
+};
 use tempfile::{TempDir, tempdir};
 
 const TARGET: &str = "ab123456-2345-4321-8456-123456789abc";
@@ -16,7 +23,7 @@ fn reserved() -> Result<(TempDir, Store, Message, Peer)> {
     let (m, _) = db.record(Outgoing {
         from,
         to,
-        body: "fixture",
+        body: "synthetic-payload-不进命令",
         parent: None,
         request_key: None,
         wait: Duration::ZERO,
@@ -28,16 +35,67 @@ fn reserved() -> Result<(TempDir, Store, Message, Peer)> {
 }
 
 #[test]
+fn host_plans_preserve_offline_and_local_only_routes() -> Result<()> {
+    let dir = tempdir()?;
+    let mut db = Store::open(dir.path())?;
+    let tx = db.conn.transaction()?;
+    for (host, state, expected) in [
+        (Host::Agy, "present", Route::Native),
+        (Host::Agy, "ended", Route::Local("stored_offline")),
+        (Host::AgyCli, "active", Route::Local("hook_pending")),
+        (Host::Operator, "present", Route::Local("operator_inbox")),
+    ] {
+        let to = Peer {
+            host,
+            id: uuid::Uuid::new_v4(),
+        };
+        let observed = observe(&db.root, &tx, to)?;
+        assert_eq!(observed, Observation::Unchanged);
+        assert_eq!(plan(&db.root, &tx, to, OTHER, state, observed)?, expected);
+    }
+    let codex = Peer::new(Host::Codex, TARGET)?;
+    assert_eq!(
+        plan(&db.root, &tx, codex, OTHER, "idle", Observation::Invalid)?,
+        Route::Local("stored_offline")
+    );
+    Ok(())
+}
+
+#[test]
+fn ordinary_reservation_cannot_authorize_a_formal_notice() -> Result<()> {
+    let (_dir, db, m, to) = reserved()?;
+    let mut prepared = false;
+    let outcome = send_reference(
+        &db,
+        &[m.id],
+        to,
+        Origin::Notice,
+        false,
+        antigravity::API,
+        |cue| {
+            assert!(!cue.contains(&m.body));
+            prepared = true;
+            // An accidental launch would be Unknown rather than NotSent.
+            let mut child = Command::new(std::env::current_exe()?);
+            child.arg("--hiai-invalid-test-option");
+            Ok(child)
+        },
+    );
+    assert!(prepared && matches!(outcome, NativeOutcome::NotSent(_)));
+    Ok(())
+}
+
+#[test]
 fn only_failures_before_the_write_process_starts_are_not_sent() -> Result<()> {
     let (dir, db, _, to) = reserved()?;
     // An invalid notice fails locally before any Desktop lookup.
     assert!(matches!(
-        attempt_native(&db, "invalid-id", to),
+        submit(&db, &["invalid-id".to_owned()], to, Origin::Mailbox),
         NativeOutcome::NotSent(_)
     ));
     let missing = Command::new(dir.path().join("missing.exe"));
     assert!(matches!(
-        submit_native(to, missing, "fixture"),
+        submit_with_guard(to, missing, antigravity::API, || Ok(((), None))),
         NativeOutcome::NotSent(_)
     ));
 
@@ -45,12 +103,12 @@ fn only_failures_before_the_write_process_starts_are_not_sent() -> Result<()> {
     let mut rejected = Command::new(std::env::current_exe()?);
     rejected.arg("--hiai-invalid-test-option");
     assert!(matches!(
-        submit_native(to, rejected, "fixture"),
+        submit_with_guard(to, rejected, antigravity::API,||Ok(((),None))),
         NativeOutcome::Unknown(reason) if reason.contains("退出码")
     ));
     for error in [io::ErrorKind::TimedOut, io::ErrorKind::BrokenPipe] {
         assert!(matches!(
-            native_receipt(to, Err(io::Error::from(error).into())),
+            antigravity::API.classify(to, Err(io::Error::from(error).into())),
             NativeOutcome::Unknown(_)
         ));
     }
@@ -63,18 +121,18 @@ fn acceptance_requires_a_receipt_for_this_target() -> Result<()> {
     let agy = Peer::new(Host::Agy, TARGET)?;
     let queue = |id, thread| format!("Queued message {id} for thread {thread}.\r\n").into_bytes();
     assert_eq!(
-        native_receipt(codex, Ok(queue(OTHER, TARGET))),
+        codex::QUEUE.classify(codex, Ok(queue(OTHER, TARGET))),
         NativeOutcome::Accepted("codex_queued")
     );
     for bytes in [queue("invalid", TARGET), queue(OTHER, OTHER), vec![]] {
         assert!(matches!(
-            native_receipt(codex, Ok(bytes)),
+            codex::QUEUE.classify(codex, Ok(bytes)),
             NativeOutcome::Unknown(_)
         ));
     }
     let receipt = json!({"sendMessage":{"recipientId":TARGET}});
     assert_eq!(
-        native_receipt(agy, Ok(serde_json::to_vec(&json!({"response":receipt}))?)),
+        antigravity::API.classify(agy, Ok(serde_json::to_vec(&json!({"response":receipt}))?)),
         NativeOutcome::Accepted("agentapi_accepted")
     );
     for bytes in [
@@ -89,7 +147,7 @@ fn acceptance_requires_a_receipt_for_this_target() -> Result<()> {
         )?,
     ] {
         assert!(matches!(
-            native_receipt(agy, Ok(bytes)),
+            antigravity::API.classify(agy, Ok(bytes)),
             NativeOutcome::Unknown(reason) if !reason.contains("private_output")
         ));
     }
@@ -97,62 +155,55 @@ fn acceptance_requires_a_receipt_for_this_target() -> Result<()> {
 }
 
 #[test]
-fn accepted_or_uncertain_notices_cannot_be_enqueued_or_claimed_again() -> Result<()> {
-    for (outcome, expected) in [
-        (
-            NativeOutcome::Accepted("agentapi_accepted"),
-            "agentapi_accepted",
-        ),
-        (
-            NativeOutcome::Unknown("disconnected".into()),
-            "delivery_unknown",
-        ),
-    ] {
-        let (_dir, mut db, m, to) = reserved()?;
-        let (route, warning) = finish_native(&db, &m.id, outcome, |_| panic!("duplicate"))?;
-        assert_eq!(route, expected);
-        assert_eq!(warning.is_some(), expected == "delivery_unknown");
-        assert_eq!(db.plan(&m, to, false)?, Route::Local(expected));
-        assert!(db.claim(to, None, true)?.unwrap().is_empty());
-    }
-    Ok(())
-}
-
-#[test]
-fn not_sent_hands_off_while_pushing_or_releases_the_original_notice() -> Result<()> {
-    for registration in [Ok(true), Ok(false), Err(anyhow::anyhow!("offline"))] {
-        let (_dir, mut db, m, to) = reserved()?;
-        let pending = matches!(registration, Ok(true));
-        let mut called = false;
-        let outcome = NativeOutcome::NotSent("host unavailable".into());
-        let (route, warning) = finish_native(&db, &m.id, outcome, |db| {
-            called = true;
-            assert_eq!(db.get(to, &m.id)?.route, "pushing");
-            if pending {
-                // Fake only the successful state transition. Never start a worker.
-                db.conn.execute(
-                    "UPDATE messages SET route='retry_pending',notice_at=NULL WHERE id=?",
-                    [&m.id],
-                )?;
+fn task_guard_drops_before_receipt_and_denial_never_spawns() -> Result<()> {
+    const KEY: &str = "HIAI_TEST_TASK_ADMIT_CHILD";
+    if let Some(dir) = std::env::var_os(KEY) {
+        let root = Path::new(&dir);
+        let start = Instant::now();
+        loop {
+            if let Ok(_lock) = crate::global::enrollment_lock(root) {
+                std::fs::write(root.join("available"), b"ok")?;
+                return Ok(());
             }
-            registration
-        })?;
-        assert!(called && warning.is_some());
-        assert_eq!(
-            route,
-            if pending {
-                "retry_pending"
-            } else {
-                "push_failed"
-            }
-        );
-        let original = db.get(to, &m.id)?;
-        assert_eq!(original.route, route);
-        assert_eq!(original.body, m.body);
-        if !pending {
-            assert!(original.noticed_ms.is_none());
-            assert_eq!(db.claim(to, None, true)?.unwrap(), [m.id]);
+            ensure!(
+                start.elapsed() < Duration::from_secs(3),
+                "enrollment locked while waiting for receipt"
+            );
+            std::thread::sleep(Duration::from_millis(15));
         }
     }
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    std::fs::create_dir(root.join(".hiai"))?;
+    let to = Peer {
+        host: Host::Codex,
+        id: uuid::Uuid::new_v4(),
+    };
+    let fixture = || -> Result<Command> {
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.env_clear().current_dir(root);
+        for name in ["SystemRoot", "WINDIR", "LANG", "SystemDrive"] {
+            if let Some(v) = std::env::var_os(name) {
+                cmd.env(name, v);
+            }
+        }
+        cmd.args([
+            "--exact",
+            "transport::native_tests::task_guard_drops_before_receipt_and_denial_never_spawns",
+        ])
+        .env(KEY, root);
+        Ok(cmd)
+    };
+    let denied = submit_with_guard(to, fixture()?, codex::QUEUE, || {
+        Err::<((), Option<rusqlite::Transaction<'_>>), _>(anyhow::anyhow!("expired"))
+    });
+    assert!(matches!(denied, NativeOutcome::NotSent(_)) && !root.join("available").exists());
+    // The test child can only produce its marker if another task writer can
+    // acquire the same project lock while the parent is still awaiting I/O.
+    let out = submit_with_guard(to, fixture()?, codex::QUEUE, || {
+        Ok((crate::global::enrollment_lock(root)?, None))
+    });
+    assert!(matches!(out, NativeOutcome::Unknown(_)));
+    assert!(root.join("available").is_file());
     Ok(())
 }

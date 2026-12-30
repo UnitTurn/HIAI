@@ -5,7 +5,10 @@ use super::{
     HOUR, Ports,
     live::{self, Live},
 };
-use crate::{global::Profile, identity::Host, projects::Library, store::Store, team};
+use crate::{
+    delivery::status::route_list as health_list, global::Profile, identity::Host,
+    projects::Library, store::Store, team,
+};
 use anyhow::{Result, ensure};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -187,6 +190,60 @@ struct Project {
     team: bool,
 }
 
+// A transport receipt is not a read. Suppress only the actionable-backlog
+// component, never the unread counters or an uncertain/failed delivery.
+// Establish the original seat at the notice revision AND a later terminal
+// business event. Missing legacy evidence falls back to ordinary monitoring.
+fn completed_notices(db: &Store, profile: &Profile, from: i64, until: i64) -> Result<String> {
+    let empty = || "[]".to_owned();
+    if from > until
+        || !db.conn.query_row(
+            "SELECT count(*)=7 FROM sqlite_schema WHERE type='table' AND name IN
+        ('hiai_task_notices','hiai_tasks','hiai_task_events','hiai_coord_log',
+         'hiai_native_roles','hiai_message_kinds','hiai_team_runtime')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Ok(empty());
+    }
+    let Some(grant) = profile.registered_id(&db.root) else {
+        return Ok(empty());
+    };
+    Ok(db.conn.query_row(
+        "SELECT json_group_array(m.seq)
+         FROM messages m
+         JOIN hiai_task_notices n ON n.message_id=m.id AND n.dest=m.dest
+         JOIN hiai_tasks t ON t.grant_id=n.grant_id AND t.id=n.task_id
+         JOIN hiai_message_kinds k ON k.message_id=m.id AND k.recipient_role=n.role
+         JOIN hiai_native_roles p ON p.role=n.role AND p.address=m.dest AND p.token=n.binding
+         JOIN hiai_team_runtime r ON r.singleton=1 AND r.operator=m.sender
+         WHERE m.read_at IS NULL AND m.notice_at>0 AND m.parent IS NULL
+           AND m.created BETWEEN ?1 AND ?2 AND m.route IN (SELECT value FROM json_each(?3))
+           AND n.grant_id=?4 AND n.phase='done' AND n.version>0
+           AND m.request_key='hiai-task-'||m.id AND k.kind='task' AND k.silent=0 AND m.seq>p.after_seq
+           AND json_extract(t.data,'$.id')=t.id AND json_extract(t.data,'$.root')=t.root_id
+           AND json_extract(t.data,'$.version')>=n.version
+           AND json_extract(t.data,'$.state') IN ('done','cancelled')
+           AND EXISTS (
+             SELECT 1 FROM hiai_coord_log l JOIN json_each(l.doc) a
+             WHERE l.grant_id=n.grant_id AND l.family='task' AND l.item=t.id
+               AND l.task_id=t.id AND l.revision=n.version
+               AND json_extract(a.value,'$.role')=n.role
+               AND json_extract(a.value,'$.address')=n.dest
+               AND json_extract(a.value,'$.binding')=n.binding
+           ) AND EXISTS (
+             SELECT 1 FROM hiai_task_events e JOIN hiai_coord_log end_event
+               ON end_event.grant_id=e.grant_id AND end_event.family='task' AND end_event.item=e.task_id
+              AND end_event.task_id=e.task_id AND end_event.revision=json_extract(t.data,'$.version')
+              AND end_event.actor=e.actor AND end_event.kind='task.'||e.kind AND end_event.at_ms=e.at_ms
+             WHERE e.grant_id=t.grant_id AND e.root_id=t.root_id AND e.task_id=t.id
+               AND e.kind=CASE json_extract(t.data,'$.state') WHEN 'done' THEN 'approve' ELSE 'cancel' END
+           )",
+        params![from,until,health_list("host"),grant],|r|r.get(0)
+    )?)
+}
+
 fn project(db: &Store, profile: &Profile, from: i64, at: i64, live: bool) -> Result<Project> {
     let mut issues = Vec::new();
     let info = team::status(db);
@@ -234,16 +291,16 @@ fn project(db: &Store, profile: &Profile, from: i64, at: i64, live: bool) -> Res
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    let closed = completed_notices(db, profile, from, at - HOUR).unwrap_or_else(|_| "[]".into());
     let mut incidents = db.conn.prepare(
         "WITH open AS (
            SELECT seq,CASE
-             WHEN NOT ?6 AND (route IN ('delivery_unknown','push_failed','team_failed','stored_offline','wake_attention')
-               OR (route='retry_pending' AND created<=?7)) THEN 1
-             WHEN created<=?2 AND route IN
-               ('wake_pending','wake_queued','wake_deferred','codex_queued','codex_resumed',
-                'agentapi_accepted','hook_signal','hook_notice','hook_pending','codex_steered') THEN 2
-             WHEN (route IN ('team_queued','team_running') AND created<=?3)
-               OR (route IN ('pushing','waking','steering') AND created<=?4) THEN 3
+             WHEN NOT ?6 AND (route IN (SELECT value FROM json_each(?8))
+               OR (route IN (SELECT value FROM json_each(?9)) AND created<=?7)) THEN 1
+             WHEN created<=?2 AND route IN (SELECT value FROM json_each(?10))
+               AND seq NOT IN (SELECT value FROM json_each(?13)) THEN 2
+             WHEN (route IN (SELECT value FROM json_each(?11)) AND created<=?3)
+               OR (route IN (SELECT value FROM json_each(?12)) AND created<=?4) THEN 3
              END incident
            FROM messages WHERE read_at IS NULL AND created BETWEEN ?1 AND ?5
              AND NOT (sender GLOB 'operator:*' AND coalesce(request_key,'') GLOB 'hiai-health-*')
@@ -256,7 +313,13 @@ fn project(db: &Store, profile: &Profile, from: i64, at: i64, live: bool) -> Res
             at - 600_000,
             at,
             live,
-            at - live::RETRY_MS
+            at - live::RETRY_MS,
+            health_list("incident"),
+            health_list("retry"),
+            health_list("backlog"),
+            health_list("managed"),
+            health_list("inflight"),
+            closed
         ],
         |r| {
             let code = match r.get::<_, i64>(0)? {

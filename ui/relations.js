@@ -4,7 +4,10 @@
 // thread identity and absolute paths never enter the layout.
 const Relations=(()=>{
   const key=(a,b)=>JSON.stringify(a<b?[a,b]:[b,a]);
-  const decay=ms=>.90**(Math.max(0,ms)/3600000);
+  // Match the history snapshot in src/traffic.rs. Direction does not matter.
+  const operatorHalfLife=10*60_000,roleHalfLife=60*60_000;
+  const halfLife=(a,b)=>a==='operator'||b==='operator'?operatorHalfLife:roleHalfLife;
+  const decay=(ms,period)=>.5**(Math.max(0,ms)/period);
   // A snapshot includes the current bindings' entire history as pair totals.
   // Deltas add new edges and adjust only edges whose failure flag flipped.
   // The replay buffer is never added to a snapshot's pair totals.
@@ -13,25 +16,27 @@ const Relations=(()=>{
     const pairs=new Map();
     if(gravity){
       if(!Number.isFinite(gravity.at)||!Array.isArray(gravity.pairs))throw Error('invalid gravity snapshot');
-      const cool=decay(now-gravity.at);
       for(const p of gravity.pairs){
         if(!Number.isFinite(p.mass)||p.mass<0||p.from===p.to)throw Error('invalid gravity pair');
-        pairs.set(key(p.from,p.to),p.mass*cool)
+        const period=halfLife(p.from,p.to);
+        pairs.set(key(p.from,p.to),{period,mass:p.mass*decay(now-gravity.at,period)})
       }
     }else{
       if(previous){
-        const cool=decay(now-previous.now);
-        for(const [k,v] of previous.pairs)pairs.set(k,v*cool)
+        for(const [k,{mass,period}] of previous.pairs){
+          pairs.set(k,{period,mass:mass*decay(now-previous.now,period)})
+        }
       }
       function adjust(m,sign){
         if(m.from===m.to||!Number.isFinite(m.ts))return;
-        const id=key(m.from,m.to);
-        pairs.set(id,Math.max(0,(pairs.get(id)||0)+sign*decay(now-m.ts)))
+        const id=key(m.from,m.to),period=halfLife(m.from,m.to);
+        const mass=Math.max(0,(pairs.get(id)?.mass||0)+sign*decay(now-m.ts,period));
+        pairs.set(id,{period,mass})
       }
       for(const m of corrections)adjust(m,m.fail?-1:1);
       for(const m of history)if(!m.fail)adjust(m,1)
     }
-    return {now,pairs,pair:(a,b)=>pairs.get(key(a,b))||0}
+    return {now,pairs,pair:(a,b)=>pairs.get(key(a,b))?.mass||0}
   }
   // Stage one pull privately. A later page can correct an earlier arrival
   // before it animates, without mutating the last committed frame on abort.
@@ -141,17 +146,18 @@ const Relations=(()=>{
     let age=0;
     // Settle the initial snapshot without animating old traffic. Subsequent
     // snapshots inherit position and velocity, never a list of groups.
-    if(!reuse)for(let i=0;i<100;i++)integrate(1/60,1,true);
+    if(!reuse)for(let i=0;i<100;i++)integrate(1/60,1,1,true);
     function advance(dt,now){
       if(!(dt>0)||!Number.isFinite(dt))return;
       age=Math.max(age+dt*1000,Number.isFinite(now)?now-t.links.now:0);
-      const cool=decay(age),elapsed=Math.min(.25,dt);
+      const operatorCool=decay(age,operatorHalfLife),roleCool=decay(age,roleHalfLife);
+      const elapsed=Math.min(.25,dt);
       const steps=Math.ceil(elapsed*60),step=elapsed/steps;
       for(let i=0;i<steps;i++){
-        motion.seconds+=step;integrate(step,cool,false)
+        motion.seconds+=step;integrate(step,operatorCool,roleCool,false)
       }
     }
-    function integrate(dt,cool,initial){
+    function integrate(dt,operatorCool,roleCool,initial){
       const s=motion.seconds;
       for(const p of nodes){
         const k=p.seed,amp=initial?0:drift;
@@ -163,7 +169,7 @@ const Relations=(()=>{
       for(const e of edges){
         const {a,b,fixed}=e;
         const dx=b.x-a.x,dy=b.y-a.y,d2=dx*dx+dy*dy;
-        const weight=e.mass*cool;
+        const weight=e.mass*(fixed?operatorCool:roleCool);
         // A softened spring with short-range pressure. Pair forces add; they
         // are never divided by the number of partners. No component sorting.
         const pull=(1.4*weight+e.bias)/Math.sqrt(1+d2/(1.6*gap*gap));

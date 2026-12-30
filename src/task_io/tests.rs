@@ -3,6 +3,47 @@ use crate::cli::{Action, Cli};
 use clap::Parser;
 
 #[test]
+fn all_business_channels_share_warning_and_redaction_policy() {
+    for channel in [
+        notices::Channel::Task,
+        notices::Channel::Discussion,
+        notices::Channel::Coordination,
+    ] {
+        for (status, warning) in [
+            ("hook_notice", None),
+            ("agentapi_accepted", None),
+            ("read", None),
+            ("retry_pending", None),
+            ("delivery_unknown", Some("不会自动重投")),
+            ("push_failed", Some("投递失败")),
+            ("wake_attention", Some("暂未唤醒")),
+            ("untrusted-code", Some("状态暂不可用")),
+        ] {
+            let mut view = json!({"committed":true});
+            channel.publish(
+                &mut view,
+                vec![json!({"status":status,"role":"member","task_id":"unrelated-id"})],
+                false,
+            );
+            assert_eq!(view["committed"], true);
+            assert_eq!(
+                view["notifications"][0]["status"],
+                crate::delivery::status::code(status)
+            );
+            assert!(!view.to_string().contains("untrusted-code"));
+            if channel != notices::Channel::Task {
+                assert!(!view.to_string().contains("unrelated-id"))
+            }
+            if let Some(msg) = warning {
+                assert!(view["notification_warning"].as_str().unwrap().contains(msg));
+            } else {
+                assert!(view.get("notification_warning").is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn notification_warning_keeps_the_committed_task_and_uncertain_receipt_distinct() {
     let task = json!({"state":"working","version":3});
     let mut result = json!({"task":task,"duplicate":false});
@@ -10,7 +51,7 @@ fn notification_warning_keeps_the_committed_task_and_uncertain_receipt_distinct(
         json!({"status":"codex_queued","role":"first"}),
         json!({"status":"delivery_unknown","role":"private-role","task_id":"private-id"}),
     ];
-    report_notifications(&mut result, notices.clone(), false);
+    notices::Channel::Task.publish(&mut result, notices.clone(), false);
     assert_eq!(result["task"], task);
     assert_eq!(result["duplicate"], false);
     assert_eq!(result["notifications"], Value::Array(notices));
@@ -37,7 +78,7 @@ fn notification_warning_distinguishes_failure_mixed_results_and_ordinary_waits()
             .iter()
             .map(|status| json!({"status":status}))
             .collect();
-        report_notifications(&mut result, notices, incomplete);
+        notices::Channel::Task.publish(&mut result, notices, incomplete);
         result
     };
     for status in ["push_failed", "team_failed"] {

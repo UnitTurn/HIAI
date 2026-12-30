@@ -38,6 +38,19 @@ fn initial() -> State {
 }
 
 #[test]
+fn status_never_echoes_a_foreign_alert_route() {
+    let mut state = initial();
+    state.receipt = Some(Receipt {
+        at_ms: 1,
+        message_id: Uuid::new_v4().to_string(),
+        route: "foreign-private-route".into(),
+    });
+    let shown = describe(Some(&state), true);
+    assert_eq!(shown["last_alert"]["route"], "unknown");
+    assert!(!shown.to_string().contains("foreign-private"));
+}
+
+#[test]
 fn interval_restarts_and_incident_lifecycle() -> Result<()> {
     let mut state = initial();
     let calls = Cell::new(0);

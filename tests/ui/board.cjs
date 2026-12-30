@@ -13,6 +13,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const { DatabaseSync } = require('node:sqlite');
 const root = path.resolve(__dirname, '../..');
+const {states:deliveryStates} = require('./delivery-fixture.cjs');
 const { chromium } = require(require.resolve('playwright-core', {
   paths: [__dirname, path.join(root, '.local/uiqa')]
 }));
@@ -228,6 +229,10 @@ async function viewer(browser, board, data, options = {}) {
       document.execCommand = (cmd, ...args) => /^copy$/i.test(cmd) ? false : exec(cmd, ...args);
     });
     await manager.goto(admin.url, {waitUntil:'domcontentloaded'});
+    // Use the embedded production script, independent of the fixture server.
+    const codes = Object.keys(deliveryStates).filter(code => deliveryStates[code].notification);
+    const labels = await manager.evaluate(keys => keys.map(key => Delivery.get(key).label), codes);
+    assert.deepEqual(labels, codes.map(code => deliveryStates[code].label));
     const link = manager.locator('#openBoard');
     await manager.waitForFunction(() => !!document.querySelector('#openBoard[href^="http://127.0.0.1:"]'));
     assert.ok(await link.getAttribute('href') === board.url, 'wrong board destination');
@@ -267,6 +272,8 @@ async function exercise(browser, admin, board, data) {
   // credential to the board, even from the test harness.
   assert.equal((await api(admin, '/api/projects', undefined, board.key)).status, 403);
   const linked = await viewer(browser, board, data, {admin});
+  assert.equal(await linked.page.evaluate(() => typeof Delivery), 'undefined');
+  assert.equal(await linked.page.locator('script[src="/delivery.js"]').count(), 0);
   const denied = await linked.page.evaluate(async key => {
     const res = await fetch('/api/projects', {headers:{Authorization:'Bearer ' + key}});
     return res.status;

@@ -357,8 +357,7 @@ function renderChat(restore=false){
     const answered=new Set(list.filter(x=>x.parent).map(x=>x.parent));
     box.innerHTML=list.map(x=>{
       const mine=x.from==='operator',other=!mine&&x.to!=='operator';
-      const native=members().find(peer=>peer.role===x.to)?.mode==='native';
-      const progress=Comms.presentation(x,native,answered.has(x.id));
+      const progress=Comms.presentation(x,answered.has(x.id));
       return '<div class="bubble t'+Math.max(0,index(x.from))%4+(mine?' mine':'')+'">'+
         '<div class="by"><strong>'+esc(label(x.from))+(other?' → '+esc(label(x.to)):'')+'</strong>'+Comms.badge(x)+asTime(x.time)+'</div>'+
         '<div class="content">'+esc(x.body)+'</div>'+progress+(x.error?'<div class="failed">'+esc(x.error)+'</div>':'')+'</div>'
@@ -383,7 +382,7 @@ function renderHistory(){
   const answered=new Set(chat?rows.filter(x=>x.parent).map(x=>x.parent):[]);
   $('history').innerHTML=rows.map(x=>
     '<div class="record">'+asTime(x.time,true)+'<label>'+esc(chat?label(x.from)+' → '+label(x.to):x.role?label(x.role):'团队')+'</label><p>'+(chat?Comms.badge(x):'')+esc(chat?x.body:x.text)+
-    (chat?Comms.presentation(x,members().some(m=>m.role===x.to&&m.mode==='native'),answered.has(x.id),true):'')+
+    (chat?Comms.presentation(x,answered.has(x.id)):'')+
     (x.error?'<br><span class="error">'+esc(x.error)+'</span>':'')+'</p></div>'
   ).join('')||'<div class="blank">这里还没有记录</div>'
 }
@@ -398,8 +397,8 @@ function send(){
     const same=selected===role&&draftKey(role)===id&&Comms.same(args,{body:$('input').value,to:$('relay').value,...Comms.draft()});
     if(same){$('input').value='';if(!to)$('notifyResult').checked=false}
     if(result.duplicate)toast('这条请求已提交，没有重复发送');
-    else if(Comms.silent(result))toast(routeText('silent'));
-    else if(result.native)toast(routeText(result.route));
+    else if(Comms.silent(result))toast(Delivery.get('silent').label);
+    else if(result.native)toast(Delivery.describe(Delivery.get(result.route)));
     else if(to)toast('转交完成，已收到'+label(to)+'的反馈');
     if(to&&same)$('relay').value=''
   })

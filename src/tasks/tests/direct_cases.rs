@@ -28,6 +28,102 @@ fn codex_submit(db: &mut Store, to: Peer) -> Result<String> {
 }
 
 #[test]
+fn completed_notice_is_not_actionable_but_is_still_unread() -> Result<()> {
+    fixture(
+        "completed_notice_is_not_actionable_but_is_still_unread",
+        |mut lab| {
+            let (sender, recipient) = (lab.a, lab.b);
+            let mut original = Vec::new();
+            for closed in [true, false, true] {
+                let lease = arm(&mut lab.db, recipient)?;
+                let created = task(&task_io::execute(&lab.db.root, Some(sender), new("@dev"))?);
+                let ids = take(&mut lab.db, recipient, &lease)?;
+                assert_eq!(
+                    array(&direct::render(&lab.db, recipient, &ids)?)?[0]["mode"],
+                    "prefetch"
+                );
+                original.push(ids[0].clone());
+                if closed {
+                    let started =
+                        task(&lab.call(Some(recipient), change(&created, "start", json!({})))?);
+                    let submitted = task(&lab.call(
+                        Some(recipient),
+                        change(&started, "submit", json!({"result":"ok"})),
+                    )?);
+                    lab.call(Some(sender), change(&submitted, "approve", json!({})))?;
+                }
+            }
+            lab.db
+                .record(mail(sender, recipient, "ordinary", "ordinary"))?;
+            let hour = 3_600_000;
+            let at = now();
+            lab.db.conn.execute(
+            "UPDATE messages SET created=?1,notice_at=?1,route=CASE WHEN id=?2 THEN 'delivery_unknown' ELSE 'agentapi_accepted' END",
+            params![at-2*hour,original[2]]
+        )?;
+            lab.db.record_classified(
+                mail(sender, recipient, "quiet", "quiet"),
+                Kind::Info,
+                true,
+            )?;
+            lab.db.record(mail(sender, recipient, "recent", "recent"))?;
+            let profile = Profile::discover()?;
+            let pin = crate::native_roles::pins(&lab.db.conn)?
+                .into_iter()
+                .find(|p| p.peer == recipient)
+                .unwrap();
+            let state = json!({"version":1,"from_ms":at-3*hour,"target":{"project":lab.grant,
+            "role":pin.role,"address":recipient.to_string(),"binding":pin.token},"blocked":false});
+            profile.save_health(&serde_json::to_vec(&state)?, false)?;
+            let check = |expected: u64| -> Result<()> {
+                let report = crate::health::command(Some(crate::health::Command::Check), None)?;
+                let report = &report["report"];
+                assert_eq!(report["projects"], 1);
+                assert_eq!(report["unread"], 5);
+                assert_eq!(report["silent_unread"], 1);
+                let count = |kind: &str| {
+                    report["issues"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|s| s["code"] == kind)
+                        .map(|s| s["count"].as_u64().unwrap())
+                        .sum::<u64>()
+                };
+                assert_eq!(count("backlog"), expected);
+                assert_eq!(count("delivery"), 1);
+                assert_eq!(lab.count("messages")?, 6);
+                assert!(
+                    original
+                        .iter()
+                        .all(|id| lab.db.get(recipient, id).unwrap().read_ms.is_none())
+                );
+                Ok(())
+            };
+            // Ordinary + still-open task. An unknown delivery remains actionable
+            // even when the task was completed through a separate workflow.
+            check(2)?;
+            lab.db.conn.execute(
+                "UPDATE hiai_task_notices SET version=99 WHERE message_id=?",
+                [&original[0]],
+            )?;
+            check(3)?;
+            lab.db.conn.execute(
+                "UPDATE hiai_task_notices SET version=1,binding=? WHERE message_id=?",
+                params![Uuid::new_v4().to_string(), original[0]],
+            )?;
+            check(3)?;
+            lab.db.conn.execute(
+                "UPDATE hiai_task_notices SET binding=? WHERE message_id=?",
+                params![pin.token, original[0]],
+            )?;
+            lab.db.conn.execute("DROP TABLE hiai_coord_log", [])?;
+            check(3)
+        },
+    )
+}
+
+#[test]
 fn stop_includes_bounded_reference_pages_and_drains_without_a_new_send() -> Result<()> {
     fixture(
         "stop_includes_bounded_reference_pages_and_drains_without_a_new_send",

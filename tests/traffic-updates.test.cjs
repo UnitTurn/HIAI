@@ -5,6 +5,7 @@ const assert=require('node:assert/strict');
 const {readFileSync}=require('node:fs');
 const {join}=require('node:path');
 const vm=require('node:vm');
+const {states,script}=require('./ui/delivery-fixture.cjs');
 const source=name=>readFileSync(join(__dirname,'../ui/'+name+'.js'),'utf8');
 const at=1810000000000,hour=3600000;
 const page=(cursor,messages=[],updates=[],extra={})=>({
@@ -13,6 +14,25 @@ const page=(cursor,messages=[],updates=[],extra={})=>({
 const edge=(seq,fail=false)=>({seq,ts:at,from:'r0',to:'r1',fail});
 const anon={status:m=>({fail:m.fail})};
 const mass=s=>s.links.pair('r1','r0');
+
+test('management notifications use exactly the public outcomes and never echo unknown codes',()=>{
+  const d=vm.runInNewContext(script+'Delivery');
+  const notices=Object.entries(states).filter(([,s])=>s.notification);
+  assert.equal(notices.length,19);
+  for(const [code,state] of notices){
+    const text=d.notices([{role:'a',status:code},{role:'b',status:code}],r=>'@'+r);
+    assert.equal(text,'@a、@b '+state.label+' · '+state.detail);
+    assert.equal(d.get(code).failure===true,state.failure===true)
+  }
+  for(const status of ['unknown','constructor','__proto__','<b>untrusted</b>','team_replied',undefined,{}]){
+    assert.equal(d.notices([{role:'a',status}],r=>r),'a '+states.unknown.label+' · '+states.unknown.detail)
+  }
+  assert.equal(d.notices(null,String),'');
+  assert.equal(d.get('delivery_unknown').phase,'unknown');
+  assert.equal(d.get('delivery_unknown').failure,true);
+  assert.equal(d.get('codex_queued').phase,'host');
+  assert.equal(d.get('agentapi_accepted').phase,'host')
+});
 
 test('same-cursor corrections adjust only the original decayed mass, once per flip',()=>{
   let now=at;
@@ -24,15 +44,15 @@ test('same-cursor corrections adjust only the original decayed mass, once per fl
   const pull=r.traffic('p',initial,anon);
   const failed=page(8,[],[{seq:8,fail:true},{seq:8,fail:true},{seq:7,fail:true}]);
   const corrected=pull.accept(failed);
-  assert.equal(mass(corrected),9);
+  assert.equal(mass(corrected),5);
   assert.notEqual(corrected.revision,initial.revision);
   assert.equal(initial.latest[0].fail,false,'an aborted pull must leave the committed cache intact');
   const repeated=pull.accept(failed);
-  assert.equal(mass(repeated),9);
+  assert.equal(mass(repeated),5);
   assert.equal(repeated.revision,corrected.revision);
   now+=hour;
   const restored=pull.accept(page(8,[],[{seq:8,fail:false}]));
-  assert.ok(Math.abs(mass(restored)-11*.81)<1e-10);
+  assert.equal(mass(restored),11*.25);
   assert.equal(pull.arrivals.length,0);
 });
 
@@ -101,7 +121,7 @@ test('workbench patches the same feed button without sending signals or losing r
   const project={id:'p',name:'Team',members:2,state:'ready'};
   let response;
   const {Gravity,Comms}=vm.runInNewContext(
-    ['relations','app','bindings','gravity','comms'].map(source).join('\n')+'\n;({Gravity,Comms})',{
+    script+['relations','app','bindings','gravity','comms'].map(source).join('\n')+'\n;({Gravity,Comms})',{
       document:{getElementById:get,createElement:element,querySelectorAll:()=>[],addEventListener(){},hidden:true},
       window:{addEventListener(){},dispatchEvent:e=>events.push(e.detail)},innerWidth:1000,
       ResizeObserver:class{observe(){}},CustomEvent:class{constructor(_,e){this.detail=e.detail}},Option:class{},
@@ -115,14 +135,12 @@ test('workbench patches the same feed button without sending signals or losing r
     return get('spaceFeed').children[0]
   }
   const line=await apply(page(1,[{...edge(1),route:'push_failed'}]));
-  assert.equal(line.querySelector('span').textContent,'通知失败');
-  for(const [route,label,fail] of [
-    ['delivery_unknown','结果待确认',true],['team_failed','托管失败',true],['retry_pending','恢复中',false],
-    ['agentapi_accepted','已通知',false],['silent','静默',false],['read','已签收',false],['replied','已回复',false]
-  ]){
+  assert.equal(line.querySelector('span').textContent,states.push_failed.label);
+  for(const [route,{label,failure:fail}] of [...Object.entries(states),['<opaque>',states.unknown]]){
     assert.equal(await apply(page(1,[],[{seq:1,route}])),line);
     assert.equal(line.querySelector('span').textContent,label);
     assert.ok(line['aria-label'].includes(label));
+    assert.ok(!line['aria-label'].includes('<opaque>'));
     assert.equal(line.style['--ink'],fail?'#ff866c':'blue')
   }
   assert.equal(events.length,0);
@@ -131,33 +149,37 @@ test('workbench patches the same feed button without sending signals or losing r
   assert.deepEqual(events.map(e=>[e.seq,e.replay]),[[2,false]]);
   const quiet={silent:true,kind:'info',route:'read',read_at:at};
   assert.match(Comms.badge(quiet),/知会 · 静默/);
-  assert.equal(Comms.progress(quiet,true,false),'已签收');
-  assert.equal(Comms.progress(quiet,true,true),'已回复');
-  assert.equal(Comms.progress({route:'read',read_at:null},true,false),'签收待确认');
-  assert.equal(Comms.progress({parent:'m1',route:'read'},true,false),'');
-  assert.match(Comms.progress({route:'retry_pending'},true,false),/恢复中/);
-  assert.match(Comms.progress({route:'delivery_unknown'},true,false),/结果待确认/);
-  assert.match(Comms.progress({route:'team_failed'},false,false),/托管处理失败/)
+  assert.equal(Comms.outcome(quiet,false).label,'已签收');
+  assert.equal(Comms.outcome(quiet,true).label,'已回复');
+  assert.equal(Comms.outcome({route:'read',read_at:null}).label,'签收待确认');
+  assert.equal(Comms.outcome({parent:'m1',route:'read'}),null);
+  for(const route of ['retry_pending','delivery_unknown','team_failed','stored_offline']){
+    assert.ok(Comms.presentation({route}).includes(states[route].detail))
+  }
+  assert.ok(Comms.presentation({route:'<opaque>'}).includes(states.unknown.label));
+  assert.doesNotMatch(Comms.presentation({route:'<opaque>'}),/opaque|已保存|已签收/)
 });
 
 test('delivery is a bounded preparation label independent of per-message receipt and route',()=>{
   const node={append(){}};
-  const {presentation}=vm.runInNewContext(['bindings','comms'].map(source).join('\n')+'\nComms',{
+  const {presentation}=vm.runInNewContext(script+['bindings','comms'].map(source).join('\n')+'\nComms',{
     $:()=>node,document:{createElement:()=>node},Option:class{},esc:String,stamp:()=> '12:34'
   });
   const packet={mode:'prefetch',batch_size:4,truncated:true};
   const item={delivery:packet,route:'codex_queued',notice_at:at,read_at:null};
-  const prepared=presentation(item,true,false);
-  assert.match(prepared,/上下文预取.*合并 4 条.*已截断.*未签收.*Codex 队列/);
+  const prepared=presentation(item);
+  assert.match(prepared,/上下文预取.*合并 4 条.*已截断.*未签收.*Codex 已排队/);
   assert.doesNotMatch(prepared,/已签收|已回复/);
-  const received=presentation({...item,read_at:at},true,true);
+  const received=presentation({...item,read_at:at},true);
   assert.match(received,/已签收 12:34.*已回复/);
   assert.doesNotMatch(received,/等待接收/);
-  assert.match(presentation({...item,parent:'parent',read_at:at},true,false),/已签收/);
-  assert.doesNotMatch(presentation({...item,route:'read'},true,false),/已签收/);
-  assert.doesNotMatch(presentation({...item,route:'silent'},true,false),/合并|预取|签收/);
+  assert.match(presentation({...item,parent:'parent',read_at:at}),/已签收/);
+  assert.doesNotMatch(presentation({...item,route:'read'}),/已签收/);
+  assert.doesNotMatch(presentation({...item,route:'silent'}),/合并|预取|签收/);
   for(const delivery of [undefined,null,{...packet,mode:'<i>'},{...packet,batch_size:0},
     {...packet,batch_size:17},{...packet,batch_size:2.5},{...packet,truncated:'true'}]){
-    assert.equal(presentation({...item,delivery},true,false,true),'')
+    const legacy=presentation({...item,delivery});
+    assert.doesNotMatch(legacy,/delivery-meta|预取|已签收/);
+    assert.ok(legacy.includes(states.codex_queued.label))
   }
 });

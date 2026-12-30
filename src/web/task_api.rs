@@ -1,11 +1,14 @@
 //! Management-origin operator access. No actor, path or native address can
 //! be selected by the client. Role actions stay in the authenticated host.
-use super::{Panel, project_id};
+use super::{
+    Panel,
+    operator::{error, in_project, keep, project_view},
+};
 use axum::{
     Json,
     extract::{State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, Uri},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -48,10 +51,6 @@ pub(super) enum Mutation {
         version: u64,
         reason: String,
     },
-}
-
-fn error(status: StatusCode, message: &'static str) -> Response {
-    (status, Json(json!({"error":message}))).into_response()
 }
 
 pub(super) async fn read(State(panel): State<Panel>, headers: HeaderMap, uri: Uri) -> Response {
@@ -101,18 +100,10 @@ pub(super) async fn write(
 
 // Project only the UI contract, even if the transport later adds diagnostic
 // metadata or internal notification identifiers to its CLI response.
-fn keep(v: &mut Value, keys: &[&str]) {
-    if let Some(obj) = v.as_object_mut() {
-        obj.retain(|k, _| keys.contains(&k.as_str()));
-    }
-}
 // Coordination needs a navigation list, never an unbudgeted copy of task
 // requirements, results, evidence or handoff bodies. Actual read/write
 // authorization is checked separately in the coordination transaction.
 fn picker(mut data: Value, id: &str) -> Response {
-    if data["actor"] != "operator" {
-        return error(StatusCode::FORBIDDEN, "无法确认操作员身份。");
-    }
     keep(&mut data, &["actor", "tasks", "members"]);
     if let Some(tasks) = data.get_mut("tasks").and_then(Value::as_array_mut) {
         tasks.retain_mut(|t| {
@@ -142,8 +133,7 @@ fn picker(mut data: Value, id: &str) -> Response {
             keep(member, &["role", "title", "mode", "host", "eligible"]);
         }
     }
-    data["project_id"] = json!(id);
-    Json(data).into_response()
+    project_view(data, id)
 }
 fn project_task(t: &mut Value) {
     keep(
@@ -192,7 +182,7 @@ fn project_task(t: &mut Value) {
     }
 }
 fn project(mut data: Value, id: &str) -> Response {
-    if data["actor"] != "operator" || !data["tasks"].is_array() || !data["members"].is_array() {
+    if !data["tasks"].is_array() || !data["members"].is_array() {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "无法确认操作员任务视图，请重新读取。",
@@ -226,10 +216,6 @@ fn project(mut data: Value, id: &str) -> Response {
             "events",
             &["id", "task_id", "at_ms", "actor", "kind", "detail"][..],
         ),
-        (
-            "notifications",
-            &["task_id", "role", "version", "status", "state", "route"][..],
-        ),
     ] {
         if let Some(rows) = data.get_mut(key).and_then(Value::as_array_mut) {
             for row in rows {
@@ -237,8 +223,7 @@ fn project(mut data: Value, id: &str) -> Response {
             }
         }
     }
-    data["project_id"] = json!(id);
-    Json(data).into_response()
+    project_view(data, id)
 }
 
 fn task_error(err: &anyhow::Error, write: bool) -> Response {
@@ -288,61 +273,4 @@ async fn execute(panel: Panel, headers: HeaderMap, request: Value, write: bool) 
         },
     )
     .await
-}
-
-pub(super) async fn in_project(
-    panel: Panel,
-    headers: HeaderMap,
-    write: bool,
-    run: impl FnOnce(&std::path::Path, &str) -> Response + Send + 'static,
-) -> Response {
-    tokio::task::spawn_blocking(move || {
-        let denied = || {
-            error(
-                StatusCode::BAD_REQUEST,
-                "项目登记无效或已变化，请重新选择项目。",
-            )
-        };
-        let Ok(id) = project_id(&headers) else {
-            return denied();
-        };
-        if headers.get_all("x-hiai-project").iter().count() != 1 {
-            return denied();
-        }
-        let Ok(root) = panel.library.resolve(id) else {
-            return denied();
-        };
-        // This is only the workbench's in-memory project guard. The core
-        // holds its own enrollment and team locks inside the transaction.
-        let guard = if write {
-            match panel.library.operation(&root) {
-                Ok(guard) => Some(guard),
-                Err(_) => return error(StatusCode::CONFLICT, "项目正在执行其他操作，请稍后重试。"),
-            }
-        } else {
-            None
-        };
-        let registered = || panel.library.resolve(id).is_ok_and(|p| p == root);
-        if write && !registered() {
-            return denied();
-        }
-        let result = run(&root, id);
-        // team.pulse can arrive while notifications are still being routed.
-        // Release the UI-only busy flag before the final catalog update.
-        if let Some(guard) = guard {
-            drop(guard);
-            super::invalidate(&panel.events);
-        }
-        if !registered() {
-            return denied();
-        }
-        result
-    })
-    .await
-    .unwrap_or_else(|_| {
-        error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "项目请求未确认，请刷新核对后重试。",
-        )
-    })
 }

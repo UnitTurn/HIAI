@@ -1,11 +1,14 @@
 //! Operator-only coordination. Never accept role reports, rollups, an actor
 //! override or a long-poll parameter on the workbench origin.
-use super::{Panel, task_api::in_project};
+use super::{
+    Panel,
+    operator::{error, in_project, keep, project_view},
+};
 use axum::{
     Json,
     extract::{State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, Uri},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -44,10 +47,6 @@ pub(super) enum Edit {
         version: u64,
         answer: String,
     },
-}
-
-fn failure(status: StatusCode, message: &'static str) -> Response {
-    (status, Json(json!({"error":message}))).into_response()
 }
 
 // axum is built without query/serde_urlencoded. Accept the same UTF-8
@@ -107,7 +106,7 @@ fn query(raw: &str) -> Option<Value> {
 
 pub(super) async fn read(State(panel): State<Panel>, headers: HeaderMap, uri: Uri) -> Response {
     let Some(request) = uri.query().and_then(query) else {
-        return failure(
+        return error(
             StatusCode::BAD_REQUEST,
             "请检查查询类型、范围、游标和字符预算。",
         );
@@ -122,22 +121,17 @@ pub(super) async fn write(
     body: Result<Json<Edit>, JsonRejection>,
 ) -> Response {
     let Ok(Json(body)) = body else {
-        return failure(
+        return error(
             StatusCode::BAD_REQUEST,
             "仅支持操作员维护记忆或答复本人待决事项。请检查字段。",
         );
     };
     if uri.query().is_some() {
-        return failure(StatusCode::BAD_REQUEST, "变更仅接受 JSON 请求体。");
+        return error(StatusCode::BAD_REQUEST, "变更仅接受 JSON 请求体。");
     }
     run(panel, headers, json!(body), true).await
 }
 
-fn keep(v: &mut Value, names: &[&str]) {
-    if let Some(obj) = v.as_object_mut() {
-        obj.retain(|k, _| names.contains(&k.as_str()))
-    }
-}
 fn memory(m: &mut Value) {
     if matches!(m["state"].as_str(), Some("active" | "superseded")) {
         keep(
@@ -206,9 +200,6 @@ fn report(r: &mut Value) {
     }
 }
 fn projection(mut value: Value, id: &str) -> Response {
-    if value["actor"] != "operator" {
-        return failure(StatusCode::FORBIDDEN, "无法确认本项目操作员身份。");
-    }
     keep(
         &mut value,
         &[
@@ -246,14 +237,7 @@ fn projection(mut value: Value, id: &str) -> Response {
             ],
         )
     }
-    for key in [
-        "memories",
-        "reports",
-        "children",
-        "events",
-        "sections",
-        "notifications",
-    ] {
+    for key in ["memories", "reports", "children", "events", "sections"] {
         if let Some(rows) = value.get_mut(key).and_then(Value::as_array_mut) {
             for row in rows {
                 match key {
@@ -272,7 +256,7 @@ fn projection(mut value: Value, id: &str) -> Response {
                     "sections" if matches!(row["kind"].as_str(), Some("revoked" | "stale")) => {
                         keep(row, &["id", "layer", "kind", "seq", "truncated"])
                     }
-                    "sections" => keep(
+                    _ => keep(
                         row,
                         &[
                             "layer",
@@ -285,13 +269,11 @@ fn projection(mut value: Value, id: &str) -> Response {
                             "truncated",
                         ],
                     ),
-                    _ => keep(row, &["role", "status"]),
                 }
             }
         }
     }
-    value["project_id"] = json!(id);
-    Json(value).into_response()
+    project_view(value, id)
 }
 async fn run(panel: Panel, headers: HeaderMap, request: Value, write: bool) -> Response {
     in_project(
@@ -341,7 +323,7 @@ async fn run(panel: Panel, headers: HeaderMap, request: Value, write: bool) -> R
                 } else {
                     "无法读取协作资料，请核对项目及团队状态后重试。"
                 };
-                failure(
+                error(
                     if write {
                         StatusCode::CONFLICT
                     } else {

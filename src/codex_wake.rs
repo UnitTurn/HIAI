@@ -66,13 +66,7 @@ fn command(root: &Path) -> Result<Command> {
 }
 
 fn receipt(peer: Peer, stdout: &[u8], stderr: &[u8]) -> Queue {
-    let suffix = format!(" for thread {}.", peer.id);
-    let id = std::str::from_utf8(stdout)
-        .ok()
-        .and_then(|s| s.trim().strip_prefix("Queued message "))
-        .and_then(|s| s.strip_suffix(&suffix))
-        .filter(|id| valid_id(id));
-    let Some(native_id) = id else {
+    let Some(native_id) = transport::codex_queue_id(stdout, peer) else {
         return Queue::Uncertain;
     };
     // Exit 0 means queued, not resumed. Only an explicit no-daemon warning

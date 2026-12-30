@@ -4,6 +4,10 @@ The tested development target is Windows x64. The workbench is embedded in the R
 
 ## Local checks
 
+For delivery changes, test what a recipient can observe across ordinary messages, tasks, discussion requests and reports. Include host acceptance without a read receipt, an uncertain submission, and a confirmed failure before submission. Keep routing and retry decisions in the shared delivery code. Keep host command construction and response parsing in the relevant adapter. Use the shared status definitions for the workbench.
+
+When replacing a test, name the behavior that remains covered or the obsolete behavior being retired. Prefer a scenario at a stable interface over assertions about file layout or private function names.
+
 Use a recent stable Rust toolchain with the MSVC target, the C++ build tools and a Windows SDK. Run these commands from the repository root.
 
 Use a temporary directory **outside any project** for command-line tests. Check `TEMP`, `TMP` and `TMPDIR` before overriding them. The CLI searches parent directories for `.hiai`, `.git` and `team.toml` when a caller omits `--project`. An empty directory inside a working project can therefore resolve to the parent mailbox. Keep temporary test homes and mailboxes separate from the development team.

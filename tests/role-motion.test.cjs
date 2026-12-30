@@ -33,11 +33,20 @@ test('an exchange pulls its endpoints together smoothly, a conversation pulls ha
   const near=pair(many);
   tick(many,1.5,65);
   assert(pair(many)<near+5,'the group split before an ordinary reply');
-  tick(many,24*3600,24*3600+16);
+  tick(many,4*3600,4*3600+16);
   assert(pair(many)>near+20&&pair(many)<pair(rest)-25);
-  tick(many,72*3600,72*3600+15);
+  tick(many,12*3600,12*3600+15);
   assert(Math.abs(pair(many)-pair(rest))<20);
   assert(many.scale>.99)
+});
+test('a running scene cools operator edges faster than role edges without refreshing',()=>{
+  const t=group(null,[message(start,'operator','r0'),message(start,'r1','r3')]);
+  t.motion.advance(1/60,start+600000);
+  assert.equal(t.members[0].light,.5);
+  t.motion.advance(1/60,start+3600000);
+  assert.equal(t.members[0].light,1/64);
+  assert.equal(t.members[1].light,.5);
+  assert.equal(t.members[3].light,.5)
 });
 test('idle movement is relative, independent of status strings, and bounded',()=>{
   const t=group(),before=points(t);

@@ -1,22 +1,6 @@
 "use strict";
 
 const nativeHost=host=>({codex:'Codex',agy:'AGY 桌面版','agy-cli':'AGY CLI'})[host]||host;
-function routeText(route){
-  return ({
-    silent:'已静默存入收件箱',
-    hook_signal:'已通知原会话，等待回复',peer_signal:'已通知原会话，等待回复',
-    hook_notice:'已通知原会话，等待回复',codex_queued:'已进入 Codex 队列，等待接收',
-    waking:'正在唤醒原会话',wake_pending:'等待唤醒确认',wake_queued:'已进入原生队列，等待唤醒',
-    wake_deferred:'已保存，等待原会话接收',codex_resumed:'原会话已恢复，等待签收',
-    wake_attention:'已唤醒，需在原会话确认',
-    steering:'正在通知当前轮次',codex_steered:'已提交至当前轮次，等待签收',
-    agentapi_accepted:'AGY 已接收通知，等待回复',hook_pending:'已保存，等待原会话在安全点接收',
-    stored_offline:'会话离线，已保存消息',push_failed:'已保存消息，原会话通知失败',
-    retry_pending:'已保存消息，通知自动恢复中，请勿重复发送',
-    delivery_unknown:'已保存消息，通知结果待确认，请勿重复发送',
-    team_failed:'托管处理失败',read:'已签收',replied:'已回复'
-  })[route]||'已存入原会话收件箱'
-}
 function sessionState(p){
   if(p.sleeping||p.lifecycle==='sleeping')return '休眠';
   return ({active:'工作中',present:'已登记',idle:'空闲',ended:'已离线',known:'已知',waiting:'等待中',busy:'忙碌'})[p.lifecycle]||p.lifecycle

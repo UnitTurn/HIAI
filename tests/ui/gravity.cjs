@@ -14,6 +14,8 @@ const usageSample = require('./usage-fixture.cjs');
 const workloadSample = require('./workload-fixture.cjs');
 const taskFixture = require('./task-fixture.cjs');
 const collabFixture = require('./collab-fixture.cjs');
+const deliveryFixture = require('./delivery-fixture.cjs');
+const outcomes=deliveryFixture.states;
 const ui = path.resolve(__dirname, '../../ui');
 const shots = process.argv.includes('--shots');
 const shotDir=process.env.HIAI_QA_SHOTS||path.join(__dirname,'../../target/ui-shots');
@@ -154,7 +156,7 @@ function fixture(scenario) {
       assert.ok(type,'unexpected asset type '+asset);
       const f=path.join(ui,asset);
       assert.ok(fs.lstatSync(f).isFile(),'regular UI asset only');
-      res.writeHead(200,{'Content-Type':type});res.end(fs.readFileSync(f));return
+      res.writeHead(200,{'Content-Type':type});res.end(asset==='delivery.js'?deliveryFixture.script:fs.readFileSync(f));return
     }
     assert.equal(req.headers.authorization,'Bearer '+secret,'unexpected authorization');
     const project=req.headers['x-hiai-project'],after=req.headers['x-hiai-after'],gen=req.headers['x-hiai-generation'];
@@ -194,6 +196,9 @@ function fixture(scenario) {
     if(route==='/api/tasks'||route==='/api/discuss'||route==='/api/capabilities'||route==='/api/coord'){
       const api=route==='/api/coord'?s.coord:route==='/api/tasks'?s.desk:s.collab;assert.ok(api);
       const output=api.handle(req.method,url,payload,s.collab);
+      if(req.method==='POST'&&['rework','request','answer'].includes(payload.op)){
+        output.notifications=[...output.notifications,...deliveryFixture.mixedNotices()]
+      }
       if(deferred?.id===project&&deferred.route===route){const wait=deferred.waiting;deferred=null;await wait}
       return json(output)
     }
@@ -554,7 +559,8 @@ async function checkSignals(page,f){
   assert.ok(!feed.includes('仅限对话区')&&!feed.includes('新增内容')&&!feed.includes('data-nonmarkup'));
   const record=page.locator('#spaceFeed [data-project-id="'+a+'"][data-replay="'+msg.seq+'"]');
   await record.focus();
-  for(const [route,label] of [['retry_pending','恢复中'],['push_failed','通知失败'],['delivery_unknown','结果待确认'],['read','已签收']]){
+  for(const route of ['retry_pending','push_failed','delivery_unknown','untrusted-example','read']){
+    const {label}=outcomes[route]||outcomes.unknown;
     const pageData=await trafficAfter(f,page,a,()=>{f.states.get(a).traffic.at(-1).route=route});
     assert.equal(pageData.messages.length,0);
     assert.equal(await record.locator('span').textContent(),label);
@@ -723,16 +729,13 @@ async function checkWake(page,f){
   await click(page,'#send');await textIs('#toast','这条请求已提交，没有重复发送');
   assert.equal(f.actions[0].payload.key,f.actions[1].payload.key);
   assert.equal(s.snap.messages.filter(m=>m.body==='等待中的草稿').length,1);
-  await textIs('#messages .bubble:last-child .native-status','正在唤醒原会话');
+  await textIs('#messages .bubble:last-child .native-status',outcomes.waking.label);
   const request=s.snap.messages.at(-1);
-  for(const [route,label] of [
-    ['wake_queued','已进入原生队列，等待唤醒'],['wake_pending','等待唤醒确认'],
-    ['wake_deferred','已保存，等待原会话接收'],['retry_pending','已保存消息，通知自动恢复中，请勿重复发送'],
-    ['push_failed','已保存消息，原会话通知失败'],['delivery_unknown','已保存消息，通知结果待确认，请勿重复发送'],
-    ['wake_attention','已唤醒，需在原会话确认'],['codex_resumed','原会话已恢复，等待签收']
-  ]){
+  for(const route of ['wake_queued','wake_pending','wake_deferred','retry_pending','push_failed','delivery_unknown','wake_attention','codex_resumed']){
     await trafficAfter(f,page,a,()=>{request.route=route});
-    await textIs('#messages .bubble:last-child .native-status',label)
+    const node=page.locator('#messages .bubble:last-child .native-status');
+    assert.ok((await node.innerText()).includes(outcomes[route].label),route);
+    assert.equal(await node.getAttribute('title'),outcomes[route].detail)
   }
   await trafficAfter(f,page,a,()=>{request.read_at=Date.now();f.nativePhase('lead','ready','active')});
   await textIs('#messages .bubble:last-child .native-status','已签收');
@@ -755,7 +758,7 @@ async function checkWake(page,f){
   assert.equal(await box.inputValue(),'转交休眠的负责人');
   assert.ok(await send.isDisabled());
   await trafficAfter(f,page,a,()=>f.nativePhase('lead','sleeping','ended'));
-  await click(page,'#send');await textIs('#toast','等待唤醒确认');
+  await click(page,'#send');await textIs('#toast',outcomes.wake_pending.label+' · '+outcomes.wake_pending.detail);
   assert.equal(f.actions.at(-1).payload.to,'lead');
   assert.equal(f.actions.at(-1).payload.action,'relay');
   await trafficAfter(f,page,a,()=>f.nativePhase('lead','offline','ended'));
@@ -825,15 +828,18 @@ async function checkKinds(page,f){
     assert.equal(latest().kind,id);assert.ok(!('notify' in latest()));
     const silent=['progress','ack'].includes(id);
     assert.equal(s.snap.messages.at(-1).silent,silent);
-    if(silent)assert.match(await last.innerText(),/已静默存入收件箱/)
+    if(silent)assert.ok((await last.innerText()).includes(outcomes.silent.label))
   }
   await kind.selectOption('result');await box.fill('复核结果已整理，详见项目记录。');
   await capture(page,'classified');
   await page.setViewportSize({width:360,height:818});await overflow(page,'mobile classified');
   await capture(page,'mobile-classified');
-  await kind.selectOption('progress');await relay.selectOption('lead');
+  await kind.selectOption('progress');await box.fill('-');await send.click();await sent();
+  assert.equal(latest().action,'send');assert.equal(latest().body,'-');
+  await relay.selectOption('lead');
   assert.ok(await kind.isHidden()&&await page.locator('#relayNotice').isVisible());
-  await box.fill('转交仍为主动');await send.click();await sent();
+  await box.fill('-');await send.click();await sent();
+  assert.equal(latest().body,'-');
   assert.equal(latest().action,'relay');assert.ok(!('kind' in latest()||'notify' in latest()));
   assert.equal(await kind.inputValue(),'progress');
   await click(page,nav('log'));await overflow(page,'mobile message log');
@@ -1429,7 +1435,7 @@ async function run(browser,key){
 }
 
 (async()=>{
-  const selected=mode?[mode]:Object.keys(cases);
+  const selected=mode?mode.split(','):Object.keys(cases);
   assert.ok(selected.every(k=>Object.hasOwn(cases,k)),'unknown --case');
   const exe=[process.env.HIAI_QA_CHROME,'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
     'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe','/usr/bin/chromium','/usr/bin/google-chrome'].filter(Boolean).find(x=>fs.existsSync(x));

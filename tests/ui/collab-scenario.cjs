@@ -58,6 +58,7 @@ module.exports=async function checkCollaboration(page,f,tools){
   await click(page,'#roomSend');await messages.locator('[data-seq="6"]').waitFor();
   assert.deepEqual(written('request')[0].payload.targets,['@review']);
   assert.match(await page.locator('#collabNote').innerText(),/结果待确认/);
+  await require('./delivery-fixture.cjs').checkNotices(page.locator('#collabNote'));
   assert.equal(await messages.locator('.c-post').count(),6);
 
   await topic('长记录').click();await title('长记录');

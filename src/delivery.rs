@@ -1,5 +1,7 @@
-//! A managed role is a dedicated native session. Sending to it is explicit,
-//! unlike an incoming notification, which must never start another model turn.
+//! Managed execution is explicit. All original-session notifications, including
+//! replies and business outboxes, use the same native delivery engine.
+mod native;
+pub(crate) mod status;
 use crate::{
     identity::{Host, Peer},
     native_roles, providers,
@@ -8,6 +10,7 @@ use crate::{
     team_registry as roster, transport,
 };
 use anyhow::{Context, Result, ensure};
+pub(crate) use native::{Origin, native, settle};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
@@ -191,7 +194,7 @@ fn execute(db: &mut Store, id: &str, wait: Duration, send: &Exchange) -> Result<
     // A reply never recursively invokes a managed peer. The relay command explicitly
     // forwards a bounded pair of messages and always terminates.
     if roster::by_peer(&db.conn, src)?.is_none() {
-        let _ = transport::dispatch(db, &answer, false);
+        let _ = native(db, &answer, false, Origin::Mailbox);
     } else {
         db.mark_read(src, &answer.id)?;
     }
@@ -286,7 +289,7 @@ pub fn dispatch(
             }
         }
     } else {
-        let result = transport::dispatch(db, m, no_push)?;
+        let result = native(db, m, no_push, Origin::Mailbox)?;
         if let Some(dest) = native_roles::active_member(db, to)? {
             team::emit(db, "sent", Some(&dest.role), "已写入原会话收件箱")?;
         } else if let Some(src) = native_roles::active_member(db, m.sender.parse()?)? {
@@ -336,7 +339,7 @@ pub fn relay(
         })?;
         if !fresh {
             return Ok(
-                json!({"duplicate":true,"id":first.id,"route":first.route,"state":"already_submitted"}),
+                json!({"duplicate":true,"id":first.id,"route":status::code(&first.route),"state":"already_submitted"}),
             );
         }
         reserve(db, &first, &rev)?;
@@ -344,11 +347,11 @@ pub fn relay(
     } else {
         // Request a real reply from the original host and correlate it by ID.
         // Never resume or synthesize a reply on behalf of a native member.
-        let asked = crate::cli::send(
+        let asked = crate::mailbox::send(
             db,
             who,
             author,
-            crate::cli::Text {
+            crate::mailbox::Text {
                 text: request,
                 key: key.map(str::to_owned),
                 no_push: false,
@@ -399,11 +402,11 @@ pub fn relay(
     )?;
     team::emit(db, "relay", Some(to), &format!("收到 {from} 的转交"))?;
     if !team::managed(db, receiver)? {
-        let (route, warning) = transport::dispatch(db, &forward, false)?;
+        let (route, warning) = native(db, &forward, false, Origin::Mailbox)?;
         return Ok(
             json!({"state":"forwarded","native":true,"from":from,"to":to,
             "source_message":original.id,"message_id":forward.id,"forwarded":original.body,
-            "route":route,"warning":warning}),
+            "route":status::code(route),"warning":warning}),
         );
     }
     reserve(db, &forward, &rev)?;

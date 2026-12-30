@@ -255,10 +255,7 @@ pub(super) fn defer(db: &Store, item: &Entry, at: i64) -> Result<bool> {
 
 pub(super) fn finish(db: &Store, item: &Entry, route: &str) -> Result<()> {
     ensure!(
-        matches!(
-            route,
-            "codex_queued" | "agentapi_accepted" | "delivery_unknown"
-        ),
+        crate::delivery::status::get(route).native_final,
         "无效的推送恢复结果"
     );
     let Some(tx) = matching(db, item, true)? else {

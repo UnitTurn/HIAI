@@ -1113,11 +1113,11 @@ fn silent_notices_bypass_a_busy_model_but_never_bypass_retired_roles() -> Result
     assert_eq!(before["totals"]["by_purpose"]["handshake"], 2);
     let held = crate::delivery::admit(&db, to, false)?;
     let submit = |db: &mut Store, kind: Kind| {
-        crate::cli::send(
+        crate::mailbox::send(
             db,
             me,
             to,
-            crate::cli::Text {
+            crate::mailbox::Text {
                 text: "short local note".into(),
                 key: Some(kind.as_str().into()),
                 kind: Some(kind),
@@ -1171,15 +1171,15 @@ fn busy_and_no_push_fail_before_inserting_a_message() -> Result<()> {
     start(&db, &ready)?;
     let me = team::operator_id(&db)?.unwrap();
     let to = team::lookup(&db, "review")?;
-    let text = |no_push| crate::cli::Text {
+    let text = |no_push| crate::mailbox::Text {
         text: "test".into(),
         key: None,
         no_push,
         ..Default::default()
     };
-    assert!(crate::cli::send(&mut db, me, to, text(true), None, 0, None).is_err());
+    assert!(crate::mailbox::send(&mut db, me, to, text(true), None, 0, None).is_err());
     let lock = crate::delivery::admit(&db, to, false)?.unwrap();
-    assert!(crate::cli::send(&mut db, me, to, text(false), None, 15, None).is_err());
+    assert!(crate::mailbox::send(&mut db, me, to, text(false), None, 15, None).is_err());
     assert!(db.inbox(to, true)?.is_empty());
     assert!(team::stop(&db).is_err());
     drop(lock);

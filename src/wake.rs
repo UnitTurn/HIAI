@@ -367,7 +367,7 @@ pub(crate) fn run(db: &mut Store, id: &str) -> Result<()> {
     {
         let m = db.get(peer, &next)?;
         if m.to == peer.to_string() && m.read_ms.is_none() && m.noticed_ms.is_none() {
-            transport::dispatch(db, &m, false)?;
+            crate::delivery::native(db, &m, false, crate::delivery::Origin::Mailbox)?;
         }
     }
     Ok(())

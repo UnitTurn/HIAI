@@ -36,7 +36,7 @@ module.exports=async function delivery(page,f,tools){
   assert.equal(await meta(chat,legacy.body).count(),0);
   assert.match(await row(chat,'补充说明').innerText(),/静默/);
   assert.doesNotMatch(await row(chat,'补充说明').innerText(),/待签收|未签收|已签收|合并/);
-  assert.match(await row(chat,ref.body).innerText(),/引用降级[\s\S]*通知结果待确认/);
+  assert.match(await row(chat,ref.body).innerText(),/引用降级[\s\S]*送达结果待确认/);
   assert.doesNotMatch(await meta(chat,ref.body).innerText(),/合并|已截断/);
   assert.match(await meta(chat,direct.body).innerText(),/正文直达[\s\S]*合并 3 条[\s\S]*未签收/);
   assert.match(await meta(chat,context.body).innerText(),/上下文预取[\s\S]*已截断[\s\S]*未签收/);

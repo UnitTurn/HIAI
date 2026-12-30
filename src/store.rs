@@ -144,7 +144,7 @@ pub(crate) fn reap(tx: &Connection, root: &Path, peer: Peer) -> Result<()> {
 pub enum Route {
     Local(&'static str),
     Native,
-    Active(crate::codex_turn::Turn),
+    Active(crate::transport::Turn),
     Wake,
 }
 
@@ -716,10 +716,10 @@ impl Store {
         // Filesystem and host-index reads belong outside the writer lock.
         // Re-read live activity below, and revalidate wake eligibility just
         // before either native command. A stale hint cannot authorize a wake.
-        let observed = if !no_push && to.host == Host::Codex {
-            crate::codex_status::observe(&self.root, &self.conn, to)?
+        let observed = if no_push {
+            crate::transport::Observation::Unchanged
         } else {
-            crate::codex_status::Observation::Unchanged
+            crate::transport::observe(&self.root, &self.conn, to)?
         };
         let tx = self
             .conn
@@ -740,20 +740,9 @@ impl Store {
             // A concurrent hook or a previous native submission owns this
             // notice. Never rewrite its receipt on a late preflight return.
             tx.commit()?;
-            return Ok(Route::Local(match previous.as_str() {
-                "delivery_unknown" => "delivery_unknown",
-                "steering" => "steering",
-                "pushing" => "pushing",
-                "waking" => "waking",
-                "wake_queued" => "wake_queued",
-                "codex_resumed" => "codex_resumed",
-                "wake_attention" => "wake_attention",
-                "codex_steered" => "codex_steered",
-                "codex_queued" => "codex_queued",
-                "agentapi_accepted" => "agentapi_accepted",
-                _ if seen => "read",
-                _ => "hook_notice",
-            }));
+            return Ok(Route::Local(crate::delivery::status::claimed(
+                &previous, seen,
+            )));
         }
         let hook: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM receivers WHERE address=? AND role='hook')",
@@ -765,50 +754,32 @@ impl Store {
             [&m.to],
             |r| r.get(0),
         )?;
-        let mut current = None;
-        let route = if seen {
-            "read"
+        let plan = if seen {
+            Route::Local("read")
         } else if !available {
-            if m.reply_to.is_some() {
+            Route::Local(if m.reply_to.is_some() {
                 "reply_signal"
             } else {
                 "peer_signal"
-            }
+            })
         } else if hook {
-            "hook_signal"
+            Route::Local("hook_signal")
         } else if no_push {
-            "stored"
-        } else if to.host == Host::Codex && matches!(state.as_str(), "ended" | "present" | "idle") {
-            crate::wake::reserve(&self.root, &tx, to, &m.id, &state, observed)?
-        } else if state == "ended" {
-            "stored_offline"
-        } else if to.host == Host::Operator {
-            "operator_inbox"
-        } else if to.host == Host::AgyCli {
-            "hook_pending"
-        } else if to.host == Host::Codex
-            && state == "active"
-            && let Some(turn) = crate::codex_turn::current(&tx, to)?
-        {
-            // A hook may consume this row during the read-only host probe.
-            // The last pre-write check will then refuse the native steer.
-            current = Some(turn);
-            "hook_pending"
+            Route::Local("stored")
         } else {
-            "pushing"
+            crate::transport::plan(&self.root, &tx, to, &m.id, &state, observed)?
         };
-        // Native and hook deliveries compete for the same atomically reserved notice.
-        tx.execute("UPDATE messages SET route=?1, notice_at=CASE WHEN ?1 IN ('pushing','waking') THEN ?2 ELSE notice_at END WHERE id=?3",params![route,now(),m.id])?;
+        // Only the durable reservation can confer ownership; observing a
+        // host or preparing an active-turn handoff is not a claim.
+        let (route, claimed) = match &plan {
+            Route::Local(s) => (*s, false),
+            Route::Active(_) => ("hook_pending", false),
+            Route::Wake => ("waking", true),
+            Route::Native => ("pushing", true),
+        };
+        tx.execute("UPDATE messages SET route=?1,notice_at=CASE WHEN ?2 THEN ?3 ELSE notice_at END WHERE id=?4",params![route,claimed,now(),m.id])?;
         tx.commit()?;
-        Ok(if let Some(turn) = current {
-            Route::Active(turn)
-        } else if route == "waking" {
-            Route::Wake
-        } else if route == "pushing" {
-            Route::Native
-        } else {
-            Route::Local(route)
-        })
+        Ok(plan)
     }
 
     pub fn close_turn(&mut self, peer: Peer, turn: Option<&str>) -> Result<()> {
@@ -972,9 +943,12 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let ts = now();
         for id in &ids {
-            tx.execute("UPDATE messages SET notice_at=?,route=CASE
-                WHEN route IN ('hook_pending','stored','push_failed','retry_pending','wake_pending','wake_deferred') THEN 'hook_notice' ELSE route END
-                WHERE id=? AND notice_at IS NULL", params![ts,id])?;
+            tx.execute(
+                "UPDATE messages SET notice_at=?,route=CASE
+                WHEN route IN (SELECT value FROM json_each(?2)) THEN 'hook_notice' ELSE route END
+                WHERE id=?3 AND notice_at IS NULL",
+                params![ts, crate::delivery::status::route_list("hook_claim"), id],
+            )?;
         }
         Ok(ids)
     }

@@ -81,13 +81,15 @@
   <g transform="translate(40 540)">
     <text class="k role">v0.9.3</text>
     <text y="29">直达与预取</text>
-    <text x="184" class="k role">v0.9.4</text>
-    <text x="184" y="29">类型与审批</text>
-    <text x="368" class="k call">v0.9.5</text>
-    <text x="368" y="29">验证每次隔离</text>
-    <text x="552" class="k call">v0.9.6</text>
-    <text x="552" y="29">接入外部能力</text>
-    <text x="736" class="k call">v1.0</text>
-    <text x="736" y="29">混合调度与验收</text>
+    <text x="138" class="k role">v0.9.4-pre.1</text>
+    <text x="138" y="29">统一投递</text>
+    <text x="300" class="k role">v0.9.4</text>
+    <text x="300" y="29">类型与审批</text>
+    <text x="440" class="k call">v0.9.5</text>
+    <text x="440" y="29">验证每次隔离</text>
+    <text x="590" class="k call">v0.9.6</text>
+    <text x="590" y="29">接入外部能力</text>
+    <text x="740" class="k call">v1.0</text>
+    <text x="740" y="29">混合调度与验收</text>
   </g>
 </svg>

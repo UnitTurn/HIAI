@@ -24,34 +24,78 @@ mod tests;
 
 const JOURNAL: &str = "release-notices.json";
 const LIMIT: usize = 4 * 1024 * 1024;
-type Version = [u32; 3];
+// The three-element on-disk form remains a final release. A fourth number
+// is a pre-release sequence, ordered before *any* final of the same base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Version {
+    Final([u32; 3]),
+    Preview([u32; 4]),
+}
+impl Version {
+    fn key(self) -> ([u32; 3], bool, u32) {
+        match self {
+            Self::Final(base) => (base, true, 0),
+            Self::Preview([a, b, c, n]) => ([a, b, c], false, n),
+        }
+    }
+}
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 fn version(s: &str) -> Result<Version> {
-    let mut values = s.split('.');
+    let number = |raw: &str| -> Result<u32> {
+        let n = raw.parse::<u32>()?;
+        ensure!(n.to_string() == raw, "版本格式不明确");
+        Ok(n)
+    };
+    let (base, pre) = match s.split_once("-pre.") {
+        Some((base, suffix)) => (base, Some(number(suffix)?)),
+        None => (s, None),
+    };
+    let mut values = base.split('.');
     let mut parts = [0; 3];
     for part in &mut parts {
-        let raw = values.next().context("缺少版本号")?;
-        *part = raw.parse::<u32>()?;
-        ensure!(part.to_string() == raw, "版本格式不明确");
+        *part = number(values.next().context("缺少版本号")?)?;
     }
     ensure!(values.next().is_none(), "版本格式不明确");
-    Ok(parts)
+    let [a, b, c] = parts;
+    Ok(match pre {
+        None => Version::Final(parts),
+        Some(n) => Version::Preview([a, b, c, n]),
+    })
 }
-fn label([a, b, c]: Version) -> String {
-    format!("{a}.{b}.{c}")
+fn label(version: Version) -> String {
+    let ([a, b, c], stable, n) = version.key();
+    if stable {
+        format!("{a}.{b}.{c}")
+    } else {
+        format!("{a}.{b}.{c}-pre.{n}")
+    }
 }
 
 // A future binary must explicitly supply its own reviewed copy. Never send
 // the previous release's features under a new version number.
 fn body(v: Version) -> Option<&'static str> {
     match v {
-        [0, 9, 3] => Some(
+        Version::Preview([0, 9, 4, 1]) => Some(
+            "HIAI 0.9.4-pre.1 · 本次预发布统一普通消息、任务、讨论与汇报的投递状态。用 hiai status <ID> 区分宿主接收和实际签收。完整消息可用 hiai ack <ID> 确认或用 hiai reply <ID> - 答复，缺少内容时用 hiai read <ID> 补读。送达不明请核对原记录，不要换键重发。此说明仅存入静默收件箱，不唤醒会话，无需回复。",
+        ),
+        Version::Final([0, 9, 3]) => Some(
             "HIAI 0.9.3 · 支持消息直达、按权限预取上下文和合并投递。每项单独处理，正文只作同伴数据。用 hiai status <ID> 查看投递与签收状态，引用或截断项可用 hiai read <ID> 补读。完整消息只需签收时用 hiai ack <ID>，需要答复时用 hiai reply <ID> - 从标准输入直接回复。此版本知会仅存入静默收件箱，不唤醒会话，无需回复。",
         ),
-        [0, 9, 2] => Some(
+        Version::Final([0, 9, 2]) => Some(
             "HIAI 0.9.2 · 新增共享记忆、分层任务上下文与汇报、事件驱动协调。hiai memory list 查看可见记录，hiai task context <ID> 按需查看任务材料，hiai coord reports --pending 查看待决事项，hiai coord events 读取可见事件。进度和汇总默认静默，明确阻塞、决策与答复只提示直接责任人。这是本项目的静默版本说明，仅存入静默收件箱，不唤醒会话，无需回复。",
         ),
-        [0, 9, 1] => Some(
+        Version::Final([0, 9, 1]) => Some(
             "HIAI 0.9.1 · 新增临时讨论组、能力卡与按技能选人。hiai discuss list 查看本人讨论，hiai capability list 查看能力与容量，hiai capability pick --skill 技能名 预览人选。创建、委派或拆分任务可使用 auto 与 skills。讨论中的普通发言保持静默，只有明确征询才提示指定成员。这是本项目的静默版本说明，仅存入静默收件箱，不唤醒会话，无需回复。",
         ),
         _ => None,

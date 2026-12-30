@@ -1,11 +1,14 @@
-//! Project-scoped operator API. The task panel's guard revalidates the
+//! Project-scoped operator API. The shared guard revalidates the
 //! project before and after the transaction. Reads never invalidate SSE.
-use super::{Panel, task_api::in_project};
+use super::{
+    Panel,
+    operator::{error, in_project, keep, project_view},
+};
 use axum::{
     Json,
     extract::{State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, Uri},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -14,10 +17,6 @@ use uuid::Uuid;
 enum Topic {
     Cards,
     Groups,
-}
-
-fn error(code: StatusCode, message: &'static str) -> Response {
-    (code, Json(json!({"error":message}))).into_response()
 }
 
 fn invalid() -> Response {
@@ -120,15 +119,7 @@ async fn action(p: Panel, h: HeaderMap, uri: Uri, body: Body, topic: Topic) -> R
     run(p, h, topic, request, write).await
 }
 
-fn keep(v: &mut Value, fields: &[&str]) {
-    if let Some(map) = v.as_object_mut() {
-        map.retain(|k, _| fields.contains(&k.as_str()))
-    }
-}
 fn project(mut v: Value, id: &str, topic: Topic) -> Response {
-    if v["actor"] != "operator" {
-        return error(StatusCode::FORBIDDEN, "无法确认当前项目操作员身份。");
-    }
     match topic {
         Topic::Cards => {
             keep(
@@ -205,7 +196,6 @@ fn project(mut v: Value, id: &str, topic: Topic) -> Response {
                     "messages",
                     &["seq", "author", "kind", "text", "targets", "created_ms"][..],
                 ),
-                ("notifications", &["role", "status"][..]),
             ] {
                 if let Some(rows) = v.get_mut(key).and_then(Value::as_array_mut) {
                     for row in rows {
@@ -215,8 +205,7 @@ fn project(mut v: Value, id: &str, topic: Topic) -> Response {
             }
         }
     }
-    v["project_id"] = json!(id);
-    Json(v).into_response()
+    project_view(v, id)
 }
 
 async fn run(p: Panel, h: HeaderMap, topic: Topic, request: Value, write: bool) -> Response {

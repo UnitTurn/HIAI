@@ -236,16 +236,20 @@ impl Report {
         if !intent::installed(db)? {
             return Ok(());
         }
-        let mut st=db.prepare(
+        let mut st = db.prepare(
             "SELECT k.recipient_role,k.kind,MIN(m.created),COUNT(*),SUM(k.silent),
               SUM(CASE WHEN k.silent=0 AND m.notice_at>0 AND m.route IN
-                ('hook_signal','hook_notice','codex_queued','codex_steered','agentapi_accepted',
-                 'wake_queued','codex_resumed','wake_attention') THEN 1 ELSE 0 END),
-              SUM(CASE WHEN k.silent=0 AND m.route IN ('wake_queued','codex_resumed','wake_attention')
+                (SELECT value FROM json_each(?2)) THEN 1 ELSE 0 END),
+              SUM(CASE WHEN k.silent=0 AND m.route IN (SELECT value FROM json_each(?3))
                     THEN 1 ELSE 0 END)
              FROM hiai_message_kinds k JOIN messages m ON m.id=k.message_id
-             WHERE m.created>=? GROUP BY k.recipient_role,k.kind")?;
-        let mut rows = st.query([after])?;
+             WHERE m.created>=?1 GROUP BY k.recipient_role,k.kind",
+        )?;
+        let mut rows = st.query(rusqlite::params![
+            after,
+            crate::delivery::status::route_list("native_notification"),
+            crate::delivery::status::route_list("wake")
+        ])?;
         while let Some(r) = rows.next()? {
             let kind: intent::Kind = r.get(1)?;
             let part = Summary {

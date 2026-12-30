@@ -21,6 +21,7 @@ mod health;
 mod hook;
 mod identity;
 mod intent;
+mod mailbox;
 mod meter;
 mod native_roles;
 mod projects;
@@ -60,10 +61,10 @@ fn main() -> ExitCode {
             // Keep the route in JSON and preserve sender-side exit codes.
             if read && v["acknowledged"] == true && v["read_ms"].is_i64() {
                 ExitCode::SUCCESS
-            } else if matches!(
-                v["route"].as_str(),
-                Some("delivery_unknown" | "push_failed" | "team_failed")
-            ) && v["state"] != "replied"
+            } else if v["route"]
+                .as_str()
+                .is_some_and(delivery::status::unsuccessful)
+                && v["state"] != "replied"
             {
                 ExitCode::from(3)
             } else if matches!(v["state"].as_str(), Some("timeout" | "not_awake"))

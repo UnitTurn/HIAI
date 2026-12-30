@@ -1,6 +1,7 @@
 //! Event checks use only the mailbox counters. A future deadline is a
 //! one-shot confirmation of an observed failure, never an idle poll.
 use super::scan::{Code, Issue};
+use crate::delivery::status::route_list as health_list;
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -71,8 +72,8 @@ pub(super) fn counts(
            SELECT m.seq,m.created,m.route IN ('retry_pending','pushing') AS retry
            FROM messages m
            WHERE m.read_at IS NULL AND m.created BETWEEN ?1 AND ?2
-             AND (m.route IN ('delivery_unknown','push_failed','team_failed',
-                              'stored_offline','wake_attention','retry_pending') {reserved})
+             AND (m.route IN (SELECT value FROM json_each(?8))
+                  OR m.route IN (SELECT value FROM json_each(?9)) {reserved})
              AND NOT (m.sender GLOB 'operator:*' AND coalesce(m.request_key,'') GLOB 'hiai-health-*')
              AND NOT EXISTS(SELECT 1 FROM messages r WHERE r.parent=m.id)
          ), burst AS (
@@ -99,7 +100,9 @@ pub(super) fn counts(
             RETRY_MS,
             BURST_MS,
             BURST - 1,
-            reported
+            reported,
+            health_list("incident"),
+            health_list("retry")
         ],
         |r| {
             Ok(Counts {

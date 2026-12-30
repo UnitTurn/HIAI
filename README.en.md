@@ -56,7 +56,7 @@ As of 0.7.8, a Codex turn stays registered when its one-shot hook exits. HIAI ca
 
 In 0.7.9, a sleeping Codex member keeps its role. Sending a message can resume the same verified local thread. HIAI checks for pre-existing queued work and never grants tool approvals on your behalf. A wake can use model quota and require follow-up in the original client. Use `--no-push` for local delivery without an external wake. Recovery depends on compatible Codex storage and runtime support.
 
-Run `hiai board --port 17472 --fps 60 --no-open` for a separate read-only view. Its display uses anonymous endpoints. Repeated conversations bring roles closer, and each message's influence decays by 10% per hour. Both the workbench and board use loopback links containing credentials. Keep those links private.
+Run `hiai board --port 17472 --fps 60 --no-open` for a separate read-only view. Its display uses anonymous endpoints. Each message pulls its participants closer. That pull halves every 10 minutes between the local operator and a role, and every hour between two roles. Both the workbench and board use loopback links containing credentials. Keep those links private.
 
 ## Respond in the original session
 
@@ -101,6 +101,10 @@ Assignments can use model quota. Before repeating a request, check its task stat
 Managed task decisions require the standalone daemon. To pause new managed task requests, set `per_project_24h = 0` in `.hiai-user/task-limits.toml` under the user profile. Native participants can continue working.
 
 ## Background operation and delivery
+
+Messages, task assignments, discussion requests and coordination reports use the same delivery rules. A saved task can still be waiting in a host queue. Check each recipient's receipt separately, even if several messages arrived together. Acknowledging a message leaves the task review decision with its reviewer.
+
+If the host might have accepted a submission, use `hiai status <ID>` with the original message ID. Sending a new request could create a duplicate. HIAI schedules automatic recovery only for eligible submissions it knows did not go through.
 
 Run `hiai daemon start` to keep notification recovery and configured health checks active when all workbenches close. Use `hiai daemon status`, `restart` or `stop` to manage the shared per-user instance. The global project library offers the same controls. Windows sign-in startup is opt-in through `hiai daemon autostart enable` and reversible with `hiai daemon autostart disable`. [Background service guide in Chinese](docs/daemon.md)
 

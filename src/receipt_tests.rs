@@ -1,9 +1,26 @@
 //! This module is absent in release builds. The CLI parser, hook, mailbox,
 //! parent-process walk and message operations all run without a model or service.
-use super::*;
+use super::{Action, Cli, run_checked};
+use crate::{
+    global::Profile,
+    hook,
+    identity::{self, Peer},
+    intent::Kind,
+    store::{Outgoing, Store},
+    transport,
+};
 use crate::{identity::Host, native_roles, team};
+use anyhow::Result;
+use clap::Parser;
+use serde_json::json;
 use std::process::Command;
+use std::{
+    env,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tempfile::tempdir;
+use uuid::Uuid;
 
 const A: &str = "ab000000-eeee-4bbb-bbbb-000000000001";
 const C: &str = "cd000000-eeee-4ccc-bbbb-000000000002";
@@ -535,6 +552,61 @@ fn counts(db: &Store) -> Result<(i64, i64)> {
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?)
+}
+
+#[test]
+fn mixed_role_proof_must_outlive_deferred_input() -> Result<()> {
+    if env::var_os("HIAI_TEST_RECEIPT_CHILD").is_none() {
+        return isolated(
+            "cli::receipt_tests::mixed_role_proof_must_outlive_deferred_input",
+            "valid",
+        );
+    }
+    let root = env::current_dir()?;
+    let mut db = published(&root)?;
+    Profile::discover()?.enroll_project(&db.root)?;
+    let cmd = outgoing(&root, "ask", "@lead");
+    let mut actor = super::auth::mailbox(&cmd, &root, crate::agy_origin::test_parent)?;
+    let agy = actor.identity.unwrap();
+    let msg = || crate::mailbox::Text {
+        text: "-".to_owned(),
+        kind: Some(Kind::Question),
+        no_push: true,
+        ..Default::default()
+    };
+    let no_input = |_| -> Result<String> { panic!("unverified target cannot request input") };
+    assert!(
+        crate::mailbox::addressed(
+            &mut actor.db,
+            actor.origin,
+            agy,
+            "@absent",
+            msg(),
+            1,
+            no_input
+        )
+        .is_err()
+    );
+    let mut reads = 0;
+    let expired =
+        crate::mailbox::addressed(&mut actor.db, actor.origin, agy, "@lead", msg(), 1, |_| {
+            reads += 1;
+            db.conn.execute(
+                "UPDATE peers SET touched=0 WHERE address=?",
+                [agy.to_string()],
+            )?;
+            Ok("after-expiry".to_owned())
+        });
+    assert_eq!(reads, 1);
+    assert!(expired.is_err());
+    assert_eq!(counts(&db)?, (0, 0));
+    assert!(
+        super::auth::recheck_input(&db.root, actor.origin, crate::agy_origin::test_parent).is_err()
+    );
+    boundary(&mut db, agy, "PreInvocation")?;
+    assert!(super::auth::recheck_input(&db.root, actor.origin, || false).is_err());
+    super::auth::recheck_input(&db.root, actor.origin, crate::agy_origin::test_parent)?;
+    Ok(())
 }
 
 #[test]

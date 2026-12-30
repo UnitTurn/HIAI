@@ -66,7 +66,7 @@ module.exports=async function taskScenario(page,f,tools){
   await refreshState({state:'review'});
   await operation('rework').click();await page.locator('#taskReason').fill('补交空表证据');await finish();
   assert.match(await detail.innerText(),/补交空表证据/);
-  assert.match(await page.locator('#taskFeedback').innerText(),/自动恢复中/);
+  await require('./delivery-fixture.cjs').checkNotices(page.locator('#taskFeedback'));
   assert.equal(f.actions.at(-1).payload.op,'rework');
   await refreshState({state:'review',allowed:['approve','rework']});
   await operation('approve').click();await finish();
