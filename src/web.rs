@@ -265,6 +265,10 @@ fn state(db: &Store) -> Result<Value> {
         // A changed manifest must not relabel a former member's conversation.
         if info["state"] != "ready" {
             messages.clear();
+        } else {
+            // Only enrich rows already authorized for this operator. Never
+            // traverse a batch to discover other conversations.
+            crate::direct::annotate(db, &mut messages).context("无法读取本项目投递状态")?;
         }
     }
     Ok(
@@ -619,7 +623,10 @@ async fn snapshot(State(p): State<Panel>, headers: HeaderMap) -> Response {
         };
         let root = p.library.resolve(id)?;
         let db = Store::inspect(&root)?;
+        // Bindings, individual receipts and delivery shape must agree.
+        let _snapshot = db.conn.unchecked_transaction()?;
         let mut v = state(&db)?;
+        ensure!(p.library.resolve(id)? == root, "项目登记已变化");
         v["busy"] = json!(p.library.is_busy(&root));
         v["project_id"] = json!(id);
         Ok(v)

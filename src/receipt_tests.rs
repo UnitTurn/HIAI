@@ -29,6 +29,7 @@ fn isolated(test: &str, case: &str) -> Result<()> {
         "LOCALAPPDATA",
         "TEMP",
         "TMP",
+        "TMPDIR",
         "PATH",
     ] {
         child.env(name, home.path());
@@ -38,6 +39,10 @@ fn isolated(test: &str, case: &str) -> Result<()> {
         .args(["--exact", test, "--nocapture"])
         .env("HIAI_TEST_RECEIPT_CHILD", case)
         .env("CODEX_HOME", home.path().join("codex"))
+        .env(
+            "CODEX_APP_RUNTIME_CLI_PATH",
+            home.path().join("missing/codex.exe"),
+        )
         .env("ANTIGRAVITY_CONVERSATION_ID", A)
         .env("CODEX_THREAD_ID", C)
         .env("CODEX_SESSION_ID", C);
@@ -120,14 +125,14 @@ fn native_mixed_inbox() -> Result<()> {
     assert!(hint.contains(&first) && hint.contains(&second) && hint.contains("inbox"));
     assert!(identity::detect(None).is_err());
     assert!(crate::agy_origin::test_parent());
-    let stamp = || {
+    let stamp = |db: &Store| {
         db.conn.query_row(
             "SELECT touched FROM peers WHERE address=?",
             [&address],
             |r| r.get::<_, i64>(0),
         )
     };
-    let before = stamp()?;
+    let before = stamp(&db)?;
     db.conn
         .execute("UPDATE peers SET touched=0 WHERE address=?", [&address])?;
     assert!(receiver(&["read", &first]).is_err());
@@ -160,12 +165,18 @@ fn native_mixed_inbox() -> Result<()> {
     let remaining = receiver(&["inbox"])?;
     assert_eq!(remaining["messages"].as_array().unwrap().len(), 1);
     assert_eq!(remaining["messages"][0]["id"], second);
-    assert_eq!(stamp()?, before);
+    assert_eq!(stamp(&db)?, before);
     assert_eq!(db.get(codex, id)?.body, "ack");
     assert!(db.get(codex, id)?.read_ms.is_none());
+    let direct = mail(&mut db)?;
+    assert!(receiver(&["ack", &direct]).is_err());
+    assert!(db.get(agy, &direct)?.read_ms.is_none());
+    assert!(receiver(&["ack", id]).is_err());
+    assert_eq!(stamp(&db)?, before);
     let late = mail(&mut db)?;
     hook(&mut db, "Stop")?;
     assert!(receiver(&["read", &late]).is_err());
+    assert!(receiver(&["ack", &late]).is_err());
     assert!(db.get(agy, &late)?.read_ms.is_none());
     Ok(())
 }
@@ -272,6 +283,212 @@ fn published(root: &Path) -> Result<Store> {
         },
     )?;
     Ok(db)
+}
+
+#[test]
+fn codex_wake_cue_requires_same_registration_and_exact_batch() -> Result<()> {
+    if env::var_os("HIAI_TEST_RECEIPT_CHILD").is_none() {
+        return isolated(
+            "cli::receipt_tests::codex_wake_cue_requires_same_registration_and_exact_batch",
+            "valid",
+        );
+    }
+    let mut db = published(&env::current_dir()?)?;
+    let profile = Profile::discover()?;
+    profile.enroll_project(&db.root)?;
+    let peer = Peer::new(Host::Codex, C)?;
+    let stage = |db: &mut Store| -> Result<(String, String)> {
+        let (m, _) = db.record(Outgoing {
+            from: Peer::new(Host::Agy, A)?,
+            to: peer,
+            body: "wake-private",
+            parent: None,
+            request_key: None,
+            wait: Duration::ZERO,
+            lease: None,
+            resume: None,
+        })?;
+        db.conn.execute(
+            "UPDATE messages SET route='waking',notice_at=? WHERE id=?",
+            rusqlite::params![crate::store::now(), m.id],
+        )?;
+        let ids = std::slice::from_ref(&m.id);
+        let cue = transport::hint(&db.root, peer, ids)?;
+        assert!(
+            cue.contains("相同 ID") && cue.contains("跳过 read") && !cue.contains("wake-private")
+        );
+        transport::marker::stage(db, peer, ids, &cue)?;
+        db.conn.execute(
+            "UPDATE messages SET route='wake_queued' WHERE id=?",
+            [&m.id],
+        )?;
+        Ok((m.id, cue))
+    };
+    let submit = |db: &mut Store, prompt: &str| -> Result<String> {
+        let h = json!({"hook_event_name":"UserPromptSubmit","session_id":C,"turn_id":"wake-fixture","prompt":prompt});
+        let v = hook::run(db, Host::Codex, h.to_string().as_bytes(), false, 0, None)?;
+        let text = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.len() <= 7168);
+        Ok(text.to_owned())
+    };
+    let (id, cue) = stage(&mut db)?;
+    assert!(!submit(&mut db, "")?.contains("wake-private"));
+    assert!(!submit(&mut db, &format!("{cue} extra"))?.contains("wake-private"));
+    assert!(submit(&mut db, &cue)?.contains("wake-private"));
+    assert!(!submit(&mut db, &cue)?.contains("wake-private"));
+    assert!(db.get(peer, &id)?.read_ms.is_none());
+    let (seen, read_cue) = stage(&mut db)?;
+    db.mark_read(peer, &seen)?;
+    assert!(!submit(&mut db, &read_cue)?.contains("wake-private"));
+    let (unknown, lost) = stage(&mut db)?;
+    db.conn.execute(
+        "UPDATE messages SET route='delivery_unknown' WHERE id=?",
+        [unknown],
+    )?;
+    assert!(!submit(&mut db, &lost)?.contains("wake-private"));
+    let (_, expired) = stage(&mut db)?;
+    db.conn
+        .execute("UPDATE hiai_native_cues SET created=0", [])?;
+    assert!(!submit(&mut db, &expired)?.contains("wake-private"));
+    let (_, retired) = stage(&mut db)?;
+    db.conn.execute(
+        "UPDATE hiai_native_roles SET token=? WHERE role='lead'",
+        [Uuid::new_v4().to_string()],
+    )?;
+    assert!(!submit(&mut db, &retired)?.contains("wake-private"));
+    let (_, revoked) = stage(&mut db)?;
+    let grant = profile.registered_id(&db.root).unwrap();
+    std::fs::rename(
+        profile.grants().join(format!("{grant}.json")),
+        profile.grants().join(format!("{grant}.retired")),
+    )?;
+    assert!(!submit(&mut db, &revoked)?.contains("wake-private"));
+    Ok(())
+}
+
+#[test]
+fn native_mixed_marker_is_bound_one_shot_and_never_an_ack() -> Result<()> {
+    if env::var_os("HIAI_TEST_RECEIPT_CHILD").is_none() {
+        return isolated(
+            "cli::receipt_tests::native_mixed_marker_is_bound_one_shot_and_never_an_ack",
+            "valid",
+        );
+    }
+    let mut db = published(&env::current_dir()?)?;
+    Profile::discover()?.enroll_project(&db.root)?;
+    let agy = Peer::new(Host::Agy, A)?;
+    let sender = Peer::new(Host::Codex, C)?;
+    let reserve = |db: &mut Store| -> Result<(String, String)> {
+        let (m, _) = db.record(Outgoing {
+            from: sender,
+            to: agy,
+            body: "synthetic-only-body",
+            parent: None,
+            request_key: None,
+            wait: Duration::ZERO,
+            lease: None,
+            resume: None,
+        })?;
+        assert_eq!(db.plan(&m, agy, false)?, crate::store::Route::Native);
+        let ids = std::slice::from_ref(&m.id);
+        let cue = crate::direct::reference(db, agy, ids)?;
+        assert!(cue.contains(&m.id) && !cue.contains("synthetic-only-body"));
+        transport::marker::stage(db, agy, ids, &cue)?;
+        db.finish_push(&m.id, "agentapi_accepted")?;
+        Ok((m.id, cue))
+    };
+    let callback = |db: &mut Store, target: &str, prompt: &str| -> Result<String> {
+        let event = json!({"hookEventName":"PreInvocation","conversationId":target,"rootConversationId":target,"userPrompt":prompt});
+        Ok(hook::run(db, Host::Agy, event.to_string().as_bytes(), false, 0, None)?.to_string())
+    };
+    let (id, cue) = reserve(&mut db)?;
+    assert!(!callback(&mut db, OTHER, &cue)?.contains("synthetic-only-body"));
+    assert!(!callback(&mut db, A, &format!("{cue} extra"))?.contains("synthetic-only-body"));
+    let packet = callback(&mut db, A, &cue)?;
+    assert!(packet.contains("synthetic-only-body") && packet.contains(&id));
+    assert!(!callback(&mut db, A, &cue)?.contains("synthetic-only-body"));
+    assert!(db.get(agy, &id)?.read_ms.is_none());
+    let ack = || {
+        run_checked(
+            Cli::try_parse_from([
+                "hiai",
+                "--project",
+                db.root.to_str().unwrap(),
+                "--as",
+                &agy.to_string(),
+                "ack",
+                &id,
+            ])?,
+            crate::agy_origin::test_parent,
+        )
+    };
+    let receipt = ack()?;
+    assert_eq!(receipt["acknowledged"], true);
+    assert_eq!(receipt["duplicate"], false);
+    assert!(receipt.get("body").is_none());
+    assert_eq!(ack()?["duplicate"], true);
+    let plain = |db: &mut Store| -> Result<String> {
+        let event =
+            json!({"hookEventName":"PreInvocation","conversationId":A,"rootConversationId":A});
+        Ok(hook::run(db, Host::Agy, event.to_string().as_bytes(), false, 0, None)?.to_string())
+    };
+    let (first, _) = reserve(&mut db)?;
+    let (second, _) = reserve(&mut db)?;
+    db.conn
+        .execute("UPDATE messages SET route='pushing' WHERE id=?", [&first])?;
+    let early = plain(&mut db)?;
+    assert!(
+        early.contains(&first) && early.contains("synthetic-only-body") && !early.contains(&second)
+    );
+    db.finish_push(&first, "agentapi_accepted")?;
+    let later = plain(&mut db)?;
+    assert!(later.contains(&second) && !later.contains(&first));
+    assert!(!plain(&mut db)?.contains("synthetic-only-body"));
+    // Only the available slots in this callback can consume the marker.
+    let (one, _) = reserve(&mut db)?;
+    let (two, _) = reserve(&mut db)?;
+    let ids = [one.clone(), two.clone()];
+    db.conn.execute(
+        "UPDATE messages SET route='pushing' WHERE id IN (?,?)",
+        [&one, &two],
+    )?;
+    let cue = crate::direct::reference(&db, agy, &ids)?;
+    transport::marker::stage(&db, agy, &ids, &cue)?;
+    for id in &ids {
+        db.finish_push(id, "agentapi_accepted")?;
+    }
+    let raw = br#"{"prompt":null}"#;
+    assert!(transport::marker::take(&db, agy, "PreInvocation", raw, 0)?.is_empty());
+    assert_eq!(
+        transport::marker::take(&db, agy, "PreInvocation", raw, 1)?,
+        vec![one]
+    );
+    let next = plain(&mut db)?;
+    assert!(next.contains(&two) && next.contains("synthetic-only-body"));
+    assert!(!plain(&mut db)?.contains("synthetic-only-body"));
+    let (unknown, _) = reserve(&mut db)?;
+    db.conn.execute(
+        "UPDATE messages SET route='delivery_unknown' WHERE id=?",
+        [&unknown],
+    )?;
+    assert!(!plain(&mut db)?.contains("synthetic-only-body"));
+    let (read, read_cue) = reserve(&mut db)?;
+    db.mark_read(agy, &read)?;
+    assert!(!callback(&mut db, A, &read_cue)?.contains("synthetic-only-body"));
+    let (_, expired) = reserve(&mut db)?;
+    db.conn
+        .execute("UPDATE hiai_native_cues SET created=0", [])?;
+    assert!(!callback(&mut db, A, &expired)?.contains("synthetic-only-body"));
+    let (_, old) = reserve(&mut db)?;
+    db.conn.execute(
+        "UPDATE hiai_native_roles SET token=? WHERE role='author'",
+        [Uuid::new_v4().to_string()],
+    )?;
+    assert!(!callback(&mut db, A, &old)?.contains("synthetic-only-body"));
+    assert!(!plain(&mut db)?.contains("synthetic-only-body"));
+    Ok(())
 }
 
 fn outgoing(root: &Path, action: &str, target: &str) -> Cli {

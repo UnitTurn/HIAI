@@ -254,6 +254,8 @@ pub enum Action {
     Status { id: Uuid },
     /// 查看收到的消息并签收。
     Read { id: Uuid },
+    /// 在本人原会话签收一条已收到的消息，不回显正文、不发送回复。
+    Ack { id: Uuid },
     /// 默认签收最早的 50 条未读消息。
     Inbox {
         #[arg(long)]
@@ -454,7 +456,9 @@ fn view(db: &Store, who: Peer, row: &Message, read: bool) -> Result<Value> {
     if read && row.read_ms.is_none() {
         db.mark_read(who, &row.id)?;
     }
-    received_view(db, who, row, read)
+    let mut entry = received_view(db, who, row, read)?;
+    let _ = crate::direct::annotate(db, std::slice::from_mut(&mut entry));
+    Ok(entry)
 }
 
 // Publish native-role events only after the acknowledgement has committed.
@@ -681,7 +685,10 @@ fn mixed_action(cmd: &Action) -> bool {
         | Action::Coord { .. }
         | Action::Capability { .. }
         | Action::Discuss { .. } => true,
-        Action::Read { .. } | Action::Inbox { all: false, .. } | Action::Reply { .. } => true,
+        Action::Read { .. }
+        | Action::Ack { .. }
+        | Action::Inbox { all: false, .. }
+        | Action::Reply { .. } => true,
         Action::Send { to, .. } | Action::Ask { to, .. } => {
             to.strip_prefix('@').is_some_and(|role| {
                 !role.is_empty()
@@ -812,6 +819,51 @@ pub fn run(cli: Cli) -> Result<Value> {
     run_checked(cli, crate::agy_origin::desktop_tool)
 }
 
+// Unlike the legacy mailbox viewer, an ID-only acknowledgement must be
+// attributed to the exact original desktop assignment, including its epoch.
+fn acknowledge(cli: &Cli, root: &Path, verify: fn() -> bool, id: Uuid) -> Result<Value> {
+    use rusqlite::OptionalExtension;
+    let (Some(peer), grant, Some(binding)) = task_identity(cli, root, verify)? else {
+        anyhow::bail!("请在本人已绑定的原会话签收")
+    };
+    let root = Profile::discover()?.checked_root(root)?;
+    let _enrollment = crate::global::enrollment_lock(&root)?;
+    let db = Store::open_registered(&root)?;
+    let id = id.to_string();
+    let tx =
+        rusqlite::Transaction::new_unchecked(&db.conn, rusqlite::TransactionBehavior::Immediate)?;
+    ensure!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hiai_direct_targets')",
+        [],|r|r.get::<_,bool>(0))?,"旧收件箱缺少投递快照，旧消息请用 read");
+    let previous = tx
+        .query_row(
+            "SELECT m.read_at FROM messages m JOIN hiai_direct_targets d ON d.message_id=m.id
+         WHERE m.id=? AND m.dest=? AND d.grant_id=? AND d.binding=?",
+            rusqlite::params![id, peer.to_string(), grant, binding],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .context("无法确认该条消息的原会话绑定，旧消息请用 read")?;
+    crate::direct::check_reply(&db, &id, peer).context("消息绑定已变化，不能直接签收")?;
+    let read = if let Some(at) = previous {
+        at
+    } else {
+        db.mark_read(peer, &id)?;
+        tx.query_row("SELECT read_at FROM messages WHERE id=?", [&id], |r| {
+            r.get(0)
+        })?
+    };
+    tx.commit()?;
+    drop(_enrollment);
+    if previous.is_none() {
+        db.traffic_changed();
+        if let Ok(Some(member)) = crate::native_roles::active_member(&db, peer) {
+            let _ = crate::team::emit(&db, "received", Some(&member.role), "原会话已签收");
+        }
+    }
+    Ok(json!({"id":id,"acknowledged":true,"read_ms":read,"duplicate":previous.is_some()}))
+}
+
 fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
     if env::var_os("HIAI_MANAGED_SESSION").is_some() && !matches!(cli.cmd, Action::Hook { .. }) {
         anyhow::bail!("托管进程只能通过当前宿主回答，不能作为操作员启动 HIAI");
@@ -920,6 +972,9 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
     if let Action::Stats { hours } = cli.cmd {
         let db = Store::inspect(&root)?;
         return crate::stats::report(&db, hours);
+    }
+    if let Action::Ack { id } = cli.cmd {
+        return acknowledge(&cli, &root, verify, id);
     }
     if let Action::Usage { hours } = cli.cmd {
         ensure!(cli.as_peer.is_none(), "桌面用量不接受 --as 指定会话");
@@ -1048,7 +1103,10 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
             !crate::team::managed(&db, peer)? && peer.host != Host::Operator,
             "不能通过 --as 代替团队角色发言"
         );
-        if matches!(cli.cmd, Action::Send { .. } | Action::Ask { .. }) {
+        if matches!(
+            cli.cmd,
+            Action::Send { .. } | Action::Ask { .. } | Action::Reply { .. }
+        ) {
             ensure!(
                 !crate::native_roles::pins(&db.conn)?
                     .iter()
@@ -1136,10 +1194,10 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
         }
         Action::Status { id } => {
             let m = db.get(who()?, &id.to_string())?;
-            Ok(
-                json!({"id":m.id,"to":m.to,"sender":m.sender,"route":m.route,"noticed_ms":m.noticed_ms,
-                "read_ms":m.read_ms,"reply_id":m.reply_id,"kind":m.kind,"silent":m.silent}),
-            )
+            let mut status = json!({"id":m.id,"to":m.to,"sender":m.sender,"route":m.route,"noticed_ms":m.noticed_ms,
+                "read_ms":m.read_ms,"reply_id":m.reply_id,"kind":m.kind,"silent":m.silent});
+            let _ = crate::direct::annotate(&db, std::slice::from_mut(&mut status));
+            Ok(status)
         }
         Action::Read { id } => view(&db, who()?, &db.get(who()?, &id.to_string())?, true),
         Action::Inbox {
@@ -1156,10 +1214,11 @@ fn run_checked(cli: Cli, verify: fn() -> bool) -> Result<Value> {
             } else {
                 db.accept_inbox(me, all, &only)?
             };
-            let msgs = rows
+            let mut msgs = rows
                 .iter()
                 .map(|m| received_view(&db, me, m, !peek))
                 .collect::<Result<Vec<_>>>()?;
+            let _ = crate::direct::annotate(&db, &mut msgs);
             Ok(json!({"messages":msgs}))
         }
         _ => unreachable!(),

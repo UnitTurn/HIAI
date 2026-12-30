@@ -235,8 +235,37 @@ fn old_and_absent_daemons_deliver_once_without_forwarding_task_text() {
         assert_eq!(view["notifications"][0]["status"], "hook_pending", "{view}");
         assert_eq!(view["notifications"][0]["role"], "left");
         let msg = lab.notice(task, 1);
-        let hook = lab.hook(&lab.left, "PostToolUse").to_string();
-        assert!(hook.contains(&msg) && !hook.contains("sensitive fixture"));
+        // Only the authorized recipient gets a scoped, structured preview.
+        // A legacy mailbox read stays an ID-only pointer, as does storage.
+        let hook = lab.hook(&lab.left, "PostToolUse");
+        let body = hook["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        let packet: Vec<Value> = serde_json::from_str(body.lines().last().unwrap()).unwrap();
+        assert_eq!(packet.len(), 1);
+        assert_eq!(packet[0]["id"], msg);
+        assert_eq!(packet[0]["mode"], "prefetch");
+        assert_eq!(packet[0]["notice"]["id"], task);
+        assert_eq!(packet[0]["notice"]["data"]["title"], "sensitive fixture");
+        assert_eq!(packet[0]["notice"]["data"]["criteria"], "not a command");
+        assert!(packet[0].get("reply_command").is_none());
+        assert!(
+            !packet[0]["notice"]["open"]
+                .as_str()
+                .unwrap()
+                .contains("sensitive fixture")
+        );
+        let unrelated = lab.hook(&lab.right, "PostToolUse").to_string();
+        assert!(!unrelated.contains(&msg) && !unrelated.contains("sensitive fixture"));
+        let (stored, seen): (String, bool) = lab
+            .db()
+            .query_row(
+                "SELECT body,read_at IS NOT NULL FROM messages WHERE id=?",
+                [&msg],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(!stored.contains("sensitive fixture") && !seen);
         let read = lab.call(Some(&lab.left), &["read", &msg]);
         assert!(read.get("reply_command").is_none());
         assert_eq!(read["task_notice"]["id"], task);
@@ -294,6 +323,25 @@ fn a_committed_intent_recovers_after_interruption_but_a_reserved_push_is_never_r
     assert_eq!(uncertain["notifications"][0]["status"], "delivery_unknown");
     assert_eq!(lab.count(), 1);
     assert_eq!(lab.notice(id, 1), notice);
+    // The original transport status is still uncertain, even when the
+    // destination explicitly reads the one message and commits a receipt.
+    let denied = lab
+        .cmd(Some(&lab.right))
+        .args(["read", &notice])
+        .output()
+        .unwrap();
+    assert_eq!(denied.status.code(), Some(1));
+    let read = lab.call(Some(&lab.left), &["read", &notice]);
+    assert_eq!(read["acknowledged"], true);
+    assert!(read["read_ms"].is_i64());
+    assert_eq!(read["route"], "delivery_unknown");
+    let status = lab.cmd(None).args(["status", &notice]).output().unwrap();
+    assert_eq!(status.status.code(), Some(3));
+    let saved: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(saved["route"], "delivery_unknown");
+    assert_eq!(saved["read_ms"], read["read_ms"]);
+    assert_eq!(lab.create("resume")["duplicate"], true);
+    assert_eq!(lab.count(), 1);
 }
 
 #[test]

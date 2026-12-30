@@ -16,7 +16,7 @@ mod worker;
 pub(crate) use command::{TaskCommand, parse as parse_request};
 pub(crate) use coord::{coordinate, enqueue_coord};
 pub(crate) use coord_command::{CoordCommand, MemoryCommand};
-pub(crate) use notices::{admit, current_message, is_notice, receipt};
+pub(crate) use notices::{admit, admit_batch, current_message, is_notice, preview, receipt};
 pub(crate) use worker::Signals;
 
 pub(crate) fn execute(root: &Path, actor: Option<Peer>, request: Value) -> Result<Value> {
@@ -73,7 +73,13 @@ fn deliver(root: &Path, grant: &str, ids: &[String]) -> (Vec<Value>, bool) {
         worker::pulse(root);
         false
     } else {
-        !matches!(notices::drain(root, grant, Some(ids)), Ok(false))
+        // There is no worker to pick up a seventeenth intent in foreground
+        // mode. Finish this finite list without waiting for another command.
+        let mut failed = false;
+        for page in ids.chunks(crate::direct::MAX_ITEMS) {
+            failed |= !matches!(notices::drain(root, grant, Some(page)), Ok(false));
+        }
+        failed
     };
     match notices::summary(root, grant, ids) {
         Ok(items) => {

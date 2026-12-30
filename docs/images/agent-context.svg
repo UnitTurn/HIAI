@@ -80,9 +80,9 @@
   <line x1="40" y1="505" x2="920" y2="505" class="thin"/>
   <g transform="translate(40 540)">
     <text class="k role">v0.9.3</text>
-    <text y="29">区分类型与追踪</text>
+    <text y="29">直达与预取</text>
     <text x="184" class="k role">v0.9.4</text>
-    <text x="184" y="29">限定预算和权限</text>
+    <text x="184" y="29">类型与审批</text>
     <text x="368" class="k call">v0.9.5</text>
     <text x="368" y="29">验证每次隔离</text>
     <text x="552" class="k call">v0.9.6</text>

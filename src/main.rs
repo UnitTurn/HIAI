@@ -13,6 +13,7 @@ mod daemon;
 mod delivery;
 mod desktop;
 mod desktop_project;
+mod direct;
 mod discuss;
 mod events;
 mod global;
@@ -51,10 +52,15 @@ fn main() -> ExitCode {
         error.exit()
     }
     let hook = matches!(cli.cmd, cli::Action::Hook { .. });
+    let read = matches!(cli.cmd, cli::Action::Read { .. });
     match cli::run(cli) {
         Ok(v) => {
             println!("{v}");
-            if matches!(
+            // A committed read is independent of the original push outcome.
+            // Keep the route in JSON and preserve sender-side exit codes.
+            if read && v["acknowledged"] == true && v["read_ms"].is_i64() {
+                ExitCode::SUCCESS
+            } else if matches!(
                 v["route"].as_str(),
                 Some("delivery_unknown" | "push_failed" | "team_failed")
             ) && v["state"] != "replied"

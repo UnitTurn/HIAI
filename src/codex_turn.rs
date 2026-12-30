@@ -215,6 +215,8 @@ pub(crate) fn boundary(
     store::reap(&tx, &db.root, peer)?;
     let ids = if matches!(event, "Interrupt" | "SessionEnd") {
         Vec::new()
+    } else if event == "Stop" {
+        Store::take_stop_pending(&tx, peer)?
     } else {
         Store::take_pending(&tx, peer)?
     };
@@ -256,26 +258,67 @@ impl Store {
     /// A proxy may spend time proving it owns the active thread. Do not hold
     /// the mailbox lock over IPC. Recheck all ownership at the first write.
     pub(crate) fn reserve_steer(&self, peer: Peer, turn: &Turn, id: &str) -> Result<bool> {
+        Ok(!self.reserve_live(peer, turn, id, false)?.is_empty())
+    }
+
+    pub(crate) fn reserve_live(
+        &self,
+        peer: Peer,
+        turn: &Turn,
+        id: &str,
+        merge: bool,
+    ) -> Result<Vec<String>> {
         if turn.id.is_empty() || peer.host != Host::Codex {
-            return Ok(false);
+            return Ok(vec![]);
         }
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         if active(&tx, peer)?.as_ref() != Some(turn) || crate::team::managed(self, peer)? {
-            return Ok(false);
+            return Ok(vec![]);
         }
         if turn.global
             && !crate::global::Profile::discover()?.still_enabled(&self.root, Host::Codex)
         {
-            return Ok(false);
+            return Ok(vec![]);
         }
+        let at = now();
         let n=tx.execute(&format!(
             "UPDATE messages AS m SET route='steering',notice_at=?1
              WHERE id=?2 AND dest=?3 AND route='hook_pending' AND notice_at IS NULL AND read_at IS NULL
              AND EXISTS(SELECT 1 FROM peers WHERE address=?3 AND lifecycle='active' AND source='hook')
              AND NOT EXISTS(SELECT 1 FROM receivers WHERE address=?3 AND role='hook') AND {}",
-             store::AVAILABLE),params![now(),id,peer.to_string()])?;
+             store::AVAILABLE),params![at,id,peer.to_string()])?;
+        if n != 1 {
+            return Ok(vec![]);
+        }
+        let mut ids = vec![id.to_owned()];
+        // Only concurrent ordinary writers that already chose the same
+        // live-hook route. Never sweep stored/no-push mail or task waves.
+        if merge && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hiai_direct_targets')",[],|r|r.get::<_,bool>(0))? {
+            let sql=format!("SELECT m.id FROM messages m
+                JOIN hiai_direct_targets d ON d.message_id=m.id AND d.wave IS NULL
+                JOIN hiai_direct_targets leader ON leader.message_id=?1 AND leader.wave IS NULL
+                    AND d.grant_id=leader.grant_id AND d.binding=leader.binding AND d.recipient=leader.recipient
+                JOIN hiai_native_roles n ON n.role=d.recipient AND n.token=d.binding AND n.address=m.dest AND n.after_seq<m.seq
+                JOIN hiai_message_kinds k ON k.message_id=m.id AND k.silent=0 AND k.recipient_role=n.role
+                WHERE m.dest=?2 AND m.route='hook_pending' AND m.notice_at IS NULL AND m.read_at IS NULL
+                    AND NOT EXISTS(SELECT 1 FROM messages r WHERE r.parent=m.id)
+                    AND {} ORDER BY m.seq LIMIT ?3",store::AVAILABLE);
+            let mut candidates=tx.prepare(&sql)?;
+            for row in candidates.query_map(params![id,peer.to_string(),(crate::direct::MAX_ITEMS-1) as i64],|r|r.get::<_,String>(0))? {
+                ids.push(row?);
+            }
+            drop(candidates);
+            if ids.len()>1 {
+                let list=serde_json::to_string(&ids)?;
+                tx.execute("UPDATE messages SET route='steering',notice_at=? WHERE route='hook_pending'
+                    AND id IN (SELECT value FROM json_each(?))",params![at,list])?;
+                ids=tx.prepare("SELECT id FROM messages WHERE id IN (SELECT value FROM json_each(?)) ORDER BY seq")?
+                    .query_map([list],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            }
+        }
         tx.commit()?;
-        Ok(n == 1)
+        Ok(ids)
     }
 
     pub(crate) fn finish_steer(

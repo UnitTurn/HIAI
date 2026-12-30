@@ -12,6 +12,11 @@ use uuid::Uuid;
 
 fn cli(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_hiai"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
     cmd.env_clear().current_dir(home);
     for key in ["SystemRoot", "WINDIR", "SystemDrive", "LANG"] {
         if let Some(value) = std::env::var_os(key) {
@@ -242,6 +247,213 @@ impl Lab {
 }
 const TASKS: &str = "/api/tasks";
 const COORD: &str = "/api/coord";
+
+#[test]
+fn delivery_state_is_scoped_to_visible_rows_with_independent_receipts() {
+    use rusqlite::{Connection, OpenFlags, params};
+    let lab = Lab::start();
+    let ui = &lab.ui;
+    let board = Origin::from(
+        ui.ok("/api/board-link", "", Value::Null)["url"]
+            .as_str()
+            .unwrap(),
+    );
+    let (a, dev) = lab.team_seat("delivery-main");
+    let b = lab.team("delivery-old");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    // Only the real send path can pin the grant and original hook binding.
+    // Keep the mixed packet presentation synthetic, with no host dispatch.
+    let root = lab.home.path().join("delivery-main");
+    let sent = cli(lab.home.path())
+        .arg("--project")
+        .arg(&root)
+        .args(["send", "@dev", "direct-sample", "--no-push"])
+        .output()
+        .unwrap();
+    assert!(sent.status.success(), "{sent:?}");
+    let sent: Value = serde_json::from_slice(&sent.stdout).unwrap();
+    assert_eq!(sent["route"], "stored");
+    let direct = sent["id"].as_str().unwrap().to_owned();
+    let prefetched = Uuid::new_v4().to_string();
+    let reference = Uuid::new_v4().to_string();
+    let hidden = Uuid::new_v4().to_string();
+    // The only databases opened here belong to this test's two fresh teams.
+    let fixture = |name: &str| {
+        let path = lab
+            .home
+            .path()
+            .join(name)
+            .join(".hiai/mail.sqlite3")
+            .canonicalize()
+            .unwrap();
+        assert!(path.starts_with(lab.home.path().canonicalize().unwrap()));
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        db.busy_timeout(Duration::from_secs(8)).unwrap();
+        db
+    };
+    let db = fixture("delivery-main");
+    let legacy = fixture("delivery-old");
+    let put = |db: &Connection, id: &str, body: &str, internal: bool| {
+        db.execute(
+            "INSERT INTO messages(id,sender,dest,body,route,created,notice_at)
+         SELECT ?1,CASE WHEN ?2 THEN (SELECT address FROM hiai_native_roles WHERE role='lead')
+             ELSE (SELECT operator FROM hiai_team_runtime WHERE singleton=1) END,
+             (SELECT address FROM hiai_native_roles WHERE role='dev'),?3,'hook_notice',?4,?4",
+            params![id, internal, body, now],
+        )
+        .unwrap();
+    };
+    assert_eq!(
+        db.execute(
+            "UPDATE messages SET route='hook_notice',notice_at=created
+             WHERE id=? AND route='stored' AND notice_at IS NULL AND read_at IS NULL",
+            [&direct],
+        )
+        .unwrap(),
+        1
+    );
+    put(&db, &prefetched, "prefetch-sample", false);
+    put(&db, &hidden, "hidden-sample", true);
+    put(&db, &reference, "reference-sample", false);
+    put(&legacy, &direct, "other-sample", false);
+    let before = ui.ok("/api/state", &a, Value::Null);
+    assert_eq!(before["messages"].as_array().unwrap().len(), 3);
+    assert!(before["messages"][0].get("delivery").is_none());
+    db.execute_batch("CREATE TABLE IF NOT EXISTS hiai_delivery_meta(
+        message_id TEXT PRIMARY KEY,mode TEXT NOT NULL,batch_size INTEGER NOT NULL,truncated INTEGER NOT NULL
+    ) WITHOUT ROWID;").unwrap();
+    for (id, mode, size, cut) in [
+        (&direct, "direct", 3, false),
+        (&prefetched, "prefetch", 3, true),
+        (&hidden, "direct", 3, false),
+        (&reference, "reference", 1, false),
+    ] {
+        db.execute(
+            "INSERT INTO hiai_delivery_meta(message_id,mode,batch_size,truncated) VALUES(?,?,?,?)",
+            params![id, mode, size, cut],
+        )
+        .unwrap();
+    }
+    let current = ui.ok("/api/state", &a, Value::Null);
+    let rows = current["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows[0]["delivery"],
+        json!({"mode":"direct","batch_size":3,"truncated":false})
+    );
+    assert_eq!(
+        rows[1]["delivery"],
+        json!({"mode":"prefetch","batch_size":3,"truncated":true})
+    );
+    assert_eq!(
+        rows[2]["delivery"],
+        json!({"mode":"reference","batch_size":1,"truncated":false})
+    );
+    assert!(
+        rows.iter()
+            .all(|m| m["read_at"].is_null() && m["route"] == "hook_notice")
+    );
+    assert!(
+        !current.to_string().contains(&hidden) && !current.to_string().contains("hidden-sample")
+    );
+    let receive = |op: &str, id: &str| {
+        cli(lab.home.path())
+            .arg("--project")
+            .arg(&root)
+            .env("CODEX_THREAD_ID", dev.to_string())
+            .args([op, id])
+            .output()
+            .unwrap()
+    };
+    // Display metadata alone cannot authorize an ID-only receipt.
+    let denied = receive("ack", &reference);
+    assert!(!denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("旧消息请用 read"),
+        "{denied:?}"
+    );
+    let receipt = receive("ack", &direct);
+    assert!(receipt.status.success(), "{receipt:?}");
+    let ack: Value = serde_json::from_slice(&receipt.stdout).unwrap();
+    assert_eq!(ack["acknowledged"], true);
+    assert_eq!(ack["duplicate"], false);
+    assert!(ack["read_ms"].as_i64().unwrap() >= now);
+    let updated = ui.ok("/api/state", &a, Value::Null);
+    assert_eq!(updated["messages"][0]["read_at"], ack["read_ms"]);
+    assert!(updated["messages"][1]["read_at"].is_null());
+    assert!(updated["messages"][2]["read_at"].is_null());
+    let opened = receive("read", &reference);
+    assert!(opened.status.success(), "{opened:?}");
+    let read: Value = serde_json::from_slice(&opened.stdout).unwrap();
+    assert_eq!(read["acknowledged"], true);
+    assert_eq!(read["body"], "reference-sample");
+    assert!(read["read_ms"].as_i64().unwrap() >= now);
+    let after_read = ui.ok("/api/state", &a, Value::Null);
+    assert_eq!(after_read["messages"][0]["read_at"], ack["read_ms"]);
+    assert!(after_read["messages"][1]["read_at"].is_null());
+    assert_eq!(after_read["messages"][2]["read_at"], read["read_ms"]);
+    let other = ui.ok("/api/state", &b, Value::Null);
+    assert_eq!(other["messages"][0]["body"], "other-sample");
+    assert!(other["messages"][0].get("delivery").is_none());
+    let has_meta: bool = legacy
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='hiai_delivery_meta')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        !has_meta,
+        "inspecting the legacy store created a delivery table"
+    );
+    assert_eq!(
+        ui.request("/api/state", &a, Value::Null, &board.access, true)
+            .0,
+        403
+    );
+    assert_eq!(board.api("/api/state", "", Value::Null).0, 404);
+    let traffic = ui.ok("/api/traffic", &a, Value::Null).to_string();
+    assert!(!traffic.contains("batch_size") && !traffic.contains("direct-sample"));
+    let roster = board.ok("/api/board", "", Value::Null);
+    let mut visible_edges = 0;
+    for team in roster["teams"].as_array().unwrap() {
+        let view = board.ok(
+            "/api/board/traffic",
+            team["id"].as_str().unwrap(),
+            Value::Null,
+        );
+        let wire = view.to_string();
+        for marker in [
+            "delivery",
+            "truncated",
+            "batch_size",
+            "-sample",
+            direct.as_str(),
+            hidden.as_str(),
+        ] {
+            assert!(
+                !wire.contains(marker),
+                "unexpected management data on board"
+            )
+        }
+        for edge in view["messages"].as_array().unwrap() {
+            visible_edges += 1;
+            assert!(
+                edge.as_object()
+                    .unwrap()
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "seq" | "ts" | "from" | "to" | "fail"))
+            );
+        }
+    }
+    assert!(
+        visible_edges >= 3,
+        "the privacy check must exercise actual edges"
+    );
+}
 
 #[test]
 fn coord_web_enforces_read_and_write_boundaries() {

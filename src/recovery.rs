@@ -92,7 +92,16 @@ fn binding(db: &Store, id: &str, dest: Peer) -> Result<Option<String>> {
 }
 
 pub(crate) fn enqueue(db: &Store, m: &Message, to: Peer) -> Result<bool> {
-    if m.silent || m.to != to.to_string() || Uuid::parse_str(&m.id).is_err() {
+    if m.silent || m.to != to.to_string() {
+        return Ok(false);
+    }
+    enqueue_reserved(db, &m.id, to)
+}
+
+// Followers are reserved by the core. Do not load their bodies to schedule
+// delivery of a reference after a proven pre-spawn failure.
+pub(crate) fn enqueue_reserved(db: &Store, id: &str, to: Peer) -> Result<bool> {
+    if Uuid::parse_str(id).is_err() {
         return Ok(false);
     }
     let Some(grant) = Profile::discover()?.registered_id(&db.root) else {
@@ -101,10 +110,10 @@ pub(crate) fn enqueue(db: &Store, m: &Message, to: Peer) -> Result<bool> {
     if Library::new(None)?.resolve(&grant)? != db.root {
         return Ok(false);
     }
-    let Some(pin) = binding(db, &m.id, to)? else {
+    let Some(pin) = binding(db, id, to)? else {
         return Ok(false);
     };
-    if !queue::enqueue(db, &m.id, to, &grant, &pin, now())? {
+    if !queue::enqueue(db, id, to, &grant, &pin, now())? {
         return Ok(false);
     }
     // The file is an empty edge-triggered hint. It never carries a path,

@@ -127,7 +127,7 @@ pub(crate) fn enqueue(
     peer: Peer,
     id: &str,
     timeout: Duration,
-    permit: impl FnOnce() -> bool,
+    permit: impl FnOnce(&str) -> bool,
 ) -> Queue {
     let end = Instant::now() + timeout.min(Duration::from_secs(20));
     let spawn = || -> Result<Child> {
@@ -147,7 +147,7 @@ pub(crate) fn enqueue(
         .stderr(Stdio::piped());
         let _admission = crate::team::gate(root, false)?;
         ensure!(
-            Instant::now() < end && permit() && Instant::now() < end,
+            Instant::now() < end && permit(&message) && Instant::now() < end,
             "queue no longer authorized"
         );
         Ok(cmd.spawn()?)
@@ -646,7 +646,7 @@ mod tests {
             );
         }
         assert_eq!(
-            enqueue(Path::new(ROOT), peer, NATIVE, Duration::ZERO, || panic!(
+            enqueue(Path::new(ROOT), peer, NATIVE, Duration::ZERO, |_| panic!(
                 "no budget"
             )),
             Queue::Failed

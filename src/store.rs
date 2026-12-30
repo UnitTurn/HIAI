@@ -505,6 +505,7 @@ impl Store {
         }
         let ts = now();
         if let Some(parent) = d.parent {
+            crate::direct::check_reply(self, parent, d.from)?;
             ensure!(tx.execute("UPDATE messages SET read_at=coalesce(read_at,?1) WHERE id=?2 AND sender=?3 AND dest=?4",
                 params![ts,parent,dst,src])?==1,"不能回复此消息");
         }
@@ -552,6 +553,9 @@ impl Store {
                 "INSERT INTO hiai_message_kinds(message_id,kind,silent,recipient_role) VALUES(?,?,?,?)",
                 params![id, kind.as_str(), silent, role],
             )?;
+            if !silent && role.is_some() {
+                crate::direct::pin(self, &id, d.from, d.to)?;
+            }
             (
                 tx.query_row(&format!("{} WHERE m.id=?", selection(&tx)?), [&id], decode)?,
                 true,
@@ -945,12 +949,26 @@ impl Store {
     /// Called only under an IMMEDIATE transaction, shared by foreground and
     /// asynchronous hooks. A batch must fit one inbox invocation.
     pub(crate) fn take_pending(tx: &rusqlite::Transaction<'_>, me: Peer) -> Result<Vec<String>> {
+        Self::take_window(tx, me, crate::direct::MAX_ITEMS)
+    }
+
+    /// A final Stop can be the last callback of this turn. Preserve the
+    /// original inbox window; the hook emits bounded references after the
+    /// first rich page, without a second wake or waiting for another send.
+    pub(crate) fn take_stop_pending(
+        tx: &rusqlite::Transaction<'_>,
+        me: Peer,
+    ) -> Result<Vec<String>> {
+        ensure!(me.host == Host::Codex, "仅 Codex 结束钩子可领取收尾窗口");
+        Self::take_window(tx, me, crate::direct::STOP_WINDOW)
+    }
+
+    fn take_window(tx: &rusqlite::Transaction<'_>, me: Peer, limit: usize) -> Result<Vec<String>> {
         let mut stmt=tx.prepare(&format!("SELECT id FROM messages m WHERE m.dest=?1 AND m.read_at IS NULL AND m.notice_at IS NULL AND {AVAILABLE} ORDER BY m.seq LIMIT ?2"))?;
         let ids = stmt
-            .query_map(
-                params![me.to_string(), if me.host == Host::Codex { 50 } else { 16 }],
-                |r| r.get::<_, String>(0),
-            )?
+            .query_map(params![me.to_string(), limit as i64], |r| {
+                r.get::<_, String>(0)
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let ts = now();
         for id in &ids {

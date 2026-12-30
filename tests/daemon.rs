@@ -45,6 +45,7 @@ impl Lab {
             "LOCALAPPDATA",
             "TMP",
             "TEMP",
+            "TMPDIR",
             "PATH",
         ] {
             cmd.env(key, &self.home);
@@ -372,6 +373,23 @@ fn headless_monitor_recovers_durable_mail_and_checks_health_without_ui() {
     };
     let first = push("one");
     traffic.until(|| delivered(&first));
+    // This fixture bound ops via whoami, without a desktop hook. Recovery
+    // may deliver its old read reference, never promote it to a direct body
+    // or manufacture a binding snapshot for ack.
+    let reference = lab.user(&dest, &["status", &first]);
+    assert_eq!(reference["delivery"]["mode"], "reference");
+    assert!(reference["read_ms"].is_null());
+    let denied = lab
+        .cmd()
+        .env("CODEX_THREAD_ID", &dest)
+        .args(["ack", &first])
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    let error = String::from_utf8_lossy(&denied.stderr);
+    assert!(error.contains("旧消息请用 read"));
+    assert!(!error.contains("private-test-body") && !error.contains("no such table"));
+    assert!(lab.user(&dest, &["status", &first])["read_ms"].is_null());
     assert_eq!(lab.user(&dest, &["read", &first])["acknowledged"], true);
     assert_eq!(lab.call(&["daemon", "stop"])["running"], false);
     let second = push("during-stop");
@@ -381,6 +399,15 @@ fn headless_monitor_recovers_durable_mail_and_checks_health_without_ui() {
     traffic.until(|| delivered(&second));
     let log = fs::read_to_string(lab.home.join("notice-count.txt")).unwrap();
     assert_eq!(log, format!("{dest} {first}\n{dest} {second}\n"));
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name='hiai_native_cues'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        0
+    );
     let final_check = lab.call(&["health", "status"]);
     assert_eq!(
         final_check["last"]["checked_ms"],

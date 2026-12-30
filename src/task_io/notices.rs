@@ -62,21 +62,31 @@ fn admission_lock(mut acquire: impl FnMut() -> Result<File>) -> Result<File> {
 /// Last check after potentially slow host discovery. Only the OS lock
 /// survives the read snapshot, and only until the process is spawned.
 pub(crate) fn admit(db: &Store, id: &str, dest: Peer) -> Result<std::fs::File> {
+    admit_batch(db, &[id.to_owned()], dest)
+}
+
+pub(crate) fn admit_batch(db: &Store, ids: &[String], dest: Peer) -> Result<std::fs::File> {
+    ensure!(
+        (1..=crate::direct::MAX_ITEMS).contains(&ids.len()),
+        "通知批次超限"
+    );
     let guard = admission_lock(|| global::enrollment_lock(&db.root))?;
     let tx = db.conn.unchecked_transaction()?;
-    let n = get(db, id)?.context("任务通知已撤销")?;
-    ensure!(
-        n.to == dest
-            && n.current(db)?
-            && n.original(db)?
-            && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM messages m WHERE id=? AND read_at IS NULL
+    for id in ids {
+        let n = get(db, id)?.context("任务通知已撤销")?;
+        ensure!(
+            n.to == dest
+                && n.current(db)?
+                && n.original(db)?
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages m WHERE id=? AND read_at IS NULL
             AND NOT EXISTS(SELECT 1 FROM messages r WHERE r.parent=m.id))",
-                [id],
-                |r| r.get::<_, bool>(0)
-            )?,
-        "任务通知已失效或已处理"
-    );
+                    [id],
+                    |r| r.get::<_, bool>(0)
+                )?,
+            "任务通知已失效或已处理"
+        );
+    }
     tx.commit()?;
     Ok(guard)
 }
@@ -291,7 +301,7 @@ impl Notice {
 }
 
 /// Called only within the outbox transaction. No external work here.
-fn prepare(db: &Store, id: &str, grant: &str) -> Result<Option<(Notice, Lease)>> {
+fn prepare(db: &Store, id: &str, grant: &str, wave: &str) -> Result<Option<(Notice, Lease)>> {
     let tx = rusqlite::Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)?;
     let Some(n) = get(db, id)? else {
         return Ok(None);
@@ -362,6 +372,7 @@ fn prepare(db: &Store, id: &str, grant: &str) -> Result<Option<(Notice, Lease)>>
         return Ok(None);
     }
     let lease = Lease::acquire(&db.root, n.to)?;
+    crate::direct::pin_notice(db, &n.id, grant, &n.role, &n.token, operator, wave)?;
     tx.execute(
         "INSERT OR REPLACE INTO hiai_task_notice_claims(message_id,nonce) VALUES(?,?)",
         params![id, lease.nonce],
@@ -373,20 +384,21 @@ fn prepare(db: &Store, id: &str, grant: &str) -> Result<Option<(Notice, Lease)>>
     Ok(Some((n, lease)))
 }
 
-fn send_one(db: &mut Store, id: &str, grant: &str) -> Result<()> {
-    // The roster gate is shared with every other task writer. Never wait for
-    // host discovery, steering or receipts under the project enrollment lock.
+fn send_one(db: &mut Store, n: &Notice, grant: &str) -> Result<()> {
+    // A slow submit must not pin the roster across all subsequent hosts.
     let _team = admission_lock(|| team::gate(&db.root, false))?;
     ensure!(
         Library::new(None)?.resolve(grant)? == db.root,
         "项目授权已变化"
     );
-    let Some((n, _claim)) = prepare(db, id, grant)? else {
-        return Ok(());
-    };
     let message = db.get(n.to, &n.id)?;
     if !n.current(db)? || !n.original(db)? {
         return n.settle(db, "stale");
+    }
+    // A preceding batch or a live hook may have consumed this sibling.
+    // A definite failure belongs to recovery, never try a second dispatch.
+    if message.route != "stored" || message.noticed_ms.is_some() || message.read_ms.is_some() {
+        return n.settle(db, "done");
     }
     // Bypass managed delivery entirely. Transport has the original hook,
     // active-turn, native wake and NotSent-only recovery rules.
@@ -420,11 +432,28 @@ pub(super) fn drain(root: &Path, grant: &str, ids: Option<&[String]>) -> Result<
     }
     let mut db = Store::open_registered(root)?;
     let mut failed = false;
-    for id in pending.iter().take(16) {
-        failed |= send_one(&mut db, id, grant).is_err();
+    let staging = admission_lock(|| team::gate(&db.root, false))?;
+    ensure!(
+        Library::new(None)?.resolve(grant)? == db.root,
+        "项目授权已变化"
+    );
+    let wave = Uuid::new_v4().to_string();
+    let mut prepared = Vec::new();
+    // Hold each lease until that item settles. Only this bounded drain can
+    // coalesce its siblings; no other worker inherits an active intent.
+    for id in pending.iter().take(crate::direct::MAX_ITEMS) {
+        match prepare(&db, id, grant, &wave) {
+            Ok(Some(slot)) => prepared.push(slot),
+            Ok(None) => (),
+            Err(_) => failed = true,
+        }
+    }
+    drop(staging);
+    for (n, _claim) in prepared {
+        failed |= send_one(&mut db, &n, grant).is_err();
     }
     ensure!(!failed, "原会话通知等待再次核验");
-    Ok(pending.len() > 16)
+    Ok(pending.len() > crate::direct::MAX_ITEMS)
 }
 
 /// Idempotent replay may repair a crash before first dispatch. The caller
@@ -507,6 +536,49 @@ pub(crate) fn current_message(db: &Store, id: &str, dest: Peer) -> Result<bool> 
         return Ok(true);
     };
     Ok(n.to == dest && n.current(db)? && n.original(db)?)
+}
+
+/// A notice is a pointer, never a copy of an earlier authorization. Resolve
+/// exactly this post, report head or task in the caller's delivery snapshot.
+pub(crate) fn preview(
+    db: &Store,
+    id: &str,
+    dest: Peer,
+    roster: &tasks::roster::Roster,
+) -> Result<Value> {
+    ensure!(!db.conn.is_autocommit(), "预取需要一致的收件视图");
+    let n = get(db, id)?.context("提示不存在")?;
+    ensure!(n.to == dest && n.original(db)?, "原始通知不匹配");
+    let linked = n.current_task(db)?.context("提示已失效")?;
+    let seat = roster
+        .eligible()
+        .find(|p| {
+            !p.managed && p.address == dest.to_string() && p.binding == n.token && p.role == n.role
+        })
+        .context("预取绑定已变化")?;
+    if n.channel == Channel::Discussion {
+        // outstanding() already authenticated this exact targeted question.
+        return Ok(db.conn.query_row(
+            "SELECT g.version,g.title,p.seq,p.author,p.text FROM hiai_discuss_posts p
+             JOIN hiai_discussions g ON g.id=p.room
+             WHERE g.grant_id=? AND p.room=? AND p.version=? AND g.state='open' AND g.expires_ms>?",
+            params![n.grant,n.task,n.version,now()],|r|Ok(json!({
+              "type":"discussion","id":n.task,"version":r.get::<_,i64>(0)?,
+              "post_version":n.version,"seq":r.get::<_,i64>(2)?,"source":r.get::<_,String>(3)?,
+              "allowed":["read","ack","post"],"open":format!("discuss read {}",n.task),
+              "apply":"discuss apply -","data":{"title":r.get::<_,String>(1)?,"question":r.get::<_,String>(4)?}
+            }))
+        )?);
+    }
+    tasks::coord::preview(
+        db,
+        roster,
+        seat,
+        &n.grant,
+        &linked,
+        n.version,
+        (n.channel == Channel::Coordination).then_some(n.task.as_str()),
+    )
 }
 
 pub(crate) fn receipt(db: &Store, id: &str, dest: Peer, view: &mut Value) -> Result<bool> {

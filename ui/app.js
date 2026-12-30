@@ -358,10 +358,10 @@ function renderChat(restore=false){
     box.innerHTML=list.map(x=>{
       const mine=x.from==='operator',other=!mine&&x.to!=='operator';
       const native=members().find(peer=>peer.role===x.to)?.mode==='native';
-      const progress=Comms.progress(x,native,answered.has(x.id));
+      const progress=Comms.presentation(x,native,answered.has(x.id));
       return '<div class="bubble t'+Math.max(0,index(x.from))%4+(mine?' mine':'')+'">'+
         '<div class="by"><strong>'+esc(label(x.from))+(other?' → '+esc(label(x.to)):'')+'</strong>'+Comms.badge(x)+asTime(x.time)+'</div>'+
-        '<div class="content">'+esc(x.body)+'</div>'+(progress?'<div class="native-status">'+esc(progress)+'</div>':'')+(x.error?'<div class="failed">'+esc(x.error)+'</div>':'')+'</div>'
+        '<div class="content">'+esc(x.body)+'</div>'+progress+(x.error?'<div class="failed">'+esc(x.error)+'</div>':'')+'</div>'
     }).join('')
   }
   if(list.some(x=>!Comms.silent(x)&&['team_queued','team_running'].includes(x.route)))box.insertAdjacentHTML('beforeend','<div class="busy"><em class="pulsing"></em>正在处理消息…</div>');
@@ -380,8 +380,11 @@ function renderHistory(){
   if($('logView').hidden)return;
   const chat=filter==='messages';
   const rows=chat?[...data.messages].reverse():data.events;
+  const answered=new Set(chat?rows.filter(x=>x.parent).map(x=>x.parent):[]);
   $('history').innerHTML=rows.map(x=>
-    '<div class="record">'+asTime(x.time,true)+'<label>'+esc(chat?label(x.from)+' → '+label(x.to):x.role?label(x.role):'团队')+'</label><p>'+(chat?Comms.badge(x):'')+esc(chat?x.body:x.text)+(x.error?'<br><span class="error">'+esc(x.error)+'</span>':'')+'</p></div>'
+    '<div class="record">'+asTime(x.time,true)+'<label>'+esc(chat?label(x.from)+' → '+label(x.to):x.role?label(x.role):'团队')+'</label><p>'+(chat?Comms.badge(x):'')+esc(chat?x.body:x.text)+
+    (chat?Comms.presentation(x,members().some(m=>m.role===x.to&&m.mode==='native'),answered.has(x.id),true):'')+
+    (x.error?'<br><span class="error">'+esc(x.error)+'</span>':'')+'</p></div>'
   ).join('')||'<div class="blank">这里还没有记录</div>'
 }
 function send(){

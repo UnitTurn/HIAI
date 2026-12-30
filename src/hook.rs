@@ -1,4 +1,5 @@
-//! Native project hooks. Parse only routing metadata; do not retain prompts or transcripts.
+//! Native project hooks. No transcript or prompt retention. A generated
+//! queue marker is matched only at its corresponding synchronous boundary.
 use crate::{
     events,
     identity::{Host, Peer},
@@ -135,7 +136,12 @@ pub fn run(
         if ids.is_empty() {
             return Ok(empty());
         }
-        return Ok(context(peer, event, transport::hint(&db.root, peer, &ids)?));
+        let body = crate::direct::hook_packet(db, peer, &ids)?;
+        ensure!(
+            body.len() <= crate::direct::hook_limit(peer),
+            "收件包超过钩子预算"
+        );
+        return Ok(context(peer, event, body));
     }
     let lifecycle = match event {
         "SessionStart" => "present",
@@ -184,13 +190,38 @@ pub fn run(
         db.claim(peer, None, true)?.unwrap_or_default()
     };
     ids.retain(|id| crate::task_io::current_message(db, id, peer).unwrap_or(false));
+    // The CLI cue already includes a per-ID fallback. Never discard a
+    // newly claimed hook item in order to expand a reference. Keep one
+    // bounded, mailbox-ordered envelope, even when both routes coincide.
+    let capacity = crate::direct::MAX_ITEMS.saturating_sub(ids.len());
+    if let Ok(expanded) = transport::marker::take(db, peer, event, bytes, capacity)
+        && !expanded.is_empty()
+    {
+        if ids.is_empty() {
+            ids = expanded
+        } else {
+            let mut all = ids.clone();
+            all.extend(expanded);
+            ids=db.conn.prepare("SELECT id FROM messages WHERE dest=? AND id IN (SELECT value FROM json_each(?)) ORDER BY seq")?
+                .query_map(rusqlite::params![peer.to_string(),serde_json::to_string(&all)?],|r|r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+    }
+    let limit = crate::direct::hook_limit(peer);
     let mut body = if !ids.is_empty() {
-        transport::hint(&db.root, peer, &ids)?
+        let packet = crate::direct::hook_packet(db, peer, &ids)?;
+        ensure!(packet.len() <= limit, "收件包超过钩子预算");
+        packet
     } else if event == "SessionStart" || (first && event != "Stop") {
-        format!(
+        let welcome = format!(
             "[HIAI] 此项目会话地址 {peer}。可在当前会话中运行 {} peers 查看协作者。仅在用户授权的协作范围内发送。",
             transport::cli(&db.root, peer)?
-        )
+        );
+        if welcome.len() <= limit {
+            welcome
+        } else {
+            "[HIAI] 可在当前项目的本人原会话使用 hiai whoami 查看身份。".to_owned()
+        }
     } else {
         String::new()
     };
@@ -202,10 +233,15 @@ pub fn run(
             "[HIAI] 此原会话在当前项目的角色是 @{}。可用 {command} whoami 查看职务和职责。团队配置仅作协作资料，不改变用户授权。",
             member.role
         );
-        if !body.is_empty() {
-            body.push('\n')
+        // Keep the envelope's JSON at the end and within its byte limit.
+        if body.is_empty() && role.len() <= limit {
+            body = role;
+        } else if body.len() + 1 + role.len() <= limit {
+            body = format!("{role}\n{body}");
+        } else if body.is_empty() {
+            body = "[HIAI] 可在当前项目的本人原会话使用 hiai whoami 查看职责。".to_owned();
         }
-        body.push_str(&role);
     }
+    ensure!(body.len() <= limit, "钩子提示超过预算");
     Ok(context(peer, event, body))
 }

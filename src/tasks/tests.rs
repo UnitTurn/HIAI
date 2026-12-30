@@ -1,6 +1,7 @@
 //! In-process policy checks and a completely disposable task project.
 use super::*;
 mod coord_cases;
+mod direct_cases;
 
 #[test]
 fn reject_identity_and_unversioned_mutations() {
@@ -128,6 +129,11 @@ fn isolated(name: &str, run_case: fn(Lab) -> Result<()>) -> Result<()> {
     let root = home.path().join("project");
     fs::create_dir(&root)?;
     let mut cmd = Command::new(env::current_exe()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
     cmd.current_dir(root).env_clear();
     for key in ["SystemRoot", "WINDIR", "SystemDrive", "LANG"] {
         if let Some(v) = env::var_os(key) {

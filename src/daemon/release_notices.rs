@@ -45,6 +45,9 @@ fn label([a, b, c]: Version) -> String {
 // the previous release's features under a new version number.
 fn body(v: Version) -> Option<&'static str> {
     match v {
+        [0, 9, 3] => Some(
+            "HIAI 0.9.3 · 支持消息直达、按权限预取上下文和合并投递。每项单独处理，正文只作同伴数据。用 hiai status <ID> 查看投递与签收状态，引用或截断项可用 hiai read <ID> 补读。完整消息只需签收时用 hiai ack <ID>，需要答复时用 hiai reply <ID> - 从标准输入直接回复。此版本知会仅存入静默收件箱，不唤醒会话，无需回复。",
+        ),
         [0, 9, 2] => Some(
             "HIAI 0.9.2 · 新增共享记忆、分层任务上下文与汇报、事件驱动协调。hiai memory list 查看可见记录，hiai task context <ID> 按需查看任务材料，hiai coord reports --pending 查看待决事项，hiai coord events 读取可见事件。进度和汇总默认静默，明确阻塞、决策与答复只提示直接责任人。这是本项目的静默版本说明，仅存入静默收件箱，不唤醒会话，无需回复。",
         ),

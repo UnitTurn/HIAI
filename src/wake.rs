@@ -258,9 +258,18 @@ pub(crate) fn submit(
     let id = m.id.as_str();
     // An older pending host item must not get run on behalf of this message.
     // A local worker additionally verifies the sole item and its complete cue.
-    let outcome = codex_wake::enqueue(&db.root, peer, id, Duration::from_secs(12), || {
-        permit(db, peer, id, "reserved").unwrap_or(false)
-            && codex_presence::queue_occupied(peer) == Some(false)
+    let outcome = codex_wake::enqueue(&db.root, peer, id, Duration::from_secs(12), |cue| {
+        if !permit(db, peer, id, "reserved").unwrap_or(false)
+            || codex_presence::queue_occupied(peer) != Some(false)
+        {
+            return false;
+        }
+        let ids = std::slice::from_ref(&m.id);
+        if !crate::direct::reference(db, peer, ids).is_ok_and(|s| !s.is_empty()) {
+            return false;
+        }
+        let _ = transport::marker::stage(db, peer, ids, cue);
+        true
     });
     let (route, worker) = finish_queue(db, id, outcome)?;
     let warning = if worker && launch(db, id).is_err() {

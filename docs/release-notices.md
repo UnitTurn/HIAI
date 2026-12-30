@@ -29,7 +29,7 @@ hiai inbox --silent
 cargo test --offline --locked -j 1 --bin hiai daemon::release_notices::tests::current_release_has_matching_copy_and_parseable_entries_without_fallback -- --exact --test-threads=1
 ```
 
-确认输出为 `1 passed`。若输出 `0 tests`，请检查测试名称，不能据此放行。测试直接读取 `env!("CARGO_PKG_VERSION")`，查找该版本的内置说明。缺少文案、内容为空、版本前缀不匹配或缺少可用命令入口都会导致测试失败。0.9.2 检查 `hiai memory list`、`hiai task context <ID>`、`hiai coord reports --pending` 和 `hiai coord events`。测试用合成任务编号替换占位符，仅解析参数。未来版本若调整入口，应同步更新受审文案和测试中的入口示例。
+确认输出为 `1 passed`。若输出 `0 tests`，请检查测试名称，不能据此放行。测试直接读取 `env!("CARGO_PKG_VERSION")`，查找该版本的内置说明。缺少文案、内容为空、版本前缀不匹配或缺少可用命令入口都会导致测试失败。0.9.3 检查 `hiai status <ID>`、`hiai read <ID>`、`hiai ack <ID>` 和 `hiai reply <ID> -`。测试用合成消息编号替换占位符，仅解析参数。未来版本若调整入口，应同步更新受审文案和测试中的入口示例。
 
 运行时另有保护。即使跳过发布前检查，缺少当前版本文案时，后台只记录版本基线，不创建发送批次。处理中会再次检查版本与文案，写入时只取当前版本的固定文本，绝不使用上一版说明。测试中的缺文案分支在临时目录验证这一基线行为，不启动真实后台或向项目发信。
 

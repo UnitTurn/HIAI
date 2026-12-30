@@ -1,5 +1,5 @@
 'use strict';
-// node tests/ui/gravity.cjs [--shots] [--case=coord|collab|tasks|workload|usage|daemon|focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|kinds|stats|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
+// node tests/ui/gravity.cjs [--shots] [--case=delivery|coord|collab|tasks|workload|usage|daemon|focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|kinds|stats|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
 // Real HTML, CSS, JS and SSE. Only the API is a deterministic in-memory fixture.
 // No HIAI process, user profile, persistent browser, credentials or model required.
 const assert = require('node:assert/strict');
@@ -1169,6 +1169,7 @@ async function checkWorkload(page,f){
 }
 
 const cases={
+  async delivery(page,f){await require('./delivery-scenario.cjs')(page,f,{a,b,nav,click,visible,frames,trafficAfter,openSpace,enterTeam,status,shots,shotDir})},
   async coord(page,f){await require('./coord-scenario.cjs')(page,f,{a,b,c,nav,byId,click,visible,hidden,frames,openSpace,shots,shotDir})},
   async collab(page,f){await require('./collab-scenario.cjs')(page,f,{a,b,c,nav,byId,click,visible,hidden,frames,openSpace,shots,shotDir})},
   async tasks(page,f){await require('./task-scenario.cjs')(page,f,{a,b,c,nav,byId,click,visible,hidden,frames,openSpace,shots,shotDir})},
@@ -1434,7 +1435,7 @@ async function run(browser,key){
     'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe','/usr/bin/chromium','/usr/bin/google-chrome'].filter(Boolean).find(x=>fs.existsSync(x));
   assert.ok(exe,'Provide an existing Chromium binary via HIAI_QA_CHROME');
   const parent=fs.realpathSync(os.tmpdir());
-  if(selected.includes('coord')){
+  if(selected.includes('coord')||selected.includes('delivery')){
     let dir=path.resolve(os.tmpdir());
     for(;;){
       assert.ok(!fs.lstatSync(dir).isSymbolicLink(),'unexpected link in the test root');

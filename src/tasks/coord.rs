@@ -270,6 +270,120 @@ pub(crate) fn run(root: &Path, actor: Option<Peer>, request: Value) -> Result<Va
     Ok(view)
 }
 
+/// Minimal, recipient-scoped task material. Do not serialize the tree, event
+/// log, other assignments, project memory or a previous owner's role notes.
+pub(crate) fn preview(
+    db: &Store,
+    roster: &Roster,
+    who: &Pin,
+    grant: &str,
+    task: &str,
+    version: i64,
+    report: Option<&str>,
+) -> Result<Value> {
+    let items = storage::load(&db.conn, grant, Some(task))?;
+    let session = Session {
+        db: &db.conn,
+        grant,
+        flow: Flow::new(roster, who.clone(), now(), items),
+        installed: log::installed(&db.conn)?,
+    };
+    let flow = &session.flow;
+    let i = flow.find(task).context("任务已不存在")?;
+    let t = &flow.items[i];
+    ensure!(!flow.stale(i) && flow.involved(i), "已不参与该任务");
+    if let Some(id) = report {
+        let head = session.head("report", id)?;
+        let r: Report = head.decode()?;
+        ensure!(
+            head.version == version
+                && head.task.as_deref() == Some(task)
+                && session.recipient(i, &r)? == Some(who),
+            "待决事项已处理或过期"
+        );
+        let answered = r.answer.is_some();
+        let mut v = json!({
+            "type":if answered {"answer"} else {r.kind.as_str()},
+            "id":id,"version":version,"task_id":task,"task_version":t.version,
+            "source":if answered {&r.to.role} else {&r.author.role},
+            "allowed":[], "open":format!("coord reports {task}"),
+            "data":{"title":t.title,"summary":r.summary}
+        });
+        if answered {
+            v["data"]["answer"] = json!(r.answer);
+        } else {
+            v["allowed"] = json!(["answer"]);
+            v["apply"] = json!("coord apply -");
+            if !r.evidence.is_empty() {
+                v["data"]["evidence"] = json!(r.evidence)
+            }
+        }
+        return Ok(v);
+    }
+    ensure!(
+        t.version == version
+            && t.attention.contains(who)
+            && (t.offer.is_none() || flow.pending(i).is_some()),
+        "任务提示已过期"
+    );
+    let (source,event):(String,String)=db.conn.query_row(
+        "SELECT actor,kind FROM hiai_task_events WHERE grant_id=? AND root_id=? AND task_id=? ORDER BY id DESC LIMIT 1",
+        params![grant,t.root,t.id],|r|Ok((r.get(0)?,r.get(1)?))
+    )?;
+    let allowed = flow.allowed(i);
+    let mut v = json!({
+        "type":"task","id":t.id,"version":t.version,"state":t.state,"source":source,"event":event,
+        "owner":t.owner.role,"allowed":allowed,
+        "open":format!("task show {task}"),"context":format!("task context {task}"),
+        "data":{"title":t.title,"criteria":t.criteria}
+    });
+    if !allowed.is_empty() {
+        v["apply"] = json!("task apply -");
+    }
+    if let Some(offer) = flow.pending(i).filter(|o| o.to == *who) {
+        v["type"] = json!("handoff");
+        v["source"] = json!(t.owner.role);
+        v["expires_ms"] = json!(offer.expires_ms);
+        v["data"]["reason"] = json!(offer.reason);
+        v["data"]["handoff"] = json!(offer.context);
+        return Ok(v);
+    }
+    if t.state == State::Review && flow.reviewer(i) == who {
+        v["source"] = json!(t.owner.role);
+        v["data"]["result"] = json!(t.result);
+        v["data"]["evidence"] = json!(t.evidence);
+    } else if t.owner == *who {
+        if !t.context.is_empty() {
+            v["data"]["context"] = json!(t.context);
+        }
+        if let Some(feedback) = &t.feedback {
+            v["data"]["feedback"] = json!(feedback);
+        }
+    }
+    if session.installed && session.direct(i) {
+        // One current task note at most. A revocation or binding change
+        // deliberately leaves no fallback to an older revision.
+        let item:Option<String>=db.conn.query_row(
+            "SELECT item FROM hiai_coord_log WHERE grant_id=? AND family='memory' AND task_id=? ORDER BY seq DESC LIMIT 1",
+            params![grant,task],|r|r.get(0)).optional()?;
+        if let Some(id) = item {
+            let row = session.head("memory", &id)?;
+            let m: Memory = row.decode()?;
+            if m.scope == "task"
+                && row.task.as_deref() == Some(task)
+                && session.visible_memory(&row, &m)
+                && session.memory_state(&row, &m) == "active"
+            {
+                v["data"]["note"] = json!(m.text);
+                v["data"]["note_source"] = json!(m.source);
+                v["memory_id"] = json!(id);
+                v["memory_version"] = json!(row.version);
+            }
+        }
+    }
+    Ok(v)
+}
+
 pub(crate) fn notice_current(
     db: &Store,
     report_id: &str,

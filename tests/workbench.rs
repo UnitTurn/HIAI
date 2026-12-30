@@ -18,30 +18,68 @@ struct Bench {
     key: String,
 }
 
+// Never inherit a repository or a real desktop profile from the build cache.
+fn test_home() -> Arc<TempDir> {
+    let base = std::env::var_os("HIAI_WEB_TEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    assert!(base.is_absolute());
+    for ancestor in base.ancestors() {
+        let meta = fs::symlink_metadata(ancestor).unwrap();
+        assert!(!meta.is_symlink(), "unsafe temporary root");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            assert_eq!(
+                meta.file_attributes()
+                    & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+                0
+            );
+        }
+        for marker in [".git", ".hiai", "team.toml"] {
+            assert!(
+                fs::symlink_metadata(ancestor.join(marker))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                "test user cannot be inside a project"
+            );
+        }
+    }
+    Arc::new(tempfile::tempdir_in(base).unwrap())
+}
+
 fn cli(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_hiai"));
-    cmd.current_dir(home)
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .env("CODEX_HOME", home.join(".codex"));
-    for key in [
-        "HIAI_MANAGED_SESSION",
-        "CODEX_THREAD_ID",
-        "CODEX_SESSION_ID",
-        "AGY_CONVERSATION_ID",
-        "ANTIGRAVITY_CONVERSATION_ID",
-        "ANTIGRAVITY_SESSION_ID",
-        "ANTIGRAVITY_AGENT_ID",
-        "GEMINI_CONVERSATION_ID",
-    ] {
-        cmd.env_remove(key);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
     }
+    cmd.current_dir(home).env_clear();
+    for key in ["SystemRoot", "WINDIR", "SystemDrive", "LANG"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TMP",
+        "TEMP",
+        "TMPDIR",
+        "PATH",
+    ] {
+        cmd.env(key, home);
+    }
+    cmd.env("CODEX_HOME", home.join(".codex"))
+        .env("CODEX_APP_RUNTIME_CLI_PATH", home.join("absent/codex.exe"));
     cmd
 }
 
 impl Bench {
     fn new(local: bool) -> Self {
-        let home = Arc::new(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap());
+        let home = test_home();
         let mut cmd = cli(home.path());
         if local {
             let local = home.path().join("本地项目");
@@ -1098,10 +1136,17 @@ fn classified_notes_refresh_the_workbench_without_notifying_a_host_or_disclosing
 // browser, model, shell callback or second message is involved.
 #[test]
 fn native_failure_recovers_without_new_mail_and_updates_the_existing_edge() {
-    let home = Arc::new(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap());
+    let home = test_home();
     let stub = home.path().join("codex.exe");
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/notify.rs");
-    let built = Command::new("rustc")
+    let mut compiler = Command::new("rustc");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        compiler.creation_flags(0x08000000);
+    }
+    let built = compiler
+        .current_dir(home.path())
         .arg("--edition=2024")
         .arg(source)
         .arg("-o")
@@ -1181,8 +1226,12 @@ fn native_failure_recovers_without_new_mail_and_updates_the_existing_edge() {
     let until = std::time::Instant::now() + Duration::from_secs(12);
     loop {
         assert_eq!(event(), "update");
-        if current() == "codex_queued" {
-            break;
+        // A rejected queue cue can end in delivery_unknown. There is no next
+        // recovery event then, so surface the terminal route before reading SSE again.
+        match current().as_str() {
+            "codex_queued" => break,
+            "retry_pending" | "pushing" => {}
+            route => panic!("unexpected native recovery route from SSE update: {route}"),
         }
         assert!(std::time::Instant::now() < until);
     }

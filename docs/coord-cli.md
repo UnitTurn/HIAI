@@ -87,7 +87,7 @@ hiai coord answer $reportId -v $reportVersion -k 'issue-answer-1' --answer '采�
 hiai coord rollup $taskId -v $v -k 'summary-1' --items $childReportId --summary '子项联调通过'
 ```
 
-阻塞或决策仅提示直接处理人，答复仅提示原报告人。操作员通过待决列表和事件查看，托管成员不会因此自动执行。接收者按消息 ID 签收后，`coord_notice` 中的 `command`、`context_command` 分别指向当前报告和上下文。已处理、移交或换绑后的旧提示可能只返回 `status=stale`，此时不要依据旧提示行动。消息本身不携带报告、证据或答复正文，也无需用消息回复。
+阻塞或决策仅提示直接处理人，答复仅提示原报告人。操作员通过待决列表和事件查看，托管成员不会因此自动执行。原会话可收到相应问题或答复的预取材料。需要补读时，`coord_notice` 中的 `command`、`context_command` 分别指向当前报告和上下文。已处理、移交或换绑后的旧提示可能只返回 `status=stale`，此时不要依据旧提示行动。决策用正式的 `answer` 动作处理，普通消息回复不能代替它。
 
 `notifications` 只列角色和路由状态。`pending` 表示已登记待处理。若出现 `notification_warning`，协作写入已经提交。检查 `hiai daemon status`，请接收人在自己的原会话查 `hiai coord reports --pending` 或 `hiai coord reports $taskId`。`delivery_unknown` 表示宿主可能已收到，系统不会据此重投，请勿更换操作键重复发起。
 

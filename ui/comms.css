@@ -18,6 +18,18 @@
 .message-kind{display:inline-block;font-size:11px;line-height:18px;padding:0 6px;border-radius:5px;color:#c1cbf4;background:#242d43;white-space:nowrap}
 .message-kind.silent{background:#153437;color:#91dace}
 .record .message-kind{margin:0 8px 3px 0;vertical-align:1px}
+.delivery-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 9px;max-width:100%;font-size:11px;line-height:1.65;color:#adbbd2;white-space:normal;font-variant-numeric:tabular-nums}
+.delivery-meta>span{display:inline-block}
+.delivery-shape{background:#1c3045;color:#9ed5fe;padding:1px 7px;border-radius:5px}
+.delivery-meta[data-delivery=prefetch] .delivery-shape{background:#282c4d;color:#c4c8ff}
+.delivery-meta[data-delivery=reference] .delivery-shape{background:#372d24;color:#f3cb93}
+.delivery-cut{color:#f3cb93}
+.delivery-receipt:before{content:"";display:inline-block;width:5px;height:5px;border-radius:50%;vertical-align:2px;margin-right:5px;background:currentColor}
+.delivery-meta .signed{color:#83dfc6}
+.bubble.mine .delivery-meta{justify-content:flex-end}
+.delivery-meta+.native-status{margin:0;line-height:1.6}
+.record .delivery-meta{margin-top:7px}
+.record .native-status{display:block;margin-top:4px}
 
 /* Keep the report legible at the narrowest workspace width without a second scroll axis. */
 #commsStats{width:min(790px,95vw);max-height:92dvh;padding:0 26px 22px;background:radial-gradient(ellipse 66% 260px at 92% 0,#20365452,transparent),#0e1521;border-color:#34465f;--stats-line:#243247;font-variant-numeric:tabular-nums}

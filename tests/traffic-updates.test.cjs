@@ -129,12 +129,35 @@ test('workbench patches the same feed button without sending signals or losing r
   const reply=await apply(page(2,[{...edge(2),reply:true,route:'operator_inbox'}],[{seq:1,route:'replied'}]));
   assert.equal(reply.querySelector('span').textContent,'回复');
   assert.deepEqual(events.map(e=>[e.seq,e.replay]),[[2,false]]);
-  const quiet={silent:true,kind:'info',route:'read'};
+  const quiet={silent:true,kind:'info',route:'read',read_at:at};
   assert.match(Comms.badge(quiet),/知会 · 静默/);
   assert.equal(Comms.progress(quiet,true,false),'已签收');
   assert.equal(Comms.progress(quiet,true,true),'已回复');
+  assert.equal(Comms.progress({route:'read',read_at:null},true,false),'签收待确认');
   assert.equal(Comms.progress({parent:'m1',route:'read'},true,false),'');
   assert.match(Comms.progress({route:'retry_pending'},true,false),/恢复中/);
   assert.match(Comms.progress({route:'delivery_unknown'},true,false),/结果待确认/);
   assert.match(Comms.progress({route:'team_failed'},false,false),/托管处理失败/)
+});
+
+test('delivery is a bounded preparation label independent of per-message receipt and route',()=>{
+  const node={append(){}};
+  const {presentation}=vm.runInNewContext(['bindings','comms'].map(source).join('\n')+'\nComms',{
+    $:()=>node,document:{createElement:()=>node},Option:class{},esc:String,stamp:()=> '12:34'
+  });
+  const packet={mode:'prefetch',batch_size:4,truncated:true};
+  const item={delivery:packet,route:'codex_queued',notice_at:at,read_at:null};
+  const prepared=presentation(item,true,false);
+  assert.match(prepared,/上下文预取.*合并 4 条.*已截断.*未签收.*Codex 队列/);
+  assert.doesNotMatch(prepared,/已签收|已回复/);
+  const received=presentation({...item,read_at:at},true,true);
+  assert.match(received,/已签收 12:34.*已回复/);
+  assert.doesNotMatch(received,/等待接收/);
+  assert.match(presentation({...item,parent:'parent',read_at:at},true,false),/已签收/);
+  assert.doesNotMatch(presentation({...item,route:'read'},true,false),/已签收/);
+  assert.doesNotMatch(presentation({...item,route:'silent'},true,false),/合并|预取|签收/);
+  for(const delivery of [undefined,null,{...packet,mode:'<i>'},{...packet,batch_size:0},
+    {...packet,batch_size:17},{...packet,batch_size:2.5},{...packet,truncated:'true'}]){
+    assert.equal(presentation({...item,delivery},true,false,true),'')
+  }
 });

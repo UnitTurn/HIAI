@@ -1,4 +1,6 @@
-//! Steer only a running turn on the already connected local Codex server.
+//! Offer input only to the exact resident thread on the connected local
+//! Codex server. Use turn/steer for a verified live turn, thread/queue/add
+//! for an idle desktop. Never start, interrupt, resume, or list other work.
 //! The official proxy is a WebSocket byte tunnel, not an app-server --stdio
 //! instance. It cannot launch a daemon, load a thread or start a turn here.
 use crate::{
@@ -36,6 +38,14 @@ const READING: u8 = 0;
 const SENDING: u8 = 1;
 const CANCELLED: u8 = 2;
 const FRAME: usize = 512 * 1024;
+
+// Explicit per-command opt-in. Never serialize a host response, error,
+// path, address, request parameter or any user-controlled string.
+pub(crate) fn trace(stage: &'static str) {
+    if std::env::var_os("HIAI_DELIVERY_DIAGNOSTICS").is_some_and(|s| s == "1") {
+        let _ = writeln!(io::stderr().lock(), "HIAI_DIRECT {stage}");
+    }
+}
 
 /// Cancellation and the first steer write compete on the same gate. A late
 /// worker cannot send after its caller has decided to use another route.
@@ -182,14 +192,15 @@ fn exchange<R: Read, W: Write>(
     ws: &mut Client<R, W>,
     root: &Path,
     peer: Peer,
-    turn: &str,
-    cue: &str,
-    reserve: impl FnOnce() -> bool,
+    turn: Option<&str>,
+    reserve: impl FnOnce() -> Option<String>,
 ) -> Result<Outcome> {
+    trace("initialize");
     initialize(ws)?;
     let thread_id = peer.id.to_string();
-    // An exact active read with direct input capability proves residency.
+    // Check the target before requesting the protected content.
     // Never enumerate loaded threads or hydrate a conversation's history.
+    trace("thread_read");
     let meta = request(
         ws,
         2,
@@ -199,20 +210,95 @@ fn exchange<R: Read, W: Write>(
     .result
     .context("thread unavailable")?;
     let thread = &meta["thread"];
+    trace(match thread["status"]["type"].as_str() {
+        Some("idle") => "thread_idle",
+        Some("notLoaded") => "thread_unloaded",
+        Some("active") => "thread_active",
+        _ => "thread_state_unsupported",
+    });
+    trace("thread_identity");
     ensure!(
         thread["id"] == thread_id
-            && thread["status"]["type"] == "active"
+            && thread["ephemeral"] == false
+            && thread["threadSource"] != "hiai.team"
+            && thread["parentThreadId"].is_null()
+            && thread["attachedToThreadId"].is_null()
+            && thread["archivedAt"].is_null()
+            && thread.get("archived").is_none_or(|v| v == false),
+        "thread is not an eligible live target"
+    );
+    trace("thread_project");
+    ensure!(
+        thread["cwd"]
+            .as_str()
+            .is_some_and(|dir| desktop_project::matches_root(root, Path::new(dir))),
+        "thread is not an eligible live target"
+    );
+    trace("project_exact");
+    let Some(turn) = turn else {
+        trace("queue_idle_check");
+        ensure!(thread["status"]["type"] == "idle", "thread is not idle");
+        trace("queue_source_check");
+        ensure!(
+            matches!(thread["source"].as_str(), Some("vscode" | "cli")),
+            "unsupported desktop source"
+        );
+        trace("queue_origin_check");
+        ensure!(
+            matches!(
+                thread["threadSource"].as_str(),
+                Some("user" | "agent_created_thread" | "hiai.desktop")
+            ),
+            "not an idle desktop target"
+        );
+        ws.flush()?;
+        ws.get_ref().gate.check()?;
+        trace("queue_authorize");
+        let cue = reserve().context("queue no longer authorized")?;
+        let client = uuid::Uuid::new_v4().to_string();
+        let input = json!([{"type":"text","text":cue,"text_elements":[]}]);
+        ws.get_mut().steering = true;
+        trace("queue_add");
+        let reply = request(
+            ws,
+            3,
+            "thread/queue/add",
+            json!({
+                "threadId":thread_id,"clientUserMessageId":client,"input":input
+            }),
+        )?;
+        if let Some(result) = reply.result {
+            let outcome = queue_receipt(&result, &thread_id, &client, &input);
+            trace(if outcome == Outcome::Accepted {
+                "queue_confirmed"
+            } else {
+                "queue_ambiguous"
+            });
+            return Ok(outcome);
+        }
+        // Method-not-found on an older proxy proves this method was never
+        // executed. Any other error after a write is deliberately final.
+        trace("queue_rpc_rejected");
+        return Ok(
+            if reply
+                .error
+                .is_some_and(|v| v["code"] == -32601 && v["message"].is_string())
+            {
+                Outcome::Unavailable
+            } else {
+                Outcome::Uncertain
+            },
+        );
+    };
+    ensure!(
+        thread["status"]["type"] == "active"
             && thread["status"]["activeFlags"]
                 .as_array()
                 .is_some_and(Vec::is_empty)
-            && thread["canAcceptDirectInput"] == true
-            && thread["ephemeral"] == false
-            && thread["threadSource"] != "hiai.team"
-            && thread["cwd"]
-                .as_str()
-                .is_some_and(|dir| desktop_project::matches_root(root, Path::new(dir))),
-        "thread is not an eligible live target"
+            && thread["canAcceptDirectInput"] == true,
+        "not a steerable turn"
     );
+    trace("turn_read");
     let page = request(
         ws,
         3,
@@ -240,9 +326,11 @@ fn exchange<R: Read, W: Write>(
     // A synchronous hook may have delivered it during the handshake.
     ws.flush()?;
     ws.get_ref().gate.check()?;
-    ensure!(reserve(), "notice no longer available");
+    trace("turn_authorize");
+    let cue = reserve().context("notice no longer available")?;
     ws.get_mut().steering = true;
     // The server checks this same turn precondition atomically at delivery.
+    trace("turn_steer");
     let reply = request(
         ws,
         4,
@@ -295,9 +383,27 @@ impl Drop for Proxy {
     }
 }
 
+fn queue_receipt(result: &Value, thread: &str, client: &str, input: &Value) -> Outcome {
+    let item = &result["queuedSubmission"];
+    if result.get("threadId").is_none_or(|t| t == thread)
+        && item.get("threadId").is_none_or(|t| t == thread)
+        && result["error"].is_null()
+        && item["error"].is_null()
+        && item["id"].as_str().is_some_and(|id| {
+            uuid::Uuid::parse_str(id).is_ok_and(|u| !u.is_nil() && u.to_string() == id)
+        })
+        && item["clientUserMessageId"] == client
+        && &item["input"] == input
+    {
+        Outcome::Accepted
+    } else {
+        Outcome::Uncertain
+    }
+}
+
 enum Event {
     Spawned(Proxy),
-    Reserve(mpsc::Sender<bool>),
+    Reserve(mpsc::Sender<String>),
     Done(Outcome),
 }
 
@@ -306,6 +412,7 @@ fn connect(
     tx: &mpsc::Sender<Event>,
 ) -> Result<Client<std::process::ChildStdout, std::process::ChildStdin>> {
     gate.check()?;
+    trace("proxy_lookup");
     let mut cmd = transport::codex()?;
     transport::isolate_codex(&mut cmd);
     #[cfg(windows)]
@@ -314,6 +421,7 @@ fn connect(
         cmd.creation_flags(0x08000000);
     }
     gate.check()?;
+    trace("proxy_spawn");
     let mut proxy = Proxy(
         cmd.args(["app-server", "proxy"])
             .stdin(Stdio::piped())
@@ -332,57 +440,61 @@ fn connect(
         .map_err(|_| anyhow::anyhow!("cancelled"))?;
     // This URI only builds the Upgrade request. The transport is the official
     // local proxy's pipes; no TCP connection or externally supplied IPC path.
+    trace("proxy_upgrade");
     let (ws, _) = client_with_config("ws://localhost/rpc", pipe, Some(config()))
         .map_err(|_| anyhow::anyhow!("proxy upgrade failed"))?;
     Ok(ws)
 }
 
-fn reserve_on_caller(tx: &mpsc::Sender<Event>, deadline: Instant) -> bool {
+fn reserve_on_caller(tx: &mpsc::Sender<Event>, deadline: Instant) -> Option<String> {
     let (confirm, response) = mpsc::channel();
-    tx.send(Event::Reserve(confirm)).is_ok()
-        && response.recv_timeout(deadline.saturating_duration_since(Instant::now())) == Ok(true)
+    tx.send(Event::Reserve(confirm)).ok()?;
+    response
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
 }
 
-/// The caller supplies an authenticated hook's turn ID and a final, atomic
-/// reservation on its own thread. Never accept a body, remote URL or resume flag.
-pub fn steer(
+/// Render only after checking the desktop metadata, on the caller's DB
+/// thread. The proxy receives no body in its argv or environment.
+pub(crate) fn deliver(
     root: &Path,
     peer: Peer,
-    expected_turn: &str,
-    ids: &[String],
+    expected_turn: Option<&str>,
     timeout: Duration,
-    reserve: impl FnOnce() -> bool,
+    reserve: impl FnOnce() -> Option<String>,
 ) -> Outcome {
+    trace(if expected_turn.is_some() {
+        "turn_probe"
+    } else {
+        "queue_probe"
+    });
     if peer.host != Host::Codex
         || peer.id.is_nil()
         || timeout.is_zero()
-        || expected_turn.is_empty()
-        || expected_turn.len() > 128
-        || !expected_turn
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        || ids.is_empty()
-        || ids.len() > 50
+        || expected_turn.is_some_and(|turn| {
+            turn.is_empty()
+                || turn.len() > 128
+                || !turn
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        })
         || !desktop_project::matches_root(root, root)
     {
         return Outcome::Unavailable;
     }
-    let Ok(cue) = transport::hint(root, peer, ids) else {
-        return Outcome::Unavailable;
-    };
     let gate = Arc::new(Gate {
         deadline: Instant::now() + timeout.min(Duration::from_secs(20)),
         state: AtomicU8::new(READING),
     });
     let root = root.to_path_buf();
-    let turn = expected_turn.to_owned();
+    let turn = expected_turn.map(str::to_owned);
     let (tx, rx) = mpsc::channel();
     let worker = gate.clone();
     if std::thread::Builder::new()
         .spawn(move || {
             let deadline = worker.deadline;
             if let Ok(mut ws) = connect(worker, &tx)
-                && let Ok(outcome) = exchange(&mut ws, &root, peer, &turn, &cue, || {
+                && let Ok(outcome) = exchange(&mut ws, &root, peer, turn.as_deref(), || {
                     reserve_on_caller(&tx, deadline)
                 })
             {
@@ -393,10 +505,23 @@ pub fn steer(
     {
         return Outcome::Unavailable;
     }
-    supervise(&gate, rx, reserve)
+    let result = supervise(&gate, rx, reserve);
+    if Instant::now() >= gate.deadline {
+        trace("deadline")
+    }
+    trace(match result {
+        Outcome::Accepted => "accepted",
+        Outcome::Unavailable => "unavailable",
+        Outcome::Uncertain => "uncertain",
+    });
+    result
 }
 
-fn supervise(gate: &Gate, rx: mpsc::Receiver<Event>, reserve: impl FnOnce() -> bool) -> Outcome {
+fn supervise(
+    gate: &Gate,
+    rx: mpsc::Receiver<Event>,
+    reserve: impl FnOnce() -> Option<String>,
+) -> Outcome {
     // The supervising thread owns the proxy while the worker blocks on I/O.
     // Dropping it closes the pipe on timeout; the gate prevents late writes.
     let mut _proxy = None;
@@ -405,11 +530,13 @@ fn supervise(gate: &Gate, rx: mpsc::Receiver<Event>, reserve: impl FnOnce() -> b
         match rx.recv_timeout(gate.deadline.saturating_duration_since(Instant::now())) {
             Ok(Event::Spawned(child)) => _proxy = Some(child),
             Ok(Event::Reserve(confirm)) => {
-                if gate.check().is_err()
-                    || !authorize.take().is_some_and(|f| f())
-                    || gate.check().is_err()
-                    || confirm.send(true).is_err()
-                {
+                let cue = gate
+                    .check()
+                    .ok()
+                    .and_then(|_| authorize.take())
+                    .and_then(|f| f())
+                    .filter(|s| !s.is_empty() && s.len() <= 16384);
+                if gate.check().is_err() || !cue.is_some_and(|c| confirm.send(c).is_ok()) {
                     return gate.cancel();
                 }
             }
@@ -449,6 +576,14 @@ mod tests {
     // Exercise actual WebSocket framing (including masks) in memory, with
     // no child process, network, daemon, user data or model invocation.
     fn simulate(replies: Vec<Value>, reserve: impl FnOnce() -> bool) -> (Outcome, Vec<Value>) {
+        simulate_channel(replies, Some(TURN), reserve)
+    }
+
+    fn simulate_channel(
+        replies: Vec<Value>,
+        turn: Option<&str>,
+        reserve: impl FnOnce() -> bool,
+    ) -> (Outcome, Vec<Value>) {
         let mut server = WebSocket::from_raw_socket(Cursor::new(vec![]), Role::Server, None);
         for reply in replies {
             server.send(Message::text(reply.to_string())).unwrap();
@@ -463,14 +598,9 @@ mod tests {
         };
         let mut client = WebSocket::from_raw_socket(pipe, Role::Client, Some(config()));
         let peer = Peer::new(Host::Codex, THREAD).unwrap();
-        let outcome = exchange(
-            &mut client,
-            Path::new(ROOT),
-            peer,
-            TURN,
-            "mailbox notice",
-            reserve,
-        )
+        let outcome = exchange(&mut client, Path::new(ROOT), peer, turn, || {
+            reserve().then(|| "mailbox notice".to_owned())
+        })
         .unwrap_or_else(|_| gate.cancel());
         let mut decoder = WebSocket::from_raw_socket(
             Cursor::new(client.get_ref().output.clone()),
@@ -482,6 +612,60 @@ mod tests {
             sent.push(serde_json::from_str(text.as_str()).unwrap());
         }
         (outcome, sent)
+    }
+
+    #[test]
+    fn queue_only_after_verified_idle_target_and_never_replay_after_a_lost_receipt() {
+        let mut replies = good();
+        replies.truncate(2);
+        let t = &mut replies[1]["result"]["thread"];
+        t["status"] = json!({"type":"idle"});
+        t["threadSource"] = json!("user");
+        t["source"] = json!("vscode");
+        let (outcome, sent) = simulate_channel(replies.clone(), None, || true);
+        assert_eq!(outcome, Outcome::Uncertain);
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[3]["method"], "thread/queue/add");
+        let p = &sent[3]["params"];
+        assert_eq!(p["threadId"], THREAD);
+        let client = p["clientUserMessageId"].as_str().unwrap();
+        assert!(uuid::Uuid::parse_str(client).is_ok());
+        assert_eq!(p["input"][0]["text"], "mailbox notice");
+        let mut receipt =
+            json!({"queuedSubmission":{"id":TURN,"clientUserMessageId":client,"input":p["input"]}});
+        assert_eq!(
+            queue_receipt(&receipt, THREAD, client, &p["input"]),
+            Outcome::Accepted
+        );
+        assert_eq!(
+            queue_receipt(&receipt, THREAD, TURN, &p["input"]),
+            Outcome::Uncertain
+        );
+        assert_eq!(
+            queue_receipt(&receipt, THREAD, client, &json!([])),
+            Outcome::Uncertain
+        );
+        receipt["queuedSubmission"]["threadId"] = json!(TURN);
+        assert_eq!(
+            queue_receipt(&receipt, THREAD, client, &p["input"]),
+            Outcome::Uncertain
+        );
+        let (outcome, sent) = simulate_channel(replies.clone(), None, || false);
+        assert_eq!(outcome, Outcome::Unavailable);
+        assert_eq!(sent.len(), 3);
+        for (key, v) in [
+            ("archived", json!(true)),
+            ("parentThreadId", json!(TURN)),
+            ("id", json!(TURN)),
+            ("threadSource", json!("hiai.team")),
+            ("status", json!({"type":"active"})),
+        ] {
+            let mut bad = replies.clone();
+            bad[1]["result"]["thread"][key] = v;
+            let (outcome, sent) = simulate_channel(bad, None, || panic!("not eligible"));
+            assert_eq!(outcome, Outcome::Unavailable);
+            assert_eq!(sent.len(), 3);
+        }
     }
 
     #[test]
@@ -604,7 +788,7 @@ mod tests {
             let deadline = gate.deadline;
             let (tx, rx) = mpsc::channel();
             let join = std::thread::spawn(move || {
-                let allowed = reserve_on_caller(&tx, deadline);
+                let allowed = reserve_on_caller(&tx, deadline).is_some();
                 if allowed {
                     tx.send(Event::Done(Outcome::Accepted)).unwrap();
                 }
@@ -615,7 +799,7 @@ mod tests {
             let outcome = supervise(&gate, rx, || {
                 assert_eq!(std::thread::current().id(), caller);
                 calls.set(calls.get() + 1);
-                granted
+                granted.then(|| "mailbox notice".to_owned())
             });
             assert_eq!(join.join().unwrap(), granted);
             assert_eq!(calls.get(), 1);
