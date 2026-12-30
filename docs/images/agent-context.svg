@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" role="img" aria-labelledby="title desc">
+  <title id="title">HIAI 产品规划 · 持续负责与单次调用</title>
+  <desc id="desc">责编作为角色型 Agent 持续持有任务。它分两次把不同版本的稿件交给校对功能。每次调用从空上下文开始，单独提供资料，结果交回责编。两次调用彼此隔离。</desc>
+  <style>
+    svg{--paper:#f8fafc;--ink:#122038;--muted:#47596e;--role:#3054bd;--call:#087763;--tint:#eaf0ff;--wash:#e1f4ed;--rule:#b9c7d7}
+    @media(prefers-color-scheme:dark){svg{--paper:#101925;--ink:#f0f5fc;--muted:#b1c1d4;--role:#95b3ff;--call:#65d8b9;--tint:#1b2b49;--wash:#163532;--rule:#465870}}
+    text{font:18px "Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;fill:var(--ink)}
+    .label{font-size:16px;fill:var(--muted)}
+    .big{font-size:27px;font-weight:700}
+    .head{font-size:21px;font-weight:600}
+    .k{font:600 16px ui-monospace,Consolas,monospace;letter-spacing:1px}
+    .role{fill:var(--role)}
+    .call{fill:var(--call)}
+    path,line,polyline{stroke-linejoin:round;stroke-linecap:round;fill:none}
+    .track{stroke:var(--role);stroke-width:3}
+    .branch{stroke:var(--call);stroke-width:2.3}
+    .thin{stroke:var(--rule);stroke-width:1.2}
+  </style>
+  <defs>
+    <marker id="next" refX="7" refY="5" markerWidth="10" markerHeight="10" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M1 1L7 5 1 9" class="track"/>
+    </marker>
+    <marker id="return" refX="7" refY="5" markerWidth="10" markerHeight="10" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M1 1L7 5 1 9" class="branch"/>
+    </marker>
+    <g id="file">
+      <path d="M0 0H29L43 14V57H0Z" class="branch" style="fill:var(--paper)"/>
+      <path d="M29 0V14H43M9 26H33M9 35H30M9 44H21" class="branch"/>
+    </g>
+    <g id="session">
+      <circle r="14" fill="var(--paper)" class="track"/>
+      <circle r="6.5" fill="var(--role)"/>
+    </g>
+  </defs>
+  <rect width="960" height="600" rx="20" fill="var(--paper)"/>
+  <text x="40" y="52" class="big">一个负责人，两次独立校对</text>
+  <text x="918" y="49" text-anchor="end" class="label">HIAI　/　产品规划</text>
+  <line x1="40" y1="78" x2="920" y2="78" class="thin"/>
+  <text x="40" y="114" class="head role">角色型 Agent · 责编</text>
+  <text x="920" y="113" class="label" text-anchor="end">持续持有任务，保留决策和返工依据</text>
+  <rect x="41" y="140" width="878" height="76" rx="18" fill="var(--tint)"/>
+  <path d="M110 178H850" class="track" marker-end="url(#next)"/>
+  <use href="#session" x="110" y="178"/>
+  <use href="#session" x="480" y="178"/>
+  <use href="#session" x="850" y="178"/>
+  <g text-anchor="middle">
+    <rect x="153" y="157" width="143" height="42" rx="16" fill="var(--tint)"/>
+    <rect x="548" y="157" width="233" height="42" rx="16" fill="var(--tint)"/>
+    <text x="224" y="185" class="head">起草第三章</text>
+    <text x="664" y="185" class="head">采纳建议，修改稿件</text>
+    <text x="850" y="246" class="role">验收定稿</text>
+  </g>
+  <path d="M110 195V286" class="branch" marker-end="url(#return)"/>
+  <path d="M420 286V260Q420 246 434 246H452Q470 246 470 227V197" class="branch" marker-end="url(#return)"/>
+  <path d="M490 197V227Q490 246 506 246H523Q540 246 540 260V286" class="branch" marker-end="url(#return)"/>
+  <path d="M850 286V257M850 218V197" class="branch" marker-end="url(#return)"/>
+  <text x="126" y="260" class="label">输入</text>
+  <text x="405" y="270" text-anchor="end" class="label">返回证据</text>
+  <text x="556" y="270" class="label">再次输入</text>
+  <text x="834" y="279" text-anchor="end" class="label">返回证据</text>
+  <rect x="41" y="296" width="406" height="140" rx="18" fill="var(--wash)"/>
+  <rect x="513" y="296" width="406" height="140" rx="18" fill="var(--wash)"/>
+  <g transform="translate(70 336)">
+    <use href="#file"/>
+    <text x="72" y="5" class="head call">校对 01 · 新上下文</text>
+    <text x="72" y="38">初稿和术语表</text>
+    <text x="72" y="70" class="label">输出　两处术语冲突及位置</text>
+  </g>
+  <g transform="translate(542 336)">
+    <use href="#file"/>
+    <text x="72" y="5" class="head call">校对 02 · 新上下文</text>
+    <text x="72" y="38">修订稿和本次术语表</text>
+    <text x="72" y="70" class="label">输出　本次核对结果及依据</text>
+  </g>
+  <path d="M480 301V346M480 385V431" class="thin" stroke-dasharray="4 6"/>
+  <circle cx="480" cy="365" r="12" class="thin" fill="none"/>
+  <path d="M472 373L488 357" class="thin"/>
+  <text x="40" y="476" class="head call">功能型 Agent · 校对</text>
+  <text x="920" y="475" text-anchor="end" class="label">每次只看本次提供的资料，调用之间不继承历史</text>
+  <line x1="40" y1="505" x2="920" y2="505" class="thin"/>
+  <g transform="translate(40 540)">
+    <text class="k role">v0.9.3</text>
+    <text y="29">区分类型与追踪</text>
+    <text x="184" class="k role">v0.9.4</text>
+    <text x="184" y="29">限定预算和权限</text>
+    <text x="368" class="k call">v0.9.5</text>
+    <text x="368" y="29">验证每次隔离</text>
+    <text x="552" class="k call">v0.9.6</text>
+    <text x="552" y="29">接入外部能力</text>
+    <text x="736" class="k call">v1.0</text>
+    <text x="736" y="29">混合调度与验收</text>
+  </g>
+</svg>

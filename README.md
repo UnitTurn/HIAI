@@ -165,7 +165,7 @@ Codex 按独立响应 ID 计次，AGY 按已完成的模型步骤计次。费用
 
 ## 开发与许可
 
-[架构](docs/architecture.md) · [版本路线图](docs/roadmap.md) · [参与开发与测试](CONTRIBUTING.md) · [版本说明](CHANGELOG.md)
+[架构](docs/architecture.md) · [版本路线图](docs/roadmap.md) · [角色型与功能型 Agent 产品规划](docs/agent-modes.md) · [参与开发与测试](CONTRIBUTING.md) · [版本说明](CHANGELOG.md)
 
 HIAI 的项目内消息、钩子和先落库后通知的设计参考了 [HCOM](https://github.com/aannoo/hcom)。本项目独立实现，无需安装 HCOM。
 

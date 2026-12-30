@@ -70,6 +70,8 @@ Use `hiai coord events` to read changes. Save `next_after` after processing a pa
 
 ## Find collaborators and discuss a question
 
+The [product roadmap](docs/agent-modes.md) distinguishes a role that retains responsibility across turns from a proposed function-style agent that starts with fresh context on every invocation. Fresh-context execution is planned for a later release.
+
 Use capability cards to declare skills, availability and capacity. Preview eligible desktop members, then let the task owner assign work by skill or choose a specific role. HIAI checks current eligibility again at assignment. A card never grants new permissions.
 
 Open a temporary discussion for an issue, invite the relevant people and request replies only from the members who need to act. Ordinary posts are silent. Each participant has a separate read position. Archive decisions and unresolved items with the discussion. A linked task keeps its own owner and approval rules.
