@@ -8,6 +8,7 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/projects.css">
+  <link rel="stylesheet" href="/escalation.css">
   <link rel="stylesheet" href="/sessions.css">
   <link rel="stylesheet" href="/gravity.css">
   <link rel="stylesheet" href="/comms.css">
@@ -29,6 +30,7 @@
   <script defer src="/collab.js"></script>
   <script defer src="/coord.js"></script>
   <script defer src="/tasks.js"></script>
+  <script defer src="/escalation.js"></script>
   <script defer src="/projects.js"></script>
 </head>
 <body data-view="space">
@@ -39,7 +41,7 @@
           <ellipse rx="18" ry="6"/><ellipse rx="18" ry="6" transform="rotate(60)"/><ellipse rx="18" ry="6" transform="rotate(120)"/>
         </g><circle r="3.2" fill="currentColor"/><circle cx="14.5" cy="-10" r="2.3" fill="#fff"/>
       </svg>
-      <b>HIAI</b><span id="version">v0.9.4-pre.1</span>
+      <b>HIAI</b><span id="version">v0.9.4-pre.2</span>
     </div>
     <nav aria-label="工作区">
       <button data-tab="space" class="active" aria-pressed="true"><i data-icon="orbit"></i>引力场</button>
@@ -451,6 +453,15 @@
       <div id="projectError" role="alert" hidden></div>
       <div class="dialog-actions"><button type="button" class="action" id="cancelProject">取消</button><button class="action primary" id="submitProject" type="submit">创建项目</button></div>
     </form>
+  </dialog>
+  <dialog id="opsDesk" aria-labelledby="opsTitle">
+    <form method="dialog" class="dialog-head">
+      <div><b id="opsTitle">巡检与升级</b><small id="opsHour"></small></div>
+      <button class="icon" aria-label="关闭巡检详情" autofocus><i data-icon="close"></i></button>
+    </form>
+    <div id="opsTotals" role="status" aria-atomic="true"></div>
+    <div id="opsList" tabindex="0" role="region" aria-label="巡检事件"></div>
+    <p class="ops-guide">只有到期的小时巡检计入连续轮次。持续两轮会向原绑定的 @lead 升级一次，新增投递异常、关键阻塞或异常加重可提前升级。关闭事件不会改变消息签收状态。</p>
   </dialog>
   <dialog id="diagnostics">
     <form method="dialog" class="dialog-head"><b>会话与接入诊断</b><button class="icon" aria-label="关闭"><i data-icon="close"></i></button></form>

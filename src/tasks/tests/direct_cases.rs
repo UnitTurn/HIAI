@@ -28,6 +28,122 @@ fn codex_submit(db: &mut Store, to: Peer) -> Result<String> {
 }
 
 #[test]
+fn completed_hook_signals_reduce_only_actionable_backlog_18_to_11() -> Result<()> {
+    fixture(
+        "completed_hook_signals_reduce_only_actionable_backlog_18_to_11",
+        |mut lab| {
+            let (from, to) = (lab.a, lab.b);
+            let mut tasks = Vec::new();
+            for _ in 0..7 {
+                let lease = arm(&mut lab.db, to)?;
+                let t = task(&task_io::execute(&lab.db.root, Some(from), new("@dev"))?);
+                let ids = take(&mut lab.db, to, &lease)?;
+                assert_eq!(
+                    array(&direct::render(&lab.db, to, &ids)?)?[0]["mode"],
+                    "prefetch"
+                );
+                tasks.push(t);
+            }
+            for index in 0..11 {
+                lab.db
+                    .record(mail(from, to, "keep", &format!("ordinary-{index}")))?;
+            }
+            let (offline, _) = lab.db.record(mail(from, to, "offline", "offline"))?;
+            let at = now();
+            lab.db.conn.execute(
+          "UPDATE messages SET created=?1,notice_at=?1,route=CASE WHEN id=?2 THEN 'stored_offline' ELSE 'hook_signal' END",
+          params![at-7_200_000,offline.id])?;
+            let pin = crate::native_roles::pins(&lab.db.conn)?
+                .into_iter()
+                .find(|p| p.peer == to)
+                .unwrap();
+            let cfg = json!({"version":1,"from_ms":at-10_800_000,"target":{"project":lab.grant,
+            "role":pin.role,"address":to.to_string(),"binding":pin.token},"blocked":false});
+            Profile::discover()?.save_health(&serde_json::to_vec(&cfg)?, false)?;
+            let check = |n| -> Result<()> {
+                let view = crate::health::command(Some(crate::health::Command::Check), None)?;
+                let report = &view["report"];
+                let count = |code: &str| {
+                    report["issues"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|v| v["code"] == code)
+                        .map(|v| v["count"].as_u64().unwrap())
+                        .sum::<u64>()
+                };
+                assert_eq!(count("backlog"), n);
+                assert_eq!(report["completed_task_notices"], 18 - n);
+                assert_eq!(count("delivery"), 1);
+                assert_eq!(report["unread"], 19);
+                assert_eq!(report["diagnostics"][0]["backlog"]["total"], n);
+                assert_eq!(
+                    report["diagnostics"][0]["delivery"]["routes"]["stored_offline"],
+                    1
+                );
+                assert_eq!(lab.db.conn.query_row("SELECT count(*) FROM messages WHERE read_at IS NULL AND route='hook_signal'",[],|r|r.get::<_,i64>(0))?,18);
+                Ok(())
+            };
+            check(18)?;
+            for t in tasks {
+                let start = task(&lab.call(Some(to), change(&t, "start", json!({})))?);
+                let review =
+                    task(&lab.call(Some(to), change(&start, "submit", json!({"result":"ok"})))?);
+                lab.call(Some(from), change(&review, "approve", json!({})))?;
+            }
+            check(11)?;
+            assert_eq!(lab.count("messages")?, 19);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn critical_blockers_require_current_work_and_an_unanswered_request() -> Result<()> {
+    fixture(
+        "critical_blockers_require_current_work_and_an_unanswered_request",
+        |lab| {
+            let queued = task(&lab.call(Some(lab.a), new("@dev"))?);
+            let t = task(&lab.call(Some(lab.b), change(&queued, "start", json!({})))?);
+            let request = |kind: &str| {
+                coord::run(
+                    &lab.db.root,
+                    Some(lab.b),
+                    json!({"op":"report","task_id":t["id"],
+            "version":t["version"],"key":kind,"kind":kind,"summary":"never-export-this"}),
+                )
+            };
+            let check = || coord::open_blockers(&lab.db, &lab.grant, now());
+            let decision = request("decision")?;
+            assert!(check()?.is_empty());
+            coord::run(
+                &lab.db.root,
+                Some(lab.a),
+                change(&decision["report"], "answer", json!({"answer":"ok"})),
+            )?;
+            let blocked = request("blocker")?;
+            assert_eq!(check()?, [blocked["report"]["seq"].as_i64().unwrap()]);
+            let report = crate::health::command(Some(crate::health::Command::Check), None)?;
+            assert!(!report.to_string().contains("never-export-this"));
+            assert!(
+                report["report"]["issues"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["code"] == "blocker")
+            );
+            coord::run(
+                &lab.db.root,
+                Some(lab.a),
+                change(&blocked["report"], "answer", json!({"answer":"resolved"})),
+            )?;
+            assert!(check()?.is_empty());
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn completed_notice_is_not_actionable_but_is_still_unread() -> Result<()> {
     fixture(
         "completed_notice_is_not_actionable_but_is_still_unread",

@@ -1,5 +1,5 @@
 'use strict';
-// node tests/ui/gravity.cjs [--shots] [--case=delivery|coord|collab|tasks|workload|usage|daemon|focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|kinds|stats|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
+// node tests/ui/gravity.cjs [--shots] [--case=escalation|delivery|coord|collab|tasks|workload|usage|daemon|focus|denseFocus|keyboard|touch|labels|touchLabels|proximity|signals|wake|kinds|stats|navigation|mobile|mobilePair|reduced|initial|empty|switch|fallback|layout|density] [--short|--wide-mobile]
 // Real HTML, CSS, JS and SSE. Only the API is a deterministic in-memory fixture.
 // No HIAI process, user profile, persistent browser, credentials or model required.
 const assert = require('node:assert/strict');
@@ -193,6 +193,13 @@ function fixture(scenario) {
       return json({id})
     }
     if(!s || s.snap.team.state==='unavailable')return json({error:'测试项目不可访问'},400);
+    if(route==='/api/escalation'){
+      assert.equal(req.method,'GET');
+      assert.ok(project);
+      const output={project_id:s.returnProject||project,escalation:s.escalation??null};
+      if(deferred?.id===project&&deferred.route===route){const wait=deferred.waiting;deferred=null;await wait}
+      return json(output)
+    }
     if(route==='/api/tasks'||route==='/api/discuss'||route==='/api/capabilities'||route==='/api/coord'){
       const api=route==='/api/coord'?s.coord:route==='/api/tasks'?s.desk:s.collab;assert.ok(api);
       const output=api.handle(req.method,url,payload,s.collab);
@@ -261,6 +268,8 @@ function fixture(scenario) {
     faults.push(err.message.split('\n')[0]);if(!res.headersSent)res.writeHead(500);res.end('{}')
   }));
   return {append,states,requests,actions,faults,notify,hold,nativePhase,
+    health(){for(const stream of streams)stream.write('data: health\n\n')},
+    disconnect(){for(const stream of streams)stream.end()},
     daemon(value,publish=true){catalog.daemon=value;if(publish)notify()},
     replyDaemon(op,value){daemonReplies.push({op,value})},
     addTeam(n){insert('qa-add-'+n,['','甲','乙','丙','数据分析','供应链协调','产品研究','交付保障','独立编辑'][n],'ready',fixtureMembers)},
@@ -1175,6 +1184,7 @@ async function checkWorkload(page,f){
 }
 
 const cases={
+  async escalation(page,f){await require('./escalation-scenario.cjs')(page,f,{a,b,nav,byId,click,visible,hidden,frames,openSpace,shots,shotDir})},
   async delivery(page,f){await require('./delivery-scenario.cjs')(page,f,{a,b,nav,click,visible,frames,trafficAfter,openSpace,enterTeam,status,shots,shotDir})},
   async coord(page,f){await require('./coord-scenario.cjs')(page,f,{a,b,c,nav,byId,click,visible,hidden,frames,openSpace,shots,shotDir})},
   async collab(page,f){await require('./collab-scenario.cjs')(page,f,{a,b,c,nav,byId,click,visible,hidden,frames,openSpace,shots,shotDir})},
@@ -1441,7 +1451,7 @@ async function run(browser,key){
     'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe','/usr/bin/chromium','/usr/bin/google-chrome'].filter(Boolean).find(x=>fs.existsSync(x));
   assert.ok(exe,'Provide an existing Chromium binary via HIAI_QA_CHROME');
   const parent=fs.realpathSync(os.tmpdir());
-  if(selected.includes('coord')||selected.includes('delivery')){
+  if(selected.includes('coord')||selected.includes('delivery')||selected.includes('escalation')){
     let dir=path.resolve(os.tmpdir());
     for(;;){
       assert.ok(!fs.lstatSync(dir).isSymbolicLink(),'unexpected link in the test root');

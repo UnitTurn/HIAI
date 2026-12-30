@@ -2,15 +2,16 @@ use super::*;
 use crate::identity::{Host, Peer};
 use std::{fs, process::Command};
 
-const NEW: Version = Version::Preview([0, 9, 4, 1]);
-const OLD: Version = Version::Final([0, 9, 3]);
+const NEW: Version = Version::Preview([0, 9, 4, 2]);
+const OLD: Version = Version::Preview([0, 9, 4, 1]);
 
 #[test]
 fn preview_is_an_independent_upgrade_and_reads_legacy_watermarks() -> Result<()> {
-    assert_eq!(version("0.9.3")?, OLD);
-    assert_eq!(version("0.9.4-pre.1")?, NEW);
+    assert!(version("0.9.3")? < OLD);
+    assert_eq!(version("0.9.4-pre.1")?, OLD);
+    assert_eq!(version("0.9.4-pre.2")?, NEW);
     let final_release = version("0.9.4")?;
-    assert!(OLD < NEW && NEW < version("0.9.4-pre.2")?);
+    assert!(OLD < NEW && NEW < version("0.9.4-pre.3")?);
     assert!(version("0.9.4-pre.2")? < version("0.9.4-pre.10")?);
     assert!(version("0.9.4-pre.4294967295")? < final_release);
     for bad in [
@@ -29,12 +30,14 @@ fn preview_is_an_independent_upgrade_and_reads_legacy_watermarks() -> Result<()>
         dir.0.join(JOURNAL),
         br#"{"highest":[0,9,3],"started_ms":1,"upgrade":false,"batch":null}"#,
     )?;
+    assert_eq!(load(&dir)?.unwrap().highest, version("0.9.3")?);
+    stage(&dir, OLD, Some(version("0.9.3")?))?;
     assert_eq!(load(&dir)?.unwrap().highest, OLD);
     stage(&dir, NEW, Some(OLD))?;
     let staged = load(&dir)?.unwrap();
     assert!(staged.upgrade);
-    assert_eq!(serde_json::to_value(staged.highest)?, json!([0, 9, 4, 1]));
-    assert_eq!(status(&dir).unwrap()["version"], "0.9.4-pre.1");
+    assert_eq!(serde_json::to_value(staged.highest)?, json!([0, 9, 4, 2]));
+    assert_eq!(status(&dir).unwrap()["version"], "0.9.4-pre.2");
     stage(&dir, OLD, Some(NEW))?;
     assert_eq!(load(&dir)?.unwrap().highest, NEW);
     stage(&dir, final_release, Some(NEW))?;
@@ -63,6 +66,7 @@ fn current_release_has_matching_copy_and_parseable_entries_without_fallback() ->
     );
     assert_ne!(body(OLD), Some(note));
     for command in [
+        "hiai health status",
         "hiai status <ID>",
         "hiai read <ID>",
         "hiai ack <ID>",
@@ -236,10 +240,88 @@ fn global_upgrade_silent_once_across_projects_crash_and_downgrade() -> Result<()
     assert_eq!(count(&a)?, 0);
     let lib = Library::new(None)?;
     let mut journal = load(&dir)?.unwrap();
+    let cutoff = journal.started_ms;
+    let grant_b = Uuid::parse_str(&profile.registered_id(&b.root).unwrap())?;
+    let key_b = root_key(&b.root)?;
+    // A small overlap at startup should be absorbed in this handoff.
+    b.conn
+        .execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;")?;
+    let mut short = Batch {
+        unread: vec![UnreadGrant {
+            grant: grant_b,
+            root: key_b,
+        }],
+        ..Default::default()
+    };
+    std::thread::scope(|scope| -> Result<()> {
+        let conn = &mut b.conn;
+        let release = scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(45));
+            conn.execute_batch("ROLLBACK;")
+        });
+        capture_remaining(&profile, &lib, cutoff, &mut short);
+        release.join().unwrap()?;
+        Ok(())
+    })?;
+    assert_eq!(
+        (short.pending.len(), short.unread.len(), short.skipped),
+        (1, 0, 0)
+    );
+    assert_eq!(count(&b)?, 0);
+    // Recreate a startup reader arriving during an exclusive SQLite lock.
+    // Show that the former zero-wait probe reports BUSY for this valid seat.
+    b.conn
+        .execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;")?;
+    {
+        let locked = Store::inspect(&b.root)?;
+        locked.conn.busy_timeout(Duration::ZERO)?;
+        let error = seat(&locked, journal.started_ms).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code()),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+    }
     journal.batch = Some(capture(&profile, &lib, journal.started_ms)?);
+    b.conn.execute_batch("ROLLBACK; PRAGMA journal_mode=WAL;")?;
     save(&dir, &journal)?;
     let batch = journal.batch.as_ref().unwrap();
-    assert_eq!((batch.pending.len(), batch.skipped), (4, 2));
+    assert_eq!(
+        batch.skipped, 2,
+        "lock contention must not permanently skip a valid lead"
+    );
+    assert_eq!(batch.unread.len(), 1);
+    assert_eq!(batch.unread[0].grant, grant_b);
+    assert_eq!(status(&dir).unwrap()["pending"], 4);
+    // A deferred read cannot accept a later binding or changed root.
+    let mut late = Batch {
+        unread: vec![
+            UnreadGrant {
+                grant: grant_b,
+                root: key_b,
+            },
+            UnreadGrant {
+                grant: grant_b,
+                root: root_key(&a.root)?,
+            },
+        ],
+        ..Default::default()
+    };
+    b.conn
+        .execute("UPDATE hiai_team_runtime SET published_ms=?", [cutoff])?;
+    capture_remaining(&profile, &lib, cutoff, &mut late);
+    b.conn
+        .execute("UPDATE hiai_team_runtime SET published_ms=1", [])?;
+    b.conn
+        .execute("UPDATE hiai_native_roles SET bound_ms=?", [cutoff])?;
+    assert!(seat(&b, cutoff)?.is_none());
+    b.conn
+        .execute("UPDATE hiai_native_roles SET bound_ms=1", [])?;
+    assert_eq!(
+        (late.pending.len(), late.unread.len(), late.skipped),
+        (0, 0, 2)
+    );
     let grant = profile.registered_id(&a.root).unwrap();
     let target = batch
         .pending
@@ -249,7 +331,7 @@ fn global_upgrade_silent_once_across_projects_crash_and_downgrade() -> Result<()
     // Two concurrent attempts at the same delivery. Simulate interruption
     // immediately after the local commit, before saving aggregate counters.
     let succeeded = std::thread::scope(|s| {
-        let run = || deliver(&lib, target, NEW, journal.started_ms).unwrap_or(false);
+        let run = || deliver(&profile, &lib, target, NEW, journal.started_ms).unwrap_or(false);
         let first = s.spawn(run);
         let second = s.spawn(run);
         first.join().unwrap() | second.join().unwrap()
@@ -266,11 +348,29 @@ fn global_upgrade_silent_once_across_projects_crash_and_downgrade() -> Result<()
     process(&dir, &profile, NEW)?;
     assert_eq!(status(&dir).unwrap()["pending"], 1);
     drop(held);
+    let held_snapshot = load(&dir)?.unwrap();
+    assert_eq!(held_snapshot.started_ms, cutoff);
+    let pinned = &held_snapshot.batch.as_ref().unwrap().pending[0];
+    assert_eq!(pinned.grant, grant_b);
+    assert_eq!(pinned.seat, short.pending[0].seat);
+    // The registration still exists. A transient resolution error cannot
+    // consume the original recipient snapshot or count it as a revocation.
+    let marker = b.root.join(".hiai/global-id");
+    let saved = fs::read(&marker)?;
+    fs::write(&marker, b"")?;
+    process(&dir, &profile, NEW)?;
+    assert_eq!(status(&dir).unwrap()["pending"], 1);
+    assert_eq!(count(&b)?, 0);
+    assert_eq!(
+        load(&dir)?.unwrap().batch.unwrap().pending[0].seat,
+        pinned.seat
+    );
+    fs::write(&marker, saved)?;
     stage(&dir, NEW, Some(NEW))?;
     process(&dir, &profile, NEW)?;
     assert_eq!(
         status(&dir).unwrap(),
-        json!({"version":"0.9.4-pre.1","written":2,"skipped":4,"pending":0,"state":"complete"})
+        json!({"version":"0.9.4-pre.2","written":2,"skipped":4,"pending":0,"state":"complete"})
     );
     let (late, _) = project(&home, "late", "lead", Host::Codex)?;
     stage(&dir, OLD, Some(NEW))?;

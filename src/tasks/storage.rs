@@ -37,7 +37,35 @@ pub(super) fn load(db: &Connection, grant: &str, id: Option<&str>) -> Result<Vec
     } else {
         "SELECT id,root_id,data FROM hiai_tasks WHERE grant_id=?1 AND ?2 IS NULL ORDER BY rowid"
     })?;
-    let mut rows = stmt.query(params![grant, id])?;
+    decode_tasks(stmt.query(params![grant, id])?)
+}
+
+/// Only the task and its ancestors can affect the current reviewer or
+/// handoff. Keep all work descriptions, results and offers' text in SQLite.
+pub(super) fn blocker_chain(db: &Connection, grant: &str, id: &str) -> Result<Vec<Task>> {
+    let mut stmt = db.prepare(
+        "WITH RECURSIVE chain(id,root_id,data,n) AS (
+            SELECT id,root_id,data,1 FROM hiai_tasks WHERE grant_id=?1 AND id=?2
+            UNION ALL
+            SELECT p.id,p.root_id,p.data,c.n+1 FROM chain c JOIN hiai_tasks p
+              ON p.grant_id=?1 AND p.id=json_extract(c.data,'$.parent')
+             AND p.root_id=c.root_id WHERE c.n<8
+         )
+         SELECT id,root_id,json_object(
+            'id',json_extract(data,'$.id'),'root',json_extract(data,'$.root'),
+            'parent',json_extract(data,'$.parent'),'depth',json_extract(data,'$.depth'),
+            'state',json_extract(data,'$.state'),'version',json_extract(data,'$.version'),
+            'owner',json_extract(data,'$.owner'),'creator',json_extract(data,'$.creator'),
+            'sponsor',json_extract(data,'$.sponsor'),
+            'offer',json_replace(json_extract(data,'$.offer'),'$.reason','','$.context',''),
+            'former',json_array(),'attention',json_array(),'deps',json_array(),
+            'created',0,'updated',0,'title','','context','','criteria','')
+         FROM chain ORDER BY n DESC",
+    )?;
+    decode_tasks(stmt.query(params![grant, id])?)
+}
+
+fn decode_tasks(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Task>> {
     let mut items = Vec::new();
     while let Some(row) = rows.next()? {
         let t: Task = serde_json::from_str(row.get_ref(2)?.as_str()?)

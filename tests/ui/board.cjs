@@ -229,6 +229,8 @@ async function viewer(browser, board, data, options = {}) {
       document.execCommand = (cmd, ...args) => /^copy$/i.test(cmd) ? false : exec(cmd, ...args);
     });
     await manager.goto(admin.url, {waitUntil:'domcontentloaded'});
+    assert.equal(await manager.evaluate(() => typeof OpsDesk), 'object');
+    assert.equal(await manager.locator('#opsDesk').count(), 1);
     // Use the embedded production script, independent of the fixture server.
     const codes = Object.keys(deliveryStates).filter(code => deliveryStates[code].notification);
     const labels = await manager.evaluate(keys => keys.map(key => Delivery.get(key).label), codes);
@@ -272,6 +274,8 @@ async function exercise(browser, admin, board, data) {
   // credential to the board, even from the test harness.
   assert.equal((await api(admin, '/api/projects', undefined, board.key)).status, 403);
   const linked = await viewer(browser, board, data, {admin});
+  assert.equal(await linked.page.evaluate(() => typeof OpsDesk), 'undefined');
+  assert.equal(await linked.page.locator('#opsDesk,script[src="/escalation.js"],link[href="/escalation.css"]').count(), 0);
   assert.equal(await linked.page.evaluate(() => typeof Delivery), 'undefined');
   assert.equal(await linked.page.locator('script[src="/delivery.js"]').count(), 0);
   const denied = await linked.page.evaluate(async key => {
@@ -334,6 +338,8 @@ async function main() {
     await exercise(browser, admin, board, data);
     const independent = await service(env, ['board'], children);
     const standalone = await viewer(browser, independent, data);
+    assert.equal(await standalone.page.evaluate(() => typeof OpsDesk), 'undefined');
+    assert.equal(await standalone.page.locator('#opsDesk').count(), 0);
     await pulse(standalone.page, data.send);
     await standalone.check();
     assert.deepEqual(standalone.stats.routes, ['r0>r1']);

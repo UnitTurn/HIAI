@@ -24,6 +24,7 @@ pub(super) struct Live {
 pub(super) struct Counts {
     pub count: u64,
     pub latest_seq: Option<i64>,
+    pub rows: Vec<(i64, u8)>,
     waiting: u64,
     due_ms: Option<i64>,
 }
@@ -50,7 +51,8 @@ pub(super) fn counts(
     conn: &Connection,
     from: i64,
     at: i64,
-    reported: Option<i64>,
+    legacy_high_water: Option<i64>,
+    confirmed: &[i64],
 ) -> Result<Counts> {
     let queue: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema
@@ -69,7 +71,9 @@ pub(super) fn counts(
     // Keep already reported rows eligible if a burst partially recovers.
     let sql = format!(
         "WITH failures AS (
-           SELECT m.seq,m.created,m.route IN ('retry_pending','pushing') AS retry
+           SELECT m.seq,m.created,m.route IN ('retry_pending','pushing') AS retry,
+             CASE WHEN m.route IN ('push_failed','team_failed') THEN 1
+                  WHEN m.route='delivery_unknown' THEN 2 ELSE 0 END severity
            FROM messages m
            WHERE m.read_at IS NULL AND m.created BETWEEN ?1 AND ?2
              AND (m.route IN (SELECT value FROM json_each(?8))
@@ -81,17 +85,18 @@ pub(super) fn counts(
            WHERE NOT retry AND created>?2-?3
            ORDER BY created LIMIT 1 OFFSET ?6
          ), timed AS (
-           SELECT seq,CASE
+           SELECT seq,severity,CASE
              WHEN retry THEN created+?4
-             WHEN seq<=?7 THEN ?2
+             WHEN seq<=?7 OR seq IN (SELECT value FROM json_each(?10)) THEN ?2
              ELSE min(created+?3,max(created+?5,coalesce((SELECT ready FROM burst),created+?3)))
            END AS ready FROM failures
          )
          SELECT count(*) FILTER(WHERE ready<=?2),max(seq) FILTER(WHERE ready<=?2),
-                count(*) FILTER(WHERE ready>?2),min(ready) FILTER(WHERE ready>?2)
+                count(*) FILTER(WHERE ready>?2),min(ready) FILTER(WHERE ready>?2),
+                json_group_array(json_array(seq,severity) ORDER BY seq) FILTER(WHERE ready<=?2)
          FROM timed"
     );
-    Ok(conn.query_row(
+    let (mut counts, raw) = conn.query_row(
         &sql,
         params![
             from,
@@ -100,17 +105,24 @@ pub(super) fn counts(
             RETRY_MS,
             BURST_MS,
             BURST - 1,
-            reported,
+            legacy_high_water,
             health_list("incident"),
-            health_list("retry")
+            health_list("retry"),
+            serde_json::to_string(confirmed)?
         ],
         |r| {
-            Ok(Counts {
-                count: r.get::<_, i64>(0)? as u64,
-                latest_seq: r.get(1)?,
-                waiting: r.get::<_, i64>(2)? as u64,
-                due_ms: r.get(3)?,
-            })
+            Ok((
+                Counts {
+                    count: r.get::<_, i64>(0)? as u64,
+                    latest_seq: r.get(1)?,
+                    waiting: r.get::<_, i64>(2)? as u64,
+                    due_ms: r.get(3)?,
+                    rows: vec![],
+                },
+                r.get::<_, String>(4)?,
+            ))
         },
-    )?)
+    )?;
+    counts.rows = serde_json::from_str(&raw)?;
+    Ok(counts)
 }

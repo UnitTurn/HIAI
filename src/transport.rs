@@ -82,6 +82,21 @@ pub(crate) fn submit(db: &Store, ids: &[String], to: Peer, origin: Origin) -> Na
     }
 }
 
+// A preflight can outlive the incident, a project grant, or the monitor
+// itself. Recheck only escalation tickets at the last local boundary.
+pub(crate) fn escalations_current(db: &Store, to: Peer, ids: &[String]) -> Result<bool> {
+    let mut st = db.conn.prepare(
+        "SELECT id FROM messages WHERE id IN (SELECT value FROM json_each(?))
+         AND sender GLOB 'operator:*' AND request_key GLOB 'hiai-health-lead-*'",
+    )?;
+    for item in st.query_map([serde_json::to_string(ids)?], |r| r.get::<_, String>(0))? {
+        if !crate::health::retry_allowed(db, to, &item?)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 // This is the only external-command path. Its command builder can use the
 // generated ID reference but never receives any rendered peer text.
 fn send_reference(
@@ -104,6 +119,9 @@ fn send_reference(
         Err(e) => return NativeOutcome::NotSent(format!("{e:#}")),
     };
     child::submit_with_guard(to, cmd, receipt, || {
+        if !origin.is_notice() {
+            ensure!(escalations_current(db, to, ids)?, "升级通知已失效");
+        }
         let guard = origin
             .is_notice()
             .then(|| crate::task_io::admit_batch(db, ids, to))

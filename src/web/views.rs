@@ -2,7 +2,7 @@
 //! Only the local team snapshot accepts the launcher's default project.
 use super::{
     Panel,
-    operator::{in_project, response},
+    operator::{in_project, keep, response},
 };
 use crate::{store::Store, team, team_registry as roster};
 use anyhow::{Context, Result};
@@ -152,6 +152,59 @@ pub(super) async fn stats(State(p): State<Panel>, headers: HeaderMap) -> Respons
         crate::stats::report(&Store::inspect(root)?, None)
     })
     .await
+}
+
+/// Only the pinned operations project can see the core's reduced view. Never
+/// fall back to the global status or include enrollment / filesystem errors.
+pub(super) async fn escalation(State(p): State<Panel>, headers: HeaderMap) -> Response {
+    read(p, headers, |root| {
+        let value = crate::health::escalation_view(root)
+            .ok()
+            .flatten()
+            .map(project_escalation);
+        Ok(json!({"escalation":value}))
+    })
+    .await
+}
+
+fn project_escalation(mut data: Value) -> Value {
+    keep(
+        &mut data,
+        &[
+            "active",
+            "closed",
+            "escalated",
+            "blocked",
+            "max_rounds",
+            "last_hour_ms",
+            "omitted",
+            "incidents",
+        ],
+    );
+    let Some(rows) = data.get_mut("incidents").and_then(Value::as_array_mut) else {
+        return Value::Null;
+    };
+    rows.retain_mut(|row| {
+        keep(
+            row,
+            &[
+                "id",
+                "code",
+                "count",
+                "rounds",
+                "state",
+                "reason",
+                "route",
+                "delivery_state",
+                "target_pinned",
+                "first_ms",
+                "last_ms",
+                "closed_ms",
+            ],
+        );
+        row.is_object()
+    });
+    data
 }
 
 pub(super) async fn usage(State(p): State<Panel>, headers: HeaderMap) -> Response {

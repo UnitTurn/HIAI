@@ -142,7 +142,7 @@ async function loadLibrary(){
     if(shownTab==='library')renderLibrary();
     if(initial&&enabled(rowFor(initial)))await openProject(initial);
     await Gravity.refresh(next);
-  }catch(e){if(n===listing)message(e.message)}
+  }catch(e){if(n===listing){OpsDesk.clear();message(e.message)}}
 }
 function saveInput(){
   if(!activeProject||!data||!selected)return;
@@ -230,7 +230,8 @@ function renderLibrary(){
 function clearFilters(){scope='all';$('searchProject').value='';renderLibrary()}
 function renderInspector(p){
   const pane=$('inspector');
-  if(!p){pane.innerHTML='<div class="project-blank">'+icon('network')+'<b>项目详情</b><p>选择项目后在这里管理团队。</p></div>';return}
+  if(!p){OpsDesk.clear();pane.innerHTML='<div class="project-blank">'+icon('network')+'<b>项目详情</b><p>选择项目后在这里管理团队。</p></div>';return}
+  const focusOps=document.activeElement?.id==='opsOpen';
   const off=!streamReady||!enabled(p);
   const button=(cmd,label,symbol,style,disabled=false)=>'<button class="'+style+'" data-cmd="'+cmd+'" '+(disabled?'disabled':'')+'>'+icon(symbol)+label+'</button>';
   const body=enabled(p)?
@@ -253,9 +254,11 @@ function renderInspector(p){
   pane.innerHTML='<div class="inspector-top"><div class="selected-label"><span>项目详情</span><span class="scope-mark">'+(p.registered?(enabled(p)?'已登记':'登记失效'):'本地项目')+'</span></div>'+
     '<div class="selected-title">'+folderIcon(p)+'<h2>'+esc(p.name)+'</h2></div>'+
     '<div class="selected-path"><span>'+esc(p.path)+'</span><button data-cmd="copy" class="icon" aria-label="复制项目路径" title="复制项目路径">'+icon('copy')+'</button></div></div>'+
+    '<button type="button" id="opsOpen" aria-haspopup="dialog" aria-controls="opsDesk" hidden></button>'+
     body+'<div class="project-links">'+(enabled(p)?button('folder','打开目录','external','link',off)+button('details','会话与诊断','pulse','link',off):'')+
     (p.registered?button('detach','取消登记','disconnect','link detach',!streamReady||p.busy):button('attach','登记此项目','folderAdd','link',off))+'</div>';
-  pane.dataset.id=p.id
+  pane.dataset.id=p.id;
+  OpsDesk.select(off||!p.registered?null:p,focusOps)
 }
 async function copyText(text){
   try{await navigator.clipboard.writeText(text);toast('已复制')}

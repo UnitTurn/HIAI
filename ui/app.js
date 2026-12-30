@@ -183,7 +183,10 @@ async function events(){
       const parts=buffer.split('\n\n');
       buffer=parts.pop();
       if(parts.some(e=>/^data:\s*(ready|update)\s*$/m.test(e)))await refreshView();
-      else if(parts.some(e=>/^data:\s*usage\s*$/m.test(e)))CommsStats.usageChanged()
+      else {
+        if(parts.some(e=>/^data:\s*usage\s*$/m.test(e)))CommsStats.usageChanged();
+        if(parts.some(e=>/^data:\s*health\s*$/m.test(e)))OpsDesk.refresh()
+      }
     }
   } catch(e) { if(!stopped)message('连接已断开。请刷新页面或重新打开本地控制台。') }
   finally{connection(false);if(data)controls()}
@@ -237,6 +240,7 @@ function setTab(name){
   displayTab(name);
 }
 function displayTab(name){
+  if(shownTab==='library'&&name!=='library')OpsDesk.clear();
   shownTab=name;
   document.body.dataset.view=name;
   $('spaceView').hidden=name!=='space';$('library').hidden=name!=='library';$('teamHeading').hidden=!['team','log'].includes(name);

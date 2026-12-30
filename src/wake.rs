@@ -187,7 +187,9 @@ fn permit(db: &Store, peer: Peer, id: &str, phase: &str) -> Result<bool> {
     let tx = db.conn.unchecked_transaction()?;
     // A delayed task wake still needs the same actionable version and
     // recipient. This never makes an otherwise ineligible thread eligible.
-    let valid = matches(db, peer, id, phase)? && crate::task_io::current_message(db, id, peer)?;
+    let valid = matches(db, peer, id, phase)?
+        && crate::task_io::current_message(db, id, peer)?
+        && transport::escalations_current(db, peer, &[id.to_owned()])?;
     tx.commit()?;
     Ok(valid)
 }

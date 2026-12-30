@@ -105,7 +105,11 @@ impl Origin {
             .unwrap_or_else(|e| panic!("fixture {method} {path}: {e}"));
         let (head, raw) = wire.split_once("\r\n\r\n").unwrap();
         let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-        if status == 200 && (path.starts_with("/api/tasks") || path.starts_with("/api/coord")) {
+        if status == 200
+            && (path.starts_with("/api/tasks")
+                || path.starts_with("/api/coord")
+                || path == "/api/escalation")
+        {
             assert!(
                 head.to_ascii_lowercase()
                     .contains("cache-control: no-store")
@@ -258,6 +262,150 @@ impl Lab {
 }
 const TASKS: &str = "/api/tasks";
 const COORD: &str = "/api/coord";
+
+#[test]
+fn escalation_only_projects_the_current_operations_grant() {
+    let lab = Lab::start();
+    let ui = &lab.ui;
+    let path = "/api/escalation";
+    let board = Origin::from(
+        ui.ok("/api/board-link", "", Value::Null)["url"]
+            .as_str()
+            .unwrap(),
+    );
+    let (ops, _, dev) = lab.team_pair("operations");
+    let other = lab.team("private-source");
+    let snapshot = |id: &str| ui.ok(path, id, Value::Null);
+    assert_eq!(snapshot(&ops), json!({"project_id":ops,"escalation":null}));
+    assert_eq!(ui.request(path, &ops, Value::Null, "", true).0, 403);
+    assert_eq!(
+        ui.request(path, &ops, Value::Null, &board.access, true).0,
+        403
+    );
+    assert_eq!(ui.api(path, "", Value::Null).0, 400);
+    assert_eq!(
+        ui.api(
+            path,
+            &format!("{ops}\r\nX-HIAI-Project: {other}"),
+            Value::Null
+        )
+        .0,
+        400
+    );
+    assert_eq!(ui.api(path, &ops, json!({})).0, 405);
+    for asset in [path, "/escalation.js", "/escalation.css"] {
+        assert_eq!(board.api(asset, "", Value::Null).0, 404);
+    }
+
+    // Only inert declarations inside the synthetic team. No host config or
+    // executable is installed. This keeps the production hooks_ok check real.
+    let root = lab.home.path().join("operations");
+    let base = format!("fixture-only --project \"{}\"", root.display());
+    let mut config = json!({"hooks":{}});
+    for event in [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PostToolUse",
+        "Stop",
+        "Interrupt",
+        "SessionEnd",
+    ] {
+        let mut hooks = vec![json!({"type":"command","command":format!("{base} hook codex")})];
+        if matches!(event, "UserPromptSubmit" | "PostToolUse") {
+            hooks.push(json!({"type":"command","async":true,"command":format!("{base} hook codex --watch")}));
+        }
+        config["hooks"][event] = json!([{"hooks":hooks}]);
+    }
+    fs::create_dir_all(root.join(".codex")).unwrap();
+    fs::write(root.join(".hiai/hook-origin.txt"), base).unwrap();
+    fs::write(root.join(".codex/hooks.json"), config.to_string()).unwrap();
+    let team = ui.ok("/api/state", &ops, Value::Null);
+    let member = team["team"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "dev")
+        .unwrap();
+    let pin = &member["binding_token"];
+    assert!(pin.is_string());
+    let event = Uuid::new_v4();
+    let ticket = Uuid::new_v4();
+    let message = Uuid::new_v4();
+    let mut state = json!({
+        "version":1,"from_ms":1000,"blocked":false,
+        "target":{"role":"dev","address":format!("codex:{dev}"),"binding":pin,"project":ops},
+        "last":{"checked_ms":7201000,"projects":2,"teams":2,"ready":2,"sleeping":0,"offline":0,
+            "unread":11,"silent_unread":1,"services":{},"issues":[],
+            "diagnostics":[{"private":"private-source"}],
+            "escalation":{"last_hour_ms":7201000,"incidents":[{
+                "id":event,"ticket":ticket,"message":message,"project":other,"code":"backlog",
+                "state":"escalated","reason":"persistent","route":"delivery_unknown",
+                "count":11,"rounds":2,"rows":[[58482,0]],"hourly":[58482],
+                "first_ms":3601000,"last_ms":7201000,"closed_ms":null
+            }]}
+        }
+    });
+    let file = lab.home.path().join(".hiai-user/health.json");
+    let save = |data: &Value| fs::write(&file, data.to_string()).unwrap();
+    save(&state);
+    assert_eq!(
+        snapshot(&other),
+        json!({"project_id":other,"escalation":null})
+    );
+    let out = snapshot(&ops);
+    let view = &out["escalation"];
+    assert_eq!(view["max_rounds"], 2);
+    assert_eq!(view["escalated"], 1);
+    assert_eq!(view["incidents"][0]["id"], json!(event));
+    assert_eq!(view["incidents"][0]["route"], "delivery_unknown");
+    assert_eq!(view["incidents"][0]["delivery_state"], "unknown");
+    for marker in [
+        &other,
+        &ticket.to_string(),
+        &message.to_string(),
+        &dev.to_string(),
+        pin.as_str().unwrap(),
+        "58482",
+        "private-source",
+        "message_id",
+        "binding",
+        "diagnostics",
+        "hourly",
+    ] {
+        assert!(
+            !out.to_string().contains(marker),
+            "private data in management summary"
+        );
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), state.to_string());
+    for uri in ["/api/state", "/api/traffic", "/api/projects"] {
+        assert!(
+            !ui.ok(uri, &ops, Value::Null)
+                .to_string()
+                .contains(&event.to_string())
+        );
+    }
+    let incident = &mut state["last"]["escalation"]["incidents"][0];
+    incident["state"] = json!("closed");
+    incident["closed_ms"] = json!(7202000);
+    incident["route"] = json!("private-source");
+    save(&state);
+    let closed = snapshot(&ops);
+    assert_eq!(closed["escalation"]["active"], 0);
+    assert_eq!(closed["escalation"]["closed"], 1);
+    assert_eq!(closed["escalation"]["incidents"][0]["route"], "unknown");
+    assert_eq!(
+        closed["escalation"]["incidents"][0]["delivery_state"],
+        "unknown"
+    );
+    state["target"]["binding"] = json!(Uuid::new_v4());
+    save(&state);
+    assert!(snapshot(&ops)["escalation"].is_null());
+    state["target"]["binding"] = pin.clone();
+    save(&state);
+    ui.ok("/api/project", "", json!({"op":"detach","id":ops}));
+    assert_eq!(ui.api(path, &ops, Value::Null).0, 400);
+}
 
 #[test]
 fn literal_dash_survives_web_send_and_native_relay() {

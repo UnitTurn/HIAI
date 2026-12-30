@@ -5,7 +5,7 @@ const assert=require('node:assert/strict');
 const vm=require('node:vm');
 const {readFileSync}=require('node:fs');
 const {join}=require('node:path');
-const source=readFileSync(join(__dirname,'../ui/projects.js'),'utf8');
+const source=['escalation','projects'].map(name=>readFileSync(join(__dirname,'../ui/'+name+'.js'),'utf8')).join('\n');
 const stopped={state:'stopped',running:false,pid:null,version:null,autostart:false};
 const running={state:'running',running:true,pid:41,version:'0.8.3',autostart:true};
 const tick=()=>new Promise(resolve=>setImmediate(resolve));

@@ -310,6 +310,21 @@ fn desktop_meter_is_grant_scoped_and_only_invalidates_management_usage() {
 }
 
 #[test]
+fn health_changes_invalidate_only_the_management_stream() {
+    let lab = Bench::new(false);
+    lab.create("operations", "development");
+    lab.ok("projects", "", Value::Null);
+    let (addr, key) = board_link(&lab);
+    let mut panel = event_stream(&lab);
+    let mut viewer = events_at(&addr, &key);
+    // A state commit without an alert, project update or configuration signal.
+    fs::write(lab.path(".hiai-user/health.json"), b"null").unwrap();
+    assert_eq!(panel(), "health");
+    fs::write(lab.path("operations/.hiai/team.pulse"), b"event").unwrap();
+    assert_eq!(viewer(), "update");
+}
+
+#[test]
 fn board_only_exposes_anonymous_rosters_and_rechecks_grants() {
     let lab = Bench::new(false);
     let (addr, key) = board_link(&lab);

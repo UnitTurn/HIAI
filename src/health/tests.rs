@@ -45,6 +45,10 @@ fn status_never_echoes_a_foreign_alert_route() {
         message_id: Uuid::new_v4().to_string(),
         route: "foreign-private-route".into(),
     });
+    state.last = Some(Snapshot {
+        diagnostics: vec![json!({"backlog":"foreign-private"})],
+        ..Default::default()
+    });
     let shown = describe(Some(&state), true);
     assert_eq!(shown["last_alert"]["route"], "unknown");
     assert!(!shown.to_string().contains("foreign-private"));
@@ -234,7 +238,7 @@ fn mailbox() -> Result<rusqlite::Connection> {
 
 fn observe(db: &rusqlite::Connection, at: i64, prior: Option<i64>) -> Result<live::Live> {
     let mut out = live::Live::default();
-    out.add("project", live::counts(db, 1, at, prior)?);
+    out.add("project", live::counts(db, 1, at, prior, &[])?);
     Ok(out)
 }
 
@@ -277,6 +281,15 @@ fn burst_requires_three_unresolved_failures_and_partial_recovery_is_quiet() -> R
     assert!(observe(&db, 7000, None)?.issues.is_empty());
     let after = observe(&db, 7000, burst.issues[0].latest_seq)?;
     assert_eq!(after.issues[0].count, 2);
+    let current = live::counts(&db, 1, 7000, None, &[1, 2, 3])?;
+    assert_eq!(current.count, 2);
+    // A lower sequence that just failed was not part of this earlier burst.
+    let separate = live::counts(&db, 1, 7000, None, &[3])?;
+    assert_eq!(separate.count, 1);
+    assert_eq!(separate.rows, vec![(3, 0)]);
+    let mut live = live::Live::default();
+    live.add("project", separate);
+    assert_eq!(live.due_ms, Some(61_000));
     assert!(Snapshot::new_issues(&after.issues, &burst.issues).is_empty());
     assert_eq!(observe(&db, 61_200, None)?.issues[0].count, 2);
     Ok(())

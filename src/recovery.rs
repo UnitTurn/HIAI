@@ -48,15 +48,29 @@ fn binding(db: &Store, id: &str, dest: Peer) -> Result<Option<String>> {
     if !matches!(dest.host, Host::Codex | Host::Agy) || team::managed(db, dest)? {
         return Ok(None);
     }
-    let message = db.conn.query_row(
-        "SELECT m.seq,k.recipient_role FROM messages m JOIN hiai_message_kinds k ON k.message_id=m.id
+    let message = db
+        .conn
+        .query_row(
+            "SELECT m.seq,k.recipient_role,
+         m.sender GLOB 'operator:*' AND coalesce(m.request_key,'') GLOB 'hiai-health-lead-*'
+         FROM messages m JOIN hiai_message_kinds k ON k.message_id=m.id
          WHERE m.id=?1 AND m.dest=?2 AND k.silent=0 AND m.route<>'silent'",
-        params![id,dest.to_string()],
-        |r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?))
-    ).optional()?;
-    let Some((seq, role)) = message else {
+            params![id, dest.to_string()],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((seq, role, escalation)) = message else {
         return Ok(None);
     };
+    if escalation && !crate::health::retry_allowed(db, dest, id)? {
+        return Ok(None);
+    }
     // Task notices may outlive the action they originally announced.
     // This is a no-op for ordinary messages and pre-task mailboxes.
     if !crate::task_io::current_message(db, id, dest)? {

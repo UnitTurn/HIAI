@@ -1,0 +1,60 @@
+/* The compact entry belongs to the selected project only. */
+#opsOpen{--tone:#88dcca;margin:16px 22px 0;width:calc(100% - 44px);justify-content:flex-start;gap:10px;padding:12px 13px;text-align:left;line-height:1.5;background:#141f2c;border:1px solid #29394c;border-radius:11px}
+#opsOpen[data-tone=blocked]{--tone:#ffac99}
+#opsOpen[data-tone=active]{--tone:#f4c98c}
+#opsOpen:hover{background:#1b2637;border-color:#465c78}
+#opsOpen>.glyph:first-child{color:var(--tone);width:21px;height:21px}
+#opsOpen>.glyph:last-child{color:#99aecc;width:15px}
+#opsOpen>span{margin-right:auto;font-size:13px}
+#opsOpen small{display:block;font-size:12px;color:#acb9cd;margin-top:2px;font-variant-numeric:tabular-nums}
+#opsOpen strong{font-size:12px;font-weight:550;color:var(--tone)}
+#opsDesk{width:min(650px,94vw);padding:0;overflow:hidden}
+#opsDesk[open]{display:flex;flex-direction:column}
+#opsDesk .dialog-head{padding:21px 23px 0;gap:12px;margin:0 0 16px}
+#opsDesk .dialog-head>div{display:flex;align-items:baseline;gap:5px 14px;flex-wrap:wrap}
+#opsHour{color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
+#opsTotals{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding:13px 0;margin:0 23px 12px;background:#101522;border-radius:11px;border:1px solid var(--line)}
+#opsTotals>div{display:grid;gap:3px;padding-left:19px;border-left:1px solid #282f40}
+#opsTotals>div:first-child{border:0}
+#opsTotals span{color:#aab7ce;font-size:12px}
+#opsTotals b{font:550 21px/1.25 var(--mono)}
+#opsTotals>div:nth-child(3) b{color:#ffb698}
+#opsTotals>div:last-child b{color:#8cdccb}
+#opsList{min-height:0;overflow:auto;overscroll-behavior:contain;padding:0 23px 8px;scrollbar-gutter:stable}
+#opsList:focus-visible{outline:2px solid var(--accent);outline-offset:-3px}
+#opsList h3{font-size:12px;letter-spacing:.045em;color:#a8b8d4;margin:10px 0 0}
+#opsList ul{margin:0;padding:0 0 4px;list-style:none}
+#opsList li{--stage:#b1bcff;position:relative;padding:14px 0 14px 17px;border-bottom:1px solid #2a3040;overflow-wrap:anywhere}
+#opsList li:last-child{border-bottom:0}
+#opsList li::before{content:"";position:absolute;left:0;top:21px;width:7px;height:7px;border-radius:50%;background:var(--stage)}
+#opsList li[data-stage=closed]{--stage:#82d7c0}
+#opsList li[data-stage=blocked]{--stage:#ffab96}
+#opsList li[data-stage=pending]{--stage:#ffcf89}
+#opsList li[data-stage=unknown]{--stage:#b4bdcf}
+.ops-name,.ops-line,.ops-times{display:flex;align-items:center;gap:4px 12px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
+.ops-name b{font-size:14px;font-weight:600}
+.ops-name span{font-size:12px;color:var(--stage);margin-left:auto}
+.ops-line{font-size:12px;margin-top:5px;color:#b5c1d6}
+.ops-line strong{color:var(--fg);font-weight:550}
+.ops-route,.ops-hint{margin-top:6px;color:#c3cfe4;font-size:13px;line-height:1.65}
+.ops-route:is([data-phase=failed],[data-phase=unknown]),[data-stage=blocked] .ops-hint{color:#f4c98c}
+.ops-times{font-size:11px;color:#9daac1;margin-top:7px}
+.ops-times code{font-size:11px;user-select:all;margin-left:auto}
+#opsList .ops-empty{text-align:center;padding:30px 8px;color:var(--ok)}
+#opsDesk .ops-guide{padding:13px 23px;margin:0;border-top:1px solid #2a3143;color:#a3afc4;background:#131824;font-size:12px}
+@media(max-width:520px){
+  #opsOpen{margin:12px 14px 0;width:calc(100% - 28px);padding:10px;gap:7px}
+  #opsDesk .dialog-head{padding:16px 14px 0;margin-bottom:12px}
+  #opsTotals{margin:0 12px 7px;padding:10px 0}
+  #opsTotals>div{padding:0;text-align:center}
+  #opsTotals span{font-size:11px}
+  #opsTotals b{font-size:18px}
+  #opsList{padding:0 12px 4px;scrollbar-gutter:auto}
+  .ops-times{gap:3px 9px}
+  .ops-times code{margin-left:0}
+  #opsDesk .ops-guide{padding:10px 14px}
+}
+@media(max-height:470px){
+  #opsDesk[open]{display:block;overflow:auto}
+  #opsList{overflow:visible}
+}

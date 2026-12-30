@@ -50,6 +50,8 @@ pub(super) fn routes() -> Router<Panel> {
         .route("/bindings.js", asset!(JS, "bindings.js"))
         .route("/projects.js", asset!(JS, "projects.js"))
         .route("/projects.css", asset!(CSS, "projects.css"))
+        .route("/escalation.js", asset!(JS, "escalation.js"))
+        .route("/escalation.css", asset!(CSS, "escalation.css"))
         .route("/particles.js", asset!(JS, "particles.js"))
         .route("/gravity.js", asset!(JS, "gravity.js"))
         .route("/gravity.css", asset!(CSS, "gravity.css"))

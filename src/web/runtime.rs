@@ -22,6 +22,18 @@ pub(super) struct Directories {
 
 impl Directories {
     pub(super) fn sync(&mut self, mut paths: HashSet<PathBuf>) -> usize {
+        // The registry watcher normally moves down to the grants directory
+        // after first enrollment. Keep its already validated private parent
+        // for health.json replacements, only in a management process.
+        if self.writers.is_some()
+            && let Some(parent) = paths
+                .iter()
+                .find(|p| p.ends_with(".hiai-user/projects"))
+                .and_then(|p| p.parent())
+                .map(Path::to_owned)
+        {
+            paths.insert(parent);
+        }
         // Watch only the existing host lock directory. A change is a hint
         // to refresh, never proof that the thread belongs to this project.
         if let Some(writers) = &self.writers
@@ -126,10 +138,22 @@ fn serve_local(
     let tx = events.clone();
     let (meter_updates, _) = watch::channel(());
     let meter_signal = meter_updates.clone();
+    let (health_updates, _) = watch::channel(());
+    let view_signal = health_updates.clone();
     let writers = (!board_only).then(|| Arc::new(Mutex::new(HashSet::<Uuid>::new())));
     let subscribed = writers.clone();
     let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         if event.is_ok_and(|e| {
+            // Unlike health.pulse (configuration), the committed state also
+            // changes on a quiet hour and on closure. Never wake the scanner.
+            if !board_only
+                && !matches!(e.kind, notify::EventKind::Access(_))
+                && e.paths
+                    .iter()
+                    .any(|p| p.ends_with(".hiai-user/health.json"))
+            {
+                view_signal.send_replace(());
+            }
             if !board_only
                 && !matches!(e.kind, notify::EventKind::Access(_))
                 && e.paths.iter().any(|p| p.ends_with(".hiai/usage.pulse"))
@@ -276,6 +300,7 @@ fn serve_local(
                 let panel = Panel {
                     library,
                     meter_updates,
+                    health_updates,
                     daemon: monitor_global.then_some(daemon_changed),
                     host,
                     board_url,

@@ -144,6 +144,40 @@ pub(crate) fn send(
     )
 }
 
+// The health runner pins its project before checking the original seats.
+// Carry the same lock through insertion, never through host acknowledgement.
+pub(crate) fn send_escalation(
+    db: &mut Store,
+    operator: Peer,
+    to: Peer,
+    body: String,
+    key: String,
+    enrollment: std::fs::File,
+) -> Result<Value> {
+    ensure!(
+        operator.host == Host::Operator
+            && crate::team::operator_id(db)? == Some(operator)
+            && matches!(to.host, Host::Codex | Host::Agy)
+            && !crate::team::managed(db, to)?,
+        "升级告警身份无效"
+    );
+    let message = Text {
+        text: body,
+        key: Some(key),
+        kind: Some(Kind::Alert),
+        ..Default::default()
+    };
+    send_inner(
+        db,
+        operator,
+        to,
+        message,
+        0,
+        Submission::Escalation(enrollment),
+        Ok,
+    )
+}
+
 // Only an authenticated mixed origin can enter the role-only path.
 // No text field, key or previous receipt can confer that authority.
 enum Submission<'a> {
@@ -152,6 +186,7 @@ enum Submission<'a> {
         resume: Option<Uuid>,
     },
     MixedRole(&'a str),
+    Escalation(std::fs::File),
 }
 
 fn send_inner(
@@ -163,9 +198,10 @@ fn send_inner(
     submission: Submission<'_>,
     resolve: impl FnOnce(String) -> Result<String>,
 ) -> Result<Value> {
-    let (parent, resume, verified_role) = match submission {
-        Submission::Standard { parent, resume } => (parent, resume, None),
-        Submission::MixedRole(role) => (None, None, Some(role)),
+    let (parent, resume, verified_role, enrollment) = match submission {
+        Submission::Standard { parent, resume } => (parent, resume, None, None),
+        Submission::MixedRole(role) => (None, None, Some(role), None),
+        Submission::Escalation(guard) => (None, None, None, Some(guard)),
     };
     let (kind, silent) = m.policy(parent.is_some())?;
     ensure!(
@@ -228,6 +264,7 @@ fn send_inner(
         None => db.record_classified(outgoing, kind, silent),
     }
     .context("消息入库失败")?;
+    drop(enrollment);
     let request = resume.as_ref().unwrap_or(&row);
     let recovered = !fresh
         && !silent

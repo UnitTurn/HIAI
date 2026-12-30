@@ -384,6 +384,57 @@ pub(crate) fn preview(
     Ok(v)
 }
 
+/// Health needs only the sequence of a still-actionable blocker. Use the
+/// same seat, submission and transfer rules as the answer operation. Do not
+/// select the report's summary, evidence or any answer.
+pub(crate) fn open_blockers(db: &Store, grant: &str, at: i64) -> Result<Vec<i64>> {
+    if !log::installed(&db.conn)? || !storage::installed(&db.conn)? {
+        return Ok(vec![]);
+    }
+    let mut q=db.conn.prepare(
+        "SELECT l.seq,l.task_id,json_object('kind','blocker','author',json_extract(l.doc,'$.author'),
+            'to',json_extract(l.doc,'$.to'),'epoch',json_extract(l.doc,'$.epoch'),
+            'submitted',coalesce(json_extract(l.doc,'$.submitted'),0),'created',l.at_ms,
+            'summary','','evidence','','answer',null,'items',json_array())
+         FROM hiai_coord_log l
+         WHERE l.grant_id=? AND l.family='report' AND l.kind='blocker' AND l.revision=1
+           AND l.at_ms<=? AND json_extract(l.doc,'$.kind')='blocker'
+           AND json_extract(l.doc,'$.answer') IS NULL
+           AND EXISTS(SELECT 1 FROM hiai_tasks t WHERE t.grant_id=l.grant_id
+             AND t.id=l.task_id AND json_extract(t.data,'$.state')='working')
+           AND NOT EXISTS(SELECT 1 FROM hiai_coord_log n WHERE n.grant_id=l.grant_id
+             AND n.family=l.family AND n.item=l.item AND n.seq>l.seq)
+         ORDER BY l.seq")?;
+    let mut rows = q.query(params![grant, at])?;
+    let mut roster = None;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(1)?;
+        let report: Report = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        if roster.is_none() {
+            roster = Some(Roster::load(db)?);
+        }
+        let team = roster.as_ref().context("未发布的团队")?;
+        let flow = Flow::new(
+            team,
+            report.author.clone(),
+            at,
+            storage::blocker_chain(&db.conn, grant, &id)?,
+        );
+        let Some(i) = flow.find(&id) else { continue };
+        let session = Session {
+            db: &db.conn,
+            grant,
+            flow,
+            installed: true,
+        };
+        if session.can_report(i) && session.report_state(i, &report)? == "open" {
+            result.push(row.get(0)?);
+        }
+    }
+    Ok(result)
+}
+
 pub(crate) fn notice_current(
     db: &Store,
     report_id: &str,

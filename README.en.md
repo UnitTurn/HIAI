@@ -128,7 +128,9 @@ Run `hiai stats --hours 24` for project and role totals collected since 0.8. HIA
 
 ## Optional local health checks
 
-In a project with a bound desktop operations role, run `hiai health enable --to '@ops'`. The daemon checks enrolled projects every hour and confirms persistent delivery issues on local events. With only a global workbench running, checks remain hourly. Healthy checks and unchanged incidents use no model. New or worsening issues are grouped into one alert for the pinned conversation. Receiving an alert can use model quota. Run `hiai health check` for a read-only preview, `hiai health status` for the last check, or `hiai health disable` to stop. [Details in Chinese](docs/health.md)
+In a project with a bound desktop operations role, run `hiai health enable --to '@ops'`. The daemon checks enrolled projects hourly and confirms delivery issues on local events. A global workbench on its own runs hourly checks. Operations receives alerts for new or worsening issues.
+
+When the same issue persists across two scheduled hourly checks, HIAI escalates it once to the verified `@lead` in the operations project. A confirmed new failure, a critical blocker or a worsening condition can trigger earlier escalation. Routine checks run locally. Receiving an alert can use model quota. Run `hiai health check` for a read-only preview, `hiai health status` for incident progress, or `hiai health disable` to stop. [Details in Chinese](docs/health.md)
 
 ## Project notes
 

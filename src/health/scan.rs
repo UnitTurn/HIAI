@@ -30,6 +30,7 @@ pub(super) enum Code {
     Offline,
     Delivery,
     Backlog,
+    Blocker,
     Stuck,
     Duplicate,
     Workbench,
@@ -48,6 +49,7 @@ impl Code {
             Self::Offline => "原会话离线",
             Self::Delivery => "未解决的投递异常",
             Self::Backlog => "普通消息积压超过一小时",
+            Self::Blocker => "当前任务存在未答复的正式阻塞",
             Self::Stuck => "投递任务长时间未结束",
             Self::Duplicate => "幂等键或回复关系重复",
             Self::Workbench => "工作台无响应",
@@ -83,6 +85,22 @@ pub(super) struct Snapshot {
     // Keep the actual hourly findings and checked_ms intact between runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<Live>,
+    // The v1 snapshot is extensible. The ledger is never serialized into
+    // the public status: callers only get the separate safe projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) escalation: Option<super::escalation::Book>,
+    #[serde(skip)]
+    pub(super) evidence: BTreeMap<(String, Code), Vec<(i64, u8)>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) diagnostics: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub(super) completed_task_notices: usize,
+    #[serde(skip)]
+    pub(super) unobserved: Vec<String>,
+    #[serde(skip)]
+    pub(super) unverified_blockers: Vec<String>,
+    #[serde(skip)]
+    pub(super) registry_failed: bool,
 }
 
 impl Snapshot {
@@ -106,7 +124,7 @@ impl Snapshot {
     pub(super) fn baseline(&self) -> Vec<Issue> {
         let mut issues = self.issues.clone();
         if let Some(live) = &self.live {
-            issues.retain(|i| i.code != Code::Delivery);
+            issues.retain(|i| !matches!(i.code, Code::Delivery | Code::Blocker));
             issues.extend(live.issues.iter().cloned());
         }
         issues
@@ -188,11 +206,15 @@ struct Project {
     quiet: u64,
     issues: Vec<(Code, u64, Option<i64>)>,
     team: bool,
+    diagnostic: Option<serde_json::Value>,
+    completed_task_notices: usize,
+    evidence: BTreeMap<Code, Vec<(i64, u8)>>,
 }
 
 // A transport receipt is not a read. Suppress only the actionable-backlog
 // component, never the unread counters or an uncertain/failed delivery.
-// Establish the original seat at the notice revision AND a later terminal
+// A local hook signal is not proof of host delivery. Establish the original
+// seat at the notice revision AND a later terminal
 // business event. Missing legacy evidence falls back to ordinary monitoring.
 fn completed_notices(db: &Store, profile: &Profile, from: i64, until: i64) -> Result<String> {
     let empty = || "[]".to_owned();
@@ -219,7 +241,8 @@ fn completed_notices(db: &Store, profile: &Profile, from: i64, until: i64) -> Re
          JOIN hiai_native_roles p ON p.role=n.role AND p.address=m.dest AND p.token=n.binding
          JOIN hiai_team_runtime r ON r.singleton=1 AND r.operator=m.sender
          WHERE m.read_at IS NULL AND m.notice_at>0 AND m.parent IS NULL
-           AND m.created BETWEEN ?1 AND ?2 AND m.route IN (SELECT value FROM json_each(?3))
+           AND m.created BETWEEN ?1 AND ?2
+           AND (m.route IN (SELECT value FROM json_each(?3)) OR m.route='hook_signal')
            AND n.grant_id=?4 AND n.phase='done' AND n.version>0
            AND m.request_key='hiai-task-'||m.id AND k.kind='task' AND k.silent=0 AND m.seq>p.after_seq
            AND json_extract(t.data,'$.id')=t.id AND json_extract(t.data,'$.root')=t.root_id
@@ -294,7 +317,7 @@ fn project(db: &Store, profile: &Profile, from: i64, at: i64, live: bool) -> Res
     let closed = completed_notices(db, profile, from, at - HOUR).unwrap_or_else(|_| "[]".into());
     let mut incidents = db.conn.prepare(
         "WITH open AS (
-           SELECT seq,CASE
+           SELECT seq,route,created,CASE
              WHEN NOT ?6 AND (route IN (SELECT value FROM json_each(?8))
                OR (route IN (SELECT value FROM json_each(?9)) AND created<=?7)) THEN 1
              WHEN created<=?2 AND route IN (SELECT value FROM json_each(?10))
@@ -304,7 +327,12 @@ fn project(db: &Store, profile: &Profile, from: i64, at: i64, live: bool) -> Res
              END incident
            FROM messages WHERE read_at IS NULL AND created BETWEEN ?1 AND ?5
              AND NOT (sender GLOB 'operator:*' AND coalesce(request_key,'') GLOB 'hiai-health-*')
-         ) SELECT incident,count(*),max(seq) FROM open WHERE incident IS NOT NULL GROUP BY incident")?;
+         ) SELECT incident,count(*),max(seq),
+            json_group_array(json_array(seq,CASE
+               WHEN route IN ('push_failed','team_failed') AND ?5-created>=?14 THEN 1
+               WHEN route='delivery_unknown' AND ?5-created>=?14 THEN 2 ELSE 0 END) ORDER BY seq)
+            FROM open WHERE incident IS NOT NULL GROUP BY incident",
+    )?;
     let rows = incidents.query_map(
         params![
             from,
@@ -319,7 +347,8 @@ fn project(db: &Store, profile: &Profile, from: i64, at: i64, live: bool) -> Res
             health_list("backlog"),
             health_list("managed"),
             health_list("inflight"),
-            closed
+            closed,
+            live::FAILURE_MS
         ],
         |r| {
             let code = match r.get::<_, i64>(0)? {
@@ -328,14 +357,20 @@ fn project(db: &Store, profile: &Profile, from: i64, at: i64, live: bool) -> Res
                 _ => Code::Stuck,
             };
             Ok((
-                code,
-                r.get::<_, i64>(1)? as u64,
-                r.get::<_, Option<i64>>(2)?,
+                (
+                    code,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, Option<i64>>(2)?,
+                ),
+                r.get::<_, String>(3)?,
             ))
         },
     )?;
+    let mut evidence = BTreeMap::new();
     for row in rows {
-        issues.push(row?);
+        let (issue, raw) = row?;
+        evidence.insert(issue.0, serde_json::from_str::<Vec<(i64, u8)>>(&raw)?);
+        issues.push(issue);
     }
     let duplicate:i64=db.conn.query_row(
         "SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE created>=?1 AND request_key IS NOT NULL
@@ -353,14 +388,17 @@ fn project(db: &Store, profile: &Profile, from: i64, at: i64, live: bool) -> Res
         quiet: quiet as u64,
         issues,
         team: is_team,
+        diagnostic: None,
+        completed_task_notices: serde_json::from_str::<Vec<i64>>(&closed)?.len(),
+        evidence,
     })
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Mode<'a> {
     Standard,
-    Hourly(&'a [Issue]),
-    Activity(&'a [Issue]),
+    Hourly(Option<&'a Snapshot>),
+    Activity(Option<&'a Snapshot>),
 }
 
 pub(super) fn collect(
@@ -374,7 +412,13 @@ pub(super) fn collect(
     let library = Library::new(None)?;
     let previous = match mode {
         Mode::Standard => None,
-        Mode::Hourly(old) | Mode::Activity(old) => Some(old),
+        Mode::Hourly(old) | Mode::Activity(old) => {
+            Some(old.map(Snapshot::deliveries).unwrap_or_default())
+        }
+    };
+    let book = match mode {
+        Mode::Standard => None,
+        Mode::Hourly(old) | Mode::Activity(old) => old.and_then(|s| s.escalation.as_ref()),
     };
     let mut summary = Snapshot {
         checked_ms: at,
@@ -397,10 +441,14 @@ pub(super) fn collect(
         }
     }
     let Ok((entries, bad)) = profile.registrations() else {
+        summary.registry_failed = true;
         summary.issue(None, Code::Registry, 1);
         if let (Some(live), Some(old)) = (&mut summary.live, previous) {
-            live.issues
-                .extend(old.iter().filter(|i| i.code == Code::Delivery).cloned());
+            live.issues.extend(
+                old.iter()
+                    .filter(|i| matches!(i.code, Code::Delivery | Code::Blocker))
+                    .cloned(),
+            );
         }
         return Ok(summary);
     };
@@ -408,6 +456,10 @@ pub(super) fn collect(
     summary.projects = entries.len();
     for entry in entries {
         let id = &entry.id;
+        let prior_blocker = previous.and_then(|old| {
+            old.iter()
+                .find(|i| i.code == Code::Blocker && i.project.as_ref() == Some(id))
+        });
         let prior = previous.and_then(|old| {
             old.iter()
                 .find(|i| i.code == Code::Delivery && i.project.as_ref() == Some(id))
@@ -417,22 +469,79 @@ pub(super) fn collect(
             let db = Store::inspect(&root)?;
             db.conn.busy_timeout(Duration::from_millis(800))?;
             let tx = db.conn.unchecked_transaction()?;
-            let view = if matches!(mode, Mode::Activity(_)) {
+            let mut view = if matches!(mode, Mode::Activity(_)) {
                 Project::default()
             } else {
                 project(&db, profile, from, at, previous.is_some())?
             };
-            let counts = previous
-                .map(|_| live::counts(&tx, from, at, prior.and_then(|i| i.latest_seq)))
+            let mut counts = previous
+                .map(|_| {
+                    let confirmed = book.map(|b| b.deliveries(id));
+                    let legacy = prior.filter(|_| book.is_none()).and_then(|i| i.latest_seq);
+                    live::counts(
+                        &tx,
+                        from,
+                        at,
+                        legacy,
+                        confirmed.as_deref().unwrap_or_default(),
+                    )
+                })
                 .transpose()?;
+            if let Some(c) = &mut counts
+                && !c.rows.is_empty()
+            {
+                view.evidence
+                    .insert(Code::Delivery, std::mem::take(&mut c.rows));
+            }
+            if !matches!(mode, Mode::Activity(_))
+                && (view.evidence.contains_key(&Code::Backlog)
+                    || view.evidence.contains_key(&Code::Delivery))
+            {
+                let seqs = |code| {
+                    view.evidence
+                        .get(&code)
+                        .into_iter()
+                        .flatten()
+                        .map(|(seq, _)| *seq)
+                        .collect::<Vec<_>>()
+                };
+                view.diagnostic =
+                    super::diagnostics::breakdown(&db, &seqs(Code::Backlog), &seqs(Code::Delivery))
+                        .ok();
+            }
+            let blocked = crate::tasks::coord::open_blockers(&db, id, at);
+            if let Ok(blocked) = &blocked
+                && !blocked.is_empty()
+            {
+                view.issues
+                    .push((Code::Blocker, blocked.len() as u64, blocked.last().copied()));
+                view.evidence
+                    .insert(Code::Blocker, blocked.iter().map(|v| (*v, 0)).collect());
+            }
             tx.commit()?;
             ensure!(library.resolve(id)? == root, "项目已撤销");
-            Ok((view, counts))
+            Ok((view, counts, blocked.is_ok()))
         };
         match read() {
-            Ok((p, counts)) => {
+            Ok((p, counts, verified)) => {
+                // A stale task roster cannot hide delivery failures, nor
+                // can it prove that an earlier blocker was resolved.
+                if !verified {
+                    summary.unverified_blockers.push(id.clone());
+                    summary.issue(Some(id), Code::Project, 1);
+                    if let (Some(live), Some(old)) = (&mut summary.live, prior_blocker) {
+                        live.issues.push(old.clone());
+                    }
+                }
                 if let (Some(live), Some(counts)) = (&mut summary.live, counts) {
                     live.add(id, counts);
+                }
+                summary.completed_task_notices += p.completed_task_notices;
+                if let Some(d) = p.diagnostic {
+                    summary.diagnostics.push(d)
+                }
+                for (code, seqs) in p.evidence {
+                    summary.evidence.insert((id.clone(), code), seqs);
                 }
                 summary.teams += usize::from(p.team);
                 summary.ready += p.ready;
@@ -441,19 +550,28 @@ pub(super) fn collect(
                 summary.unread += p.unread;
                 summary.silent_unread += p.quiet;
                 for (code, count, latest_seq) in p.issues {
-                    summary.issues.push(Issue {
+                    let issue = Issue {
                         project: Some(id.clone()),
                         code,
                         count,
                         latest_seq,
-                    });
+                    };
+                    if code == Code::Blocker
+                        && let Some(live) = &mut summary.live
+                    {
+                        live.issues.push(issue);
+                    } else {
+                        summary.issues.push(issue);
+                    }
                 }
             }
             Err(_) => {
+                summary.unobserved.push(id.clone());
                 summary.issue(Some(id), Code::Project, 1);
                 // An unreadable mailbox is not evidence of recovery.
-                if let (Some(live), Some(old)) = (&mut summary.live, prior) {
-                    live.issues.push(old.clone());
+                if let Some(live) = &mut summary.live {
+                    live.issues
+                        .extend(prior.into_iter().chain(prior_blocker).cloned());
                 }
             }
         }

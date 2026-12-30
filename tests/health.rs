@@ -39,7 +39,9 @@ impl Lab {
         lab
     }
     fn empty() -> Self {
-        let temp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        // The build cache may live under the real checkout. Use the test
+        // process's isolated TEMP so its fixtures cannot inherit that project.
+        let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("profile");
         let project = temp.path().join("operations");
         let other = temp.path().join("sensitive-project-name");
@@ -186,6 +188,9 @@ impl Lab {
             let s = self.state();
             if s["last"]["checked_ms"] != prior["last"]["checked_ms"]
                 && (s["pending"].is_null() || s["blocked"] == true)
+                && !s["last"]["escalation"]["incidents"]
+                    .as_array()
+                    .is_some_and(|entries| entries.iter().any(|i| i["state"] == "pending"))
             {
                 assert_eq!(s["blocked"], blocked);
                 return s;
@@ -254,8 +259,12 @@ fn hours_are_deduplicated_and_only_new_incidents_reach_the_pinned_ops() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, format!("codex:{OPS}"));
     assert_eq!(rows[0].1, "alert");
+    let public = lab.global(&["health", "status"]);
+    assert!(public["last"].get("escalation").is_none());
+    assert_eq!(public["escalation"]["incidents"][0]["state"], "watching");
     for private in ["PRIVATE CONTENT", "sensitive-project-name", &failure, LEAD] {
         assert!(!rows[0].2.contains(private) && !first["last"].to_string().contains(private));
+        assert!(!public.to_string().contains(private));
     }
     assert!(
         lab.hook(OPS, "PostToolUse")
@@ -311,6 +320,50 @@ fn hours_are_deduplicated_and_only_new_incidents_reach_the_pinned_ops() {
     assert_eq!(lab.alerts().len(), 3);
     assert_eq!(lab.global(&["health", "disable"])["enabled"], false);
     assert_eq!(lab.global(&["health", "status"])["enabled"], false);
+}
+
+#[test]
+fn confirmed_failure_escalates_once_without_disclosing_session_or_business_data() {
+    let lab = Lab::new();
+    lab.call(&lab.project, &["health", "enable", "--to", "@ops"]);
+    let original = lab.seed("delivery_unknown", 61_000);
+    let disk = lab.tick(false);
+    let public = lab.global(&["health", "status"]);
+    let event = &public["escalation"]["incidents"][0];
+    assert_eq!(event["rounds"], 1);
+    assert_eq!(event["state"], "escalated");
+    assert_eq!(event["reason"], "new_failure");
+    assert_eq!(event["target_pinned"], true);
+    let messages = lab.alerts();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].0, format!("codex:{OPS}"));
+    assert_eq!(messages[1].0, format!("codex:{LEAD}"));
+    assert!(messages[1].2.contains("待核对"));
+    let db = Connection::open(lab.project.join(".hiai/mail.sqlite3")).unwrap();
+    let token: String = db
+        .query_row(
+            "SELECT token FROM hiai_native_roles WHERE role='lead'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    for private in [
+        "PRIVATE CONTENT",
+        "sensitive-project-name",
+        &original,
+        LEAD,
+        OPS,
+        &token,
+    ] {
+        assert!(messages.iter().all(|m| !m.2.contains(private)));
+        assert!(!disk["last"].to_string().contains(private));
+        assert!(!public.to_string().contains(private));
+    }
+    assert!(public["last"].get("escalation").is_none());
+    assert!(event.get("lead").is_none());
+    assert_eq!(lab.state(), disk);
+    lab.tick(false);
+    assert_eq!(lab.alerts(), messages);
 }
 
 #[test]

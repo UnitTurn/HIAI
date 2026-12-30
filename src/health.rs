@@ -1,5 +1,8 @@
 //! Optional local health checks for the daemon and global workbench. No model is
 //! involved in collecting counters or deciding whether an incident is new.
+mod diagnostics;
+mod escalation;
+mod escalation_io;
 mod live;
 mod runner;
 mod scan;
@@ -19,6 +22,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
+pub(crate) use escalation_io::retry_allowed;
 pub(crate) use runner::{start, start_daemon};
 use rusqlite::{OptionalExtension, params};
 use scan::{Code, Issue, Mode, Snapshot};
@@ -67,7 +71,7 @@ struct Pending {
     issues: Vec<Issue>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 struct Receipt {
     at_ms: i64,
     message_id: String,
@@ -102,6 +106,26 @@ fn read(p: &Profile) -> Result<Option<State>> {
         );
     }
     Ok(state)
+}
+
+// Readers on Windows may briefly prevent atomic replacement. Retry only
+// that file operation, with identical bytes, under the existing health lock.
+// Never replay the mailbox or move the hourly clock to handle this error.
+fn checkpoint(profile: &Profile, state: &State) -> Result<()> {
+    let bytes = serde_json::to_vec(state)?;
+    #[cfg(windows)]
+    for wait_ms in [5, 15, 40, 100] {
+        match profile.save_health(&bytes, false) {
+            Err(e)
+                if e.downcast_ref::<tempfile::PersistError>()
+                    .is_some_and(|p| matches!(p.error.raw_os_error(), Some(5 | 32 | 33))) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+            }
+            result => return result,
+        }
+    }
+    profile.save_health(&bytes, false)
 }
 
 fn resolve_target(profile: &Profile, root: &Path, role: &str) -> Result<Target> {
@@ -157,11 +181,15 @@ fn describe(state: Option<&State>, daemon: bool) -> Value {
         "issues": live.map_or(&[][..], |v| v.issues.as_slice()),
     });
     let Some(s) = state else {
-        return json!({"enabled":false,"runner":runner,"realtime":realtime});
+        return json!({"enabled":false,"runner":runner,"realtime":realtime,"escalation":escalation::view(None,true)});
     };
     let mut last = json!(s.last);
     if let Some(obj) = last.as_object_mut() {
         obj.remove("live");
+        obj.remove("escalation");
+        if let Some(Value::Array(groups)) = obj.get_mut("diagnostics") {
+            *groups = groups.iter().filter_map(diagnostics::sanitize).collect();
+        }
     }
     let receipt = s.receipt.as_ref().map(|r| {
         json!({
@@ -171,9 +199,31 @@ fn describe(state: Option<&State>, daemon: bool) -> Value {
     json!({"enabled":true,"runner":runner,"realtime":realtime,"interval_minutes":60,
        "recipient":format!("@{}",s.target.role),"board_port":s.board_port,
        "monitoring_from_ms":s.from_ms,
-       "last":last,"next_due_ms":s.last.as_ref().map(|scan|scan.checked_ms.saturating_add(HOUR)),
+       "last":last,"escalation":escalation::view(s.last.as_ref().and_then(|v|v.escalation.as_ref()),true),
+       "next_due_ms":s.last.as_ref().map(|scan|scan.checked_ms.saturating_add(HOUR)),
        "last_alert":receipt,"recipient_unavailable":s.blocked,
        "pending_alert":s.pending.is_some()})
+}
+
+/// The web management layer has already checked the selected project.
+/// Only the configured operations project can see this reduced projection.
+pub(crate) fn escalation_view(root: &Path) -> Result<Option<Value>> {
+    let profile = Profile::discover()?;
+    let root = profile.checked_root(root)?;
+    let Some(mut state) = read(&profile)? else {
+        return Ok(None);
+    };
+    if profile.registered_id(&root).as_ref() != Some(&state.target.project)
+        || Library::new(None)?.resolve(&state.target.project)? != root
+        || target_store(&profile, &state.target).is_err()
+    {
+        return Ok(None);
+    }
+    escalation::refresh(&profile, &mut state);
+    Ok(Some(escalation::view(
+        state.last.as_ref().and_then(|s| s.escalation.as_ref()),
+        false,
+    )))
 }
 
 pub(crate) fn command(c: Option<Command>, project: Option<&Path>) -> Result<Value> {
@@ -187,7 +237,10 @@ pub(crate) fn command(c: Option<Command>, project: Option<&Path>) -> Result<Valu
     };
     match c.unwrap_or(Command::Check) {
         Command::Status => {
-            let state = read(&profile)?;
+            let mut state = read(&profile)?;
+            if let Some(s) = state.as_mut() {
+                escalation::refresh(&profile, s);
+            }
             let mut view = show(state.as_ref());
             if let Some(s) = state {
                 let current = target_store(&profile, &s.target);
@@ -425,6 +478,9 @@ fn apply(
     let current = if activity {
         let last = state.last.as_mut().context("缺少小时巡检基线")?;
         last.live = report.live;
+        if report.escalation.is_some() {
+            last.escalation = report.escalation;
+        }
         last.baseline()
     } else {
         let current = report.baseline();
@@ -433,10 +489,11 @@ fn apply(
     };
     let mut changes = Snapshot::new_issues(&current, &previous);
     // Only the hourly run can confirm unrelated pending service issues.
-    let mixed = state
-        .pending
-        .as_ref()
-        .is_some_and(|old| old.issues.iter().any(|i| i.code != Code::Delivery));
+    let mixed = state.pending.as_ref().is_some_and(|old| {
+        old.issues
+            .iter()
+            .any(|i| !matches!(i.code, Code::Delivery | Code::Blocker))
+    });
     let interrupted = state.pending.is_some() && !state.blocked;
     let dispatch = !activity || (!mixed && (interrupted || !changes.is_empty()));
     if let Some(old) = state.pending.take() {

@@ -1,9 +1,11 @@
 //! A single serial worker handles hourly checks and activity. All mailbox
 //! work and local service probes run outside the asynchronous runtime pool.
-use super::{Ports, State, apply, confirmation, deliver, due, live, read, reconcile, scan};
+use super::{
+    Ports, State, apply, confirmation, deliver, due, escalation, live, read, reconcile, scan,
+};
 use crate::{global::Profile, store::now};
 use anyhow::Result;
-use scan::{Mode, Snapshot};
+use scan::Mode;
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::Notify,
@@ -63,19 +65,14 @@ fn tick(ports: Option<Ports>, at: i64) -> Result<Option<Schedule>> {
     };
     let daemon = ports.is_none();
     let activity = due(&s, at) > 0;
-    if !daemon {
-        if crate::daemon::running() {
-            return Ok(None);
-        }
-        if activity {
-            return Ok(Some(Schedule::next(&s, at, false)));
-        }
+    if !daemon && crate::daemon::running() {
+        return Ok(None);
     }
-    let old = s
-        .last
-        .as_ref()
-        .map(Snapshot::deliveries)
-        .unwrap_or_default();
+    escalation::restore(&profile, &mut s)?;
+    if !daemon && activity {
+        return Ok(Some(Schedule::next(&s, at, false)));
+    }
+    let old = s.last.as_ref();
     let mode = match (daemon, activity) {
         (false, _) => Mode::Standard,
         (true, true) => Mode::Activity(old),
@@ -86,9 +83,11 @@ fn tick(ports: Option<Ports>, at: i64) -> Result<Option<Schedule>> {
     } else {
         (ports.or_else(crate::daemon::workbench_ports), s.board_port)
     };
-    let snapshot = scan::collect(&profile, s.from_ms, at, services, board, mode)?;
+    let mut snapshot = scan::collect(&profile, s.from_ms, at, services, board, mode)?;
+    let updated = escalation::plan(&profile, &s, &mut snapshot, activity);
     // Ordinary traffic must not rewrite health.json or contact the recipient.
     if activity
+        && !updated
         && (s.pending.is_none() || s.blocked)
         && let (Some(before), Some(after)) = (
             s.last.as_ref().and_then(|v| v.live.as_ref()),
@@ -106,10 +105,18 @@ fn tick(ports: Option<Ports>, at: i64) -> Result<Option<Schedule>> {
         snapshot,
         activity,
         prior,
-        |state| profile.save_health(&serde_json::to_vec(state)?, false),
+        |state| super::checkpoint(&profile, state),
         |target, item, at| deliver(&profile, target, item, at),
     )?;
+    // apply committed the new baseline and lead ticket under health.lock.
+    // A restart after this point reconciles that exact ticket first.
+    escalation::flush(&profile, &mut s)?;
     Ok(Some(Schedule::next(&s, now(), daemon)))
+}
+
+#[cfg(test)]
+pub(super) fn observe_daemon(at: i64) -> Result<()> {
+    tick(None, at).map(drop)
 }
 
 async fn run(ports: Option<Ports>) -> Option<Schedule> {

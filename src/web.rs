@@ -35,6 +35,7 @@ pub use runtime::{serve, serve_board};
 struct Panel {
     library: Arc<Library>,
     meter_updates: watch::Sender<()>,
+    health_updates: watch::Sender<()>,
     daemon: Option<Arc<Notify>>,
     host: String,
     auth: String,
@@ -64,6 +65,7 @@ fn site(panel: Panel) -> Router {
         )
         .route("/api/stats", get(views::stats))
         .route("/api/usage", get(views::usage))
+        .route("/api/escalation", get(views::escalation))
         .route("/api/traffic", get(traffic::snapshot))
         .route(
             "/api/board-link",

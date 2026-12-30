@@ -192,14 +192,20 @@ fn prepare(
     id: &str,
     expand: bool,
 ) -> Result<Option<Item>> {
-    let eligible: bool = db.conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM messages m WHERE m.id=? AND m.dest=?
+    let eligible: Option<bool> = db.conn.query_row(
+        "SELECT m.sender GLOB 'operator:*' AND coalesce(m.request_key,'') GLOB 'hiai-health-lead-*'
+         FROM messages m WHERE m.id=? AND m.dest=?
          AND m.read_at IS NULL AND m.notice_at>0 AND m.route NOT IN ('silent','delivery_unknown')
-         AND NOT EXISTS(SELECT 1 FROM messages r WHERE r.parent=m.id))",
+         AND NOT EXISTS(SELECT 1 FROM messages r WHERE r.parent=m.id)",
         params![id, to.to_string()],
         |r| r.get(0),
-    )?;
-    if !eligible {
+    ).optional()?;
+    let Some(escalation) = eligible else {
+        return Ok(None);
+    };
+    // A stopped or closed monitor must not deliver through a late hook.
+    // A per-item denial does not suppress unrelated mail in this batch.
+    if escalation && !crate::health::retry_allowed(db, to, id).unwrap_or(false) {
         return Ok(None);
     }
     let formal = task_io::is_notice(db, id)?;

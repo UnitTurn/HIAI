@@ -1,4 +1,4 @@
-//! The board shares update pulses, never the private meter channel.
+//! The board shares update pulses, never the private meter or health channels.
 use super::Panel;
 use axum::{
     Json,
@@ -11,7 +11,11 @@ use std::convert::Infallible;
 use tokio::sync::watch;
 
 pub(super) async fn stream(State(p): State<Panel>) -> Response {
-    event_stream_with_meter(p.events.subscribe(), Some(p.meter_updates.subscribe()))
+    stream_with_private_updates(
+        p.events.subscribe(),
+        Some(p.meter_updates.subscribe()),
+        Some(p.health_updates.subscribe()),
+    )
 }
 
 // Shut down both event streams permanently, even if an operation or watcher
@@ -21,33 +25,38 @@ pub(super) fn invalidate(events: &watch::Sender<bool>) {
 }
 
 pub(super) fn event_stream(rx: watch::Receiver<bool>) -> Response {
-    event_stream_with_meter(rx, None)
+    stream_with_private_updates(rx, None, None)
 }
-fn event_stream_with_meter(
+
+async fn changed(channel: &mut Option<watch::Receiver<()>>) -> Result<(), watch::error::RecvError> {
+    match channel {
+        Some(updates) => updates.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn stream_with_private_updates(
     mut rx: watch::Receiver<bool>,
     mut meter: Option<watch::Receiver<()>>,
+    mut health: Option<watch::Receiver<()>>,
 ) -> Response {
     let stream = async_stream::stream! {
         if *rx.borrow_and_update() {return}
         yield Ok::<_,Infallible>("data: ready\n\n");
         loop{
-            // Do not wake the anonymous board or reload project mail for a
-            // metering event. Only the authenticated panel has this receiver.
-            let usage = async {
-                match &mut meter {
-                    Some(updates)=>updates.changed().await,
-                    None=>std::future::pending().await,
-                }
-            };
             let update=tokio::select!{
                 biased;
                 value=rx.changed()=>{
                     if value.is_err() || *rx.borrow_and_update() {break}
                     "data: update\n\n"
                 },
-                value=usage=>{
+                value=changed(&mut meter)=>{
                     if value.is_err() || *rx.borrow() {break}
                     "data: usage\n\n"
+                }
+                value=changed(&mut health)=>{
+                    if value.is_err() || *rx.borrow() {break}
+                    "data: health\n\n"
                 }
             };
             yield Ok(update);
