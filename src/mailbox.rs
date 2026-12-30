@@ -144,18 +144,29 @@ pub(crate) fn send(
     )
 }
 
+/// A later failure cannot justify another submission of a committed ticket.
+#[derive(Debug)]
+pub(crate) struct EscalationCommitted;
+
+impl std::fmt::Display for EscalationCommitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("升级告警已入库，待核对原回执")
+    }
+}
+
 // The health runner pins its project before checking the original seats.
-// Carry the same lock through insertion, never through host acknowledgement.
+// Carry every source lock through insertion, never through host acknowledgement.
 pub(crate) fn send_escalation(
     db: &mut Store,
     operator: Peer,
     to: Peer,
     body: String,
     key: String,
-    enrollment: std::fs::File,
+    enrollment: Vec<std::fs::File>,
 ) -> Result<Value> {
     ensure!(
-        operator.host == Host::Operator
+        !enrollment.is_empty()
+            && operator.host == Host::Operator
             && crate::team::operator_id(db)? == Some(operator)
             && matches!(to.host, Host::Codex | Host::Agy)
             && !crate::team::managed(db, to)?,
@@ -186,7 +197,7 @@ enum Submission<'a> {
         resume: Option<Uuid>,
     },
     MixedRole(&'a str),
-    Escalation(std::fs::File),
+    Escalation(Vec<std::fs::File>),
 }
 
 fn send_inner(
@@ -246,7 +257,15 @@ fn send_inner(
     };
     // Bound pressure from competing writers without retrying a submission.
     // Host callbacks have separate, shorter budgets on their own connection.
-    db.conn.busy_timeout(Duration::from_secs(10))?;
+    let escalation = enrollment.is_some();
+    let normal_timeout = Duration::from_secs(10);
+    // Do not hold the enrollment lock through SQLite's ordinary busy
+    // timeout. Only the monitor can reschedule this pre-commit attempt.
+    db.conn.busy_timeout(if escalation {
+        Duration::ZERO
+    } else {
+        normal_timeout
+    })?;
     let outgoing = Outgoing {
         from: who,
         to,
@@ -265,8 +284,14 @@ fn send_inner(
     }
     .context("消息入库失败")?;
     drop(enrollment);
+    if escalation {
+        db.conn
+            .busy_timeout(normal_timeout)
+            .context(EscalationCommitted)?;
+    }
     let request = resume.as_ref().unwrap_or(&row);
     let recovered = !fresh
+        && !escalation
         && !silent
         && m.key.is_some()
         && !m.no_push
@@ -279,7 +304,12 @@ fn send_inner(
         {
             let _ = db.release(l);
         }
-        outcome.with_context(|| format!("消息 {} 已入库，投递结果未确认，请先查询状态", row.id))?
+        if escalation {
+            outcome.context(EscalationCommitted)?
+        } else {
+            outcome
+                .with_context(|| format!("消息 {} 已入库，投递结果未确认，请先查询状态", row.id))?
+        }
     } else {
         (row.route.as_str(), None)
     };

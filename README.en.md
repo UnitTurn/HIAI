@@ -132,6 +132,8 @@ In a project with a bound desktop operations role, run `hiai health enable --to 
 
 When the same issue persists across two scheduled hourly checks, HIAI escalates it once to the verified `@lead` in the operations project. A confirmed new failure, a critical blocker or a worsening condition can trigger earlier escalation. Routine checks run locally. Receiving an alert can use model quota. Run `hiai health check` for a read-only preview, `hiai health status` for incident progress, or `hiai health disable` to stop. [Details in Chinese](docs/health.md)
 
+If an escalation is blocked, check the original incident in the operations project's workbench. HIAI reconciles existing receipts by ticket. It can retry a verified local failure before submission without waiting for another message. The target and incident must still match. Rechecks do not increase the hourly count.
+
 ## Project notes
 
 The [workbench guide](docs/workbench.md), [team guide](docs/teams.md), [hook setup](docs/global-hooks.md) and [message semantics](docs/messaging.md) are in Chinese. HIAI takes inspiration from [HCOM](https://github.com/aannoo/hcom) and runs independently.

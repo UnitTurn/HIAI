@@ -90,6 +90,9 @@ fn label(version: Version) -> String {
 // the previous release's features under a new version number.
 fn body(v: Version) -> Option<&'static str> {
     match v {
+        Version::Preview([0, 9, 4, 3]) => Some(
+            "HIAI 0.9.4-pre.3 · 巡检升级受阻时会复核原负责人和原事件。本机短暂争用按原票据有限退避，有原件或结果不明时不重复投递。用 hiai health status 查看受阻原因与下次核验时间，hiai status <ID> 核对原记录，hiai read <ID> 按需补读，收到完整消息后可用 hiai ack <ID> 或 hiai reply <ID> -。本说明仅静默入箱，不唤醒会话，无需回复。",
+        ),
         Version::Preview([0, 9, 4, 2]) => Some(
             "HIAI 0.9.4-pre.2 · 巡检按办结证据排除无需催办的任务提示，未读记录保持原样。持续两轮的异常、已确认的新失败或关键阻断会在运维项目内升级。使用 hiai health status 查看轮次与升级结果。用 hiai status <ID> 核对投递，按需 hiai read <ID> 补读，完整消息可用 hiai ack <ID> 或 hiai reply <ID> -。本说明仅静默入箱，不唤醒会话，无需回复。",
         ),

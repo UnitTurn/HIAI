@@ -359,6 +359,11 @@ fn escalation_only_projects_the_current_operations_grant() {
     assert_eq!(view["incidents"][0]["id"], json!(event));
     assert_eq!(view["incidents"][0]["route"], "delivery_unknown");
     assert_eq!(view["incidents"][0]["delivery_state"], "unknown");
+    assert_eq!(view["incidents"][0]["receipt_state"], "unknown");
+    // A pre.2 snapshot has no scheduled recheck or diagnosed cause.
+    assert_eq!(view["incidents"][0]["retry_count"], 0);
+    assert!(view["incidents"][0]["retry_at_ms"].is_null());
+    assert!(view["incidents"][0]["blocked_reason"].is_null());
     for marker in [
         &other,
         &ticket.to_string(),
@@ -385,6 +390,68 @@ fn escalation_only_projects_the_current_operations_grant() {
                 .contains(&event.to_string())
         );
     }
+    // Two incidents may share one private ticket. Only their separate
+    // event IDs and the public recovery information reach the operator.
+    let mut recovery = state.clone();
+    let rows = recovery["last"]["escalation"]["incidents"]
+        .as_array_mut()
+        .unwrap();
+    let first = &mut rows[0];
+    first["state"] = json!("blocked");
+    first["lead"] = json!(vec![1u8; 32]);
+    first["message"] = Value::Null;
+    first["route"] = Value::Null;
+    first["blocked_reason"] = json!("local_busy");
+    first["retry_at_ms"] = json!(7250000);
+    first["retry_count"] = json!(2);
+    first["error"] = json!("private-error");
+    let mut second = first.clone();
+    second["id"] = json!(Uuid::new_v4());
+    second["code"] = json!("offline");
+    second["count"] = json!(1);
+    rows.push(second);
+    save(&recovery);
+    let result = snapshot(&ops);
+    assert_eq!(result["escalation"]["blocked"], 2);
+    assert_eq!(result["escalation"]["max_rounds"], 2);
+    let items = result["escalation"]["incidents"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_ne!(items[0]["id"], items[1]["id"]);
+    for item in items {
+        assert_eq!(item["blocked_reason"], "local_busy");
+        assert_eq!(item["retry_at_ms"], 7250000);
+        assert_eq!(item["retry_count"], 2);
+        assert!(item["route"].is_null());
+        assert!(item["delivery_state"].is_null());
+        for key in [
+            "message_id",
+            "ticket",
+            "lead",
+            "project",
+            "rows",
+            "hourly",
+            "error",
+        ] {
+            assert!(item.get(key).is_none(), "{key} in recovery projection");
+        }
+    }
+    assert!(!result.to_string().contains(&ticket.to_string()));
+    assert!(!result.to_string().contains("private-error"));
+    assert!(snapshot(&other)["escalation"].is_null());
+    assert_eq!(board.api(path, "", Value::Null).0, 404);
+    assert_eq!(fs::read_to_string(&file).unwrap(), recovery.to_string());
+
+    let original = &mut recovery["last"]["escalation"]["incidents"][0];
+    original["blocked_reason"] = json!("outcome_unknown");
+    original["retry_at_ms"] = Value::Null;
+    save(&recovery);
+    let uncertain = snapshot(&ops);
+    assert_eq!(
+        uncertain["escalation"]["incidents"][0]["blocked_reason"],
+        "outcome_unknown"
+    );
+    assert!(uncertain["escalation"]["incidents"][0]["retry_at_ms"].is_null());
+    shared_escalation_receipts(&lab, &root, &file, recovery, &team);
     let incident = &mut state["last"]["escalation"]["incidents"][0];
     incident["state"] = json!("closed");
     incident["closed_ms"] = json!(7202000);
@@ -405,6 +472,128 @@ fn escalation_only_projects_the_current_operations_grant() {
     save(&state);
     ui.ok("/api/project", "", json!({"op":"detach","id":ops}));
     assert_eq!(ui.api(path, &ops, Value::Null).0, 400);
+}
+
+// Reuse the two synthetic events and the enrolled, disposable desktop from
+// the grant test. There is just one operator alert for both events.
+fn shared_escalation_receipts(lab: &Lab, root: &Path, file: &Path, mut state: Value, team: &Value) {
+    let project = state["target"]["project"].as_str().unwrap().to_owned();
+    let lead = team["team"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "lead")
+        .unwrap();
+    let address = lead["address"].as_str().unwrap();
+    let peer = address.strip_prefix("codex:").unwrap();
+    let run = |recipient: bool, args: &[&str]| {
+        let mut cmd = cli(lab.home.path());
+        if recipient {
+            cmd.env("CODEX_THREAD_ID", peer);
+        }
+        let out = cmd.arg("--project").arg(root).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let rows = state["last"]["escalation"]["incidents"]
+        .as_array_mut()
+        .unwrap();
+    let ticket = rows[0]["ticket"].as_str().unwrap().to_owned();
+    let key = format!("hiai-health-lead-{ticket}");
+    let sent = run(
+        false,
+        &[
+            "send",
+            "@lead",
+            "private-test-alert",
+            "--kind",
+            "alert",
+            "--no-push",
+            "--key",
+            &key,
+        ],
+    );
+    let id = sent["id"].as_str().unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        root.join(".hiai/mail.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .unwrap();
+    // Model the original hook signal on this fixture only. The application
+    // creates the grant, operator, recipient and message binding snapshots.
+    assert_eq!(
+        db.execute(
+            "UPDATE messages SET route='hook_signal' WHERE id=? AND read_at IS NULL",
+            [id]
+        )
+        .unwrap(),
+        1
+    );
+    for row in rows {
+        row["lead"] = json!({"project":project,"role":"lead","address":address,"binding":lead["binding_token"]});
+        row["message"] = json!(id);
+        row["route"] = json!("hook_signal");
+        row["state"] = json!("escalated");
+        row["blocked_reason"] = Value::Null;
+        row["retry_at_ms"] = Value::Null;
+    }
+    let save = |value: &Value| fs::write(file, value.to_string()).unwrap();
+    save(&state);
+    let verify = |expected: [&str; 2]| {
+        let before = fs::read(file).unwrap();
+        let evidence = || {
+            db.query_row(
+                "SELECT route,read_at,(SELECT count(*) FROM messages) FROM messages WHERE id=?",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        let original = evidence();
+        let data = lab.ui.ok("/api/escalation", &project, Value::Null);
+        let entries = data["escalation"]["incidents"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        for (item, status) in entries.iter().zip(expected) {
+            assert_eq!(item["receipt_state"], status);
+            assert_eq!(item["route"], "hook_signal");
+            assert_eq!(item["delivery_state"], "pending");
+            assert_eq!(item["state"], "escalated");
+            assert!(item.get("message_id").is_none() && item.get("read_at").is_none());
+        }
+        let wire = data.to_string();
+        for marker in [
+            id,
+            &ticket,
+            peer,
+            "private-test-alert",
+            "private-test-reply",
+        ] {
+            assert!(!wire.contains(marker));
+        }
+        assert_eq!(original, evidence());
+        assert_eq!(before, fs::read(file).unwrap());
+        original.1
+    };
+    assert!(verify(["unread"; 2]).is_none());
+    let ack = run(true, &["ack", id]);
+    assert_eq!(
+        verify(["read"; 2]).unwrap(),
+        ack["read_ms"].as_i64().unwrap()
+    );
+    run(true, &["reply", id, "private-test-reply", "--no-push"]);
+    verify(["replied"; 2]);
+    state["last"]["escalation"]["incidents"][0]["message"] = json!(Uuid::new_v4());
+    save(&state);
+    verify(["unknown", "replied"]);
+    state["last"]["escalation"]["incidents"][1]["lead"]["binding"] = json!(Uuid::new_v4());
+    save(&state);
+    verify(["unknown"; 2]);
 }
 
 #[test]

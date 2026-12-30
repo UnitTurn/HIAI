@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 // A local lock conflict says nothing about identity or host submission.
 // Never discard a ticket just because the owning team is still busy.
-fn contended(error: &anyhow::Error) -> bool {
+pub(crate) fn contended(error: &anyhow::Error) -> bool {
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     matches!(
         error.downcast_ref::<std::fs::TryLockError>(),

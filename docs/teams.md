@@ -5,7 +5,7 @@
 HIAI 的可执行文件内嵌 Web 界面和团队模板，不需要 Node.js、Python 或独立 Web 服务。运行 `hiai ui --all` 可在[项目库](workbench.md)新建和接入项目。启动团队前请先登录 Codex 和 Antigravity CLI。本机验证使用 Codex 桌面版程序和 `agy` 1.6.4，其它版本的协议可能有差别。
 
 ```powershell
-$hiai = 'D:\tools\HIAI-0.9.4-pre.2\hiai.exe'
+$hiai = 'D:\tools\HIAI-0.9.4-pre.3\hiai.exe'
 Set-Location -LiteralPath 'D:\work\example'
 & $hiai team init
 & $hiai ui

@@ -13,7 +13,7 @@ hiai inbox --silent
 
 发行说明按 `info`、`silent=true` 记录，不进入普通未读队列，不推送、不引导、不唤醒，也不调用模型或托管执行器。无需回复。
 
-0.9.4-pre.2 的静默说明介绍办结提示的免催办条件和持续异常升级。运行 `hiai health status` 可核对事件轮次与升级结果。运行中的巡检仅在需要行动时另发 `alert`，静默说明本身不会触发升级。
+0.9.4-pre.2 的静默说明介绍办结提示的免催办条件和持续异常升级。0.9.4-pre.3 增加受阻升级的原票据复核、退避与结果不明时的处理说明。运行 `hiai health status` 可核对事件轮次、受阻原因、下次核验和升级结果。运行中的巡检仅在需要行动时另发 `alert`，静默说明本身不会触发升级。
 
 ## 识别升级
 
@@ -35,7 +35,7 @@ hiai inbox --silent
 cargo test --offline --locked -j 1 --bin hiai daemon::release_notices::tests::current_release_has_matching_copy_and_parseable_entries_without_fallback -- --exact --test-threads=1
 ```
 
-确认输出为 `1 passed`。若输出 `0 tests`，请检查测试名称，不能据此放行。测试直接读取 `env!("CARGO_PKG_VERSION")`，查找该版本的内置说明。缺少文案、内容为空、版本前缀不匹配或缺少可用命令入口都会导致测试失败。0.9.4-pre.2 检查 `hiai health status`、`hiai status <ID>`、`hiai read <ID>`、`hiai ack <ID>` 和 `hiai reply <ID> -`。测试用合成消息编号替换占位符，仅解析参数。未来版本若调整入口，应同步更新受审文案和测试中的入口示例。
+确认输出为 `1 passed`。若输出 `0 tests`，请检查测试名称，不能据此放行。测试直接读取 `env!("CARGO_PKG_VERSION")`，查找该版本的内置说明。缺少文案、内容为空、版本前缀不匹配或缺少可用命令入口都会导致测试失败。0.9.4-pre.3 检查 `hiai health status`、`hiai status <ID>`、`hiai read <ID>`、`hiai ack <ID>` 和 `hiai reply <ID> -`。测试用合成消息编号替换占位符，仅解析参数。未来版本若调整入口，应同步更新受审文案和测试中的入口示例。
 
 运行时另有保护。即使跳过发布前检查，缺少当前版本文案时，后台只记录版本基线，不创建发送批次。处理中会再次检查版本与文案，写入时只取当前版本的固定文本，绝不使用上一版说明。测试中的缺文案分支在临时目录验证这一基线行为，不启动真实后台或向项目发信。
 

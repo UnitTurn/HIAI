@@ -27,6 +27,9 @@ impl Schedule {
 
     fn next(s: &State, at: i64, daemon: bool) -> Self {
         let mut delay = due(s, at);
+        if let Some(deadline) = escalation::deadline(s) {
+            delay = delay.min(deadline.saturating_sub(at));
+        }
         let mut quiet = 0;
         if daemon {
             if let Some(receipt) = &s.receipt {
@@ -69,6 +72,7 @@ fn tick(ports: Option<Ports>, at: i64) -> Result<Option<Schedule>> {
         return Ok(None);
     }
     escalation::restore(&profile, &mut s)?;
+    escalation::recover(&profile, &mut s, ports, at)?;
     if !daemon && activity {
         return Ok(Some(Schedule::next(&s, at, false)));
     }

@@ -2,16 +2,17 @@ use super::*;
 use crate::identity::{Host, Peer};
 use std::{fs, process::Command};
 
-const NEW: Version = Version::Preview([0, 9, 4, 2]);
-const OLD: Version = Version::Preview([0, 9, 4, 1]);
+const NEW: Version = Version::Preview([0, 9, 4, 3]);
+const OLD: Version = Version::Preview([0, 9, 4, 2]);
 
 #[test]
 fn preview_is_an_independent_upgrade_and_reads_legacy_watermarks() -> Result<()> {
     assert!(version("0.9.3")? < OLD);
-    assert_eq!(version("0.9.4-pre.1")?, OLD);
-    assert_eq!(version("0.9.4-pre.2")?, NEW);
+    assert!(version("0.9.4-pre.1")? < OLD);
+    assert_eq!(version("0.9.4-pre.2")?, OLD);
+    assert_eq!(version("0.9.4-pre.3")?, NEW);
     let final_release = version("0.9.4")?;
-    assert!(OLD < NEW && NEW < version("0.9.4-pre.3")?);
+    assert!(OLD < NEW && NEW < version("0.9.4-pre.4")?);
     assert!(version("0.9.4-pre.2")? < version("0.9.4-pre.10")?);
     assert!(version("0.9.4-pre.4294967295")? < final_release);
     for bad in [
@@ -36,8 +37,8 @@ fn preview_is_an_independent_upgrade_and_reads_legacy_watermarks() -> Result<()>
     stage(&dir, NEW, Some(OLD))?;
     let staged = load(&dir)?.unwrap();
     assert!(staged.upgrade);
-    assert_eq!(serde_json::to_value(staged.highest)?, json!([0, 9, 4, 2]));
-    assert_eq!(status(&dir).unwrap()["version"], "0.9.4-pre.2");
+    assert_eq!(serde_json::to_value(staged.highest)?, json!([0, 9, 4, 3]));
+    assert_eq!(status(&dir).unwrap()["version"], "0.9.4-pre.3");
     stage(&dir, OLD, Some(NEW))?;
     assert_eq!(load(&dir)?.unwrap().highest, NEW);
     stage(&dir, final_release, Some(NEW))?;
@@ -370,7 +371,7 @@ fn global_upgrade_silent_once_across_projects_crash_and_downgrade() -> Result<()
     process(&dir, &profile, NEW)?;
     assert_eq!(
         status(&dir).unwrap(),
-        json!({"version":"0.9.4-pre.2","written":2,"skipped":4,"pending":0,"state":"complete"})
+        json!({"version":"0.9.4-pre.3","written":2,"skipped":4,"pending":0,"state":"complete"})
     );
     let (late, _) = project(&home, "late", "lead", Host::Codex)?;
     stage(&dir, OLD, Some(NEW))?;

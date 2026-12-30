@@ -185,6 +185,9 @@ fn project_escalation(mut data: Value) -> Value {
         return Value::Null;
     };
     rows.retain_mut(|row| {
+        if !row.is_object() {
+            return false;
+        }
         keep(
             row,
             &[
@@ -196,13 +199,47 @@ fn project_escalation(mut data: Value) -> Value {
                 "reason",
                 "route",
                 "delivery_state",
+                "receipt_state",
                 "target_pinned",
+                "blocked_reason",
+                "retry_at_ms",
+                "retry_count",
                 "first_ms",
                 "last_ms",
                 "closed_ms",
             ],
         );
-        row.is_object()
+        // Only the health projection can attest a receipt. Never derive it
+        // from the transport phase or expose the evidence behind it.
+        if !matches!(
+            row["receipt_state"].as_str(),
+            Some("read" | "replied" | "unread" | "unknown")
+        ) {
+            row["receipt_state"] = json!("unknown");
+        }
+        // A diagnostic is a public category, never the stored exception or
+        // its context. Treat unrecognized values like a pre.2 snapshot.
+        if !matches!(
+            row["blocked_reason"].as_str(),
+            Some(
+                "local_busy"
+                    | "local_unavailable"
+                    | "target_invalid"
+                    | "ticket_conflict"
+                    | "outcome_unknown"
+                    | "missing_target"
+                    | "evidence_unavailable"
+            )
+        ) {
+            row["blocked_reason"] = Value::Null;
+        }
+        if !matches!(row["retry_at_ms"].as_i64(), Some(1..=8_640_000_000_000_000)) {
+            row["retry_at_ms"] = Value::Null;
+        }
+        if !matches!(row["retry_count"].as_u64(), Some(0..=9_007_199_254_740_991)) {
+            row["retry_count"] = Value::Null;
+        }
+        true
     });
     data
 }

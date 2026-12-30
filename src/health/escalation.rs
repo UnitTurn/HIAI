@@ -3,6 +3,11 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+mod resume;
+#[cfg(test)]
+mod resume_tests;
+use resume::Block;
+pub(super) use resume::{deadline, recover};
 #[cfg(test)]
 mod tests;
 
@@ -82,10 +87,21 @@ struct Incident {
     ticket: Option<Uuid>,
     route: Option<String>,
     message: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocked_reason: Option<Block>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_at_ms: Option<i64>,
+    #[serde(default)]
+    retry_count: u8,
+    #[serde(default)]
+    lookup_only: bool,
     // A saved intent permits reconciliation only. Only this observation
     // can authorize a new mailbox insertion for the same evidence.
     #[serde(skip)]
     confirmed: bool,
+    // Only computed on a read-only status query, never a recovery input.
+    #[serde(skip)]
+    receipt_state: escalation_io::ReceiptState,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -121,7 +137,12 @@ impl Incident {
             ticket: None,
             route: None,
             message: None,
+            blocked_reason: None,
+            retry_at_ms: None,
+            retry_count: 0,
+            lookup_only: false,
             confirmed: false,
+            receipt_state: Default::default(),
         }
     }
 
@@ -130,6 +151,7 @@ impl Incident {
         self.closed_ms = Some(at);
         self.rows.clear();
         self.hourly.clear();
+        self.retry_at_ms = None;
         // A closed event may still have a receipt to reconcile. allows()
         // never grants a recovery or a late delivery for a closed event.
         self.confirmed = false;
@@ -145,8 +167,11 @@ impl Incident {
         let was_pending = self.state == Stage::Pending;
         self.state = Stage::Blocked;
         self.confirmed = false;
+        let missing = self.blocked_reason.is_none();
+        self.blocked_reason.get_or_insert(Block::MissingTarget);
+        self.retry_at_ms = None;
         let orphan = self.message.is_none() && self.route.is_none() && self.ticket.take().is_some();
-        was_pending || orphan
+        was_pending || orphan || missing
     }
 
     fn observe(
@@ -200,21 +225,35 @@ impl Incident {
         } else {
             None
         };
-        if let Some(reason) = reason {
+        let was_pending = self.state == Stage::Pending;
+        if let Some(reason) = reason
+            && self.state != Stage::Blocked
+        {
             self.reason = Some(reason);
             if self.lead.is_some() && !matches!(self.state, Stage::Pending | Stage::Blocked) {
                 self.ticket = Some(batch);
                 self.route = None;
                 self.message = None;
+                self.retry_at_ms = None;
+                self.retry_count = 0;
+                self.lookup_only = false;
+                self.blocked_reason = None;
             }
             self.state = Stage::Pending;
             self.block_unpinned();
         }
-        self.confirmed = self.state == Stage::Pending;
+        self.confirmed = self.state == Stage::Pending && (!was_pending || hour);
     }
 }
 
 impl Book {
+    pub(super) fn projects(&self) -> impl Iterator<Item = &str> {
+        self.incidents
+            .iter()
+            .filter(|i| i.state != Stage::Closed)
+            .filter_map(|i| i.project.as_deref())
+    }
+
     pub(super) fn deliveries(&self, project: &str) -> Vec<i64> {
         self.incidents
             .iter()
@@ -263,7 +302,9 @@ impl Book {
         let unseen = |project: Option<&String>, code| {
             project.is_some_and(|p| {
                 scan.registry_failed
-                    || (code != Code::Project && scan.unobserved.contains(p))
+                    || (scan.unobserved.contains(p)
+                        && (code != Code::Project
+                            || scan.registered.as_ref().is_some_and(|g| !g.contains(p))))
                     || (code == Code::Blocker && scan.unverified_blockers.contains(p))
             })
         };
@@ -274,9 +315,20 @@ impl Book {
                 next.push(item);
                 continue;
             }
+            // Withdrawal makes the source unverifiable, never resolved.
+            // Preserve the incident and any receipt, but end all timers.
+            if item
+                .project
+                .as_ref()
+                .is_some_and(|id| scan.revoked.contains(id))
+            {
+                item.block(Block::TargetInvalid, at, false);
+                next.push(item);
+                continue;
+            }
             let unobserved = unseen(item.project.as_ref(), item.code);
             if unobserved || (activity && !matches!(item.code, Code::Delivery | Code::Blocker)) {
-                if hour && unobserved {
+                if hour && unobserved && !(item.state == Stage::Blocked && item.ticket.is_some()) {
                     item.rounds = 0;
                     item.hourly.clear();
                 }
@@ -332,9 +384,6 @@ impl Book {
                 }
                 Incident::new(issue, at, pin)
             };
-            if hour && item.state == Stage::Blocked && item.lead.is_some() {
-                item.state = Stage::Pending;
-            }
             let batch = *batches.entry(item.lead).or_insert_with(Uuid::new_v4);
             item.observe(issue, rows, at, hour, batch, legacy);
             next.push(item);
@@ -369,10 +418,31 @@ pub(super) fn plan(
     let last = state.last.as_ref();
     let previous = last.map(Snapshot::baseline).unwrap_or_default();
     let before = last.and_then(|s| s.escalation.as_ref());
+    report.retain_unobserved(profile, &previous, before);
     let mut book = before.cloned().unwrap_or_default();
-    book.advance(report, activity, &previous, || {
-        escalation_io::recipient(profile, &state.target).ok()
-    });
+    let mut unavailable = None;
+    book.advance(
+        report,
+        activity,
+        &previous,
+        || match escalation_io::recipient(profile, &state.target) {
+            Ok(lead) => Some(lead),
+            Err(error) => {
+                let reason = Block::classify(&error);
+                if matches!(reason, Block::LocalBusy | Block::LocalUnavailable) {
+                    unavailable = Some(reason);
+                }
+                None
+            }
+        },
+    );
+    if let Some(reason) = unavailable {
+        for event in book.incidents.iter_mut().filter(|i| {
+            i.lead.is_none() && i.first_ms == report.checked_ms && i.state != Stage::Closed
+        }) {
+            event.blocked_reason = Some(reason);
+        }
+    }
     let changed = before != Some(&book);
     report.escalation = Some(book);
     changed
@@ -437,26 +507,45 @@ fn settle(profile: &Profile, state: &mut State, after_scan: bool) -> Result<()> 
         .filter(|i| i.state == Stage::Pending)
         .filter_map(|i| i.ticket)
         .collect::<BTreeSet<_>>();
-    let current = escalation_io::recipient(profile, &state.target).ok();
+    let current = escalation_io::recipient(profile, &state.target);
     for ticket in tickets {
         let selected = |i: &Incident| i.ticket == Some(ticket) && i.state == Stage::Pending;
         let id = ticket.to_string();
-        let send = || -> Result<Option<Receipt>> {
+        let send = || -> Result<Option<Receipt>, Block> {
             let events = book
                 .incidents
                 .iter()
                 .filter(|i| selected(i))
                 .collect::<Vec<_>>();
-            let lead = current.as_ref().context("缺少原升级目标")?;
+            let lead = current.as_ref().map_err(Block::classify)?;
             let pin = LeadPin::of(lead);
-            ensure!(events.iter().all(|i| i.lead == Some(pin)), "升级目标不一致");
-            if let Some(receipt) = escalation_io::lookup(profile, &state.target, lead, &id)? {
+            if !events.iter().all(|i| i.lead == Some(pin)) {
+                return Err(Block::TargetInvalid);
+            }
+            if let Some(receipt) = escalation_io::lookup(profile, &state.target, lead, &id)
+                .map_err(|e| Block::classify(&e))?
+            {
+                if events.iter().any(|i| {
+                    i.message
+                        .is_some_and(|m| m.to_string() != receipt.message_id)
+                }) {
+                    return Err(Block::TicketConflict);
+                }
                 return Ok(Some(receipt));
+            }
+            if book
+                .incidents
+                .iter()
+                .any(|i| i.ticket == Some(ticket) && i.no_new_mail())
+            {
+                return Err(Block::OutcomeUnknown);
             }
             if !after_scan || !events.iter().all(|i| i.confirmed) {
                 return Ok(None);
             }
-            escalation_io::send(profile, &state.target, lead, &id, &text(&events), now()).map(Some)
+            escalation_io::send(profile, &state.target, lead, &id, &text(&events), now())
+                .map(Some)
+                .map_err(|e| Block::classify(&e))
         };
         let result = send();
         if matches!(result, Ok(None)) {
@@ -466,11 +555,10 @@ fn settle(profile: &Profile, state: &mut State, after_scan: bool) -> Result<()> 
         for i in book.incidents.iter_mut().filter(|i| selected(i)) {
             i.confirmed = false;
             if let Ok(Some(r)) = &result {
-                i.route = Some(status::code(&r.route).to_owned());
-                i.message = Uuid::parse_str(&r.message_id).ok();
-                i.state = Stage::Escalated;
-            } else {
-                i.state = Stage::Blocked;
+                i.record_receipt(r);
+            } else if let Err(reason) = result {
+                // A pure pending intent was never authorised for replay.
+                i.block(reason, now(), after_scan);
             }
         }
     }
@@ -484,7 +572,9 @@ pub(super) fn refresh(profile: &Profile, state: &mut State) {
     let Some(book) = state.last.as_mut().and_then(|s| s.escalation.as_mut()) else {
         return;
     };
-    let mut cache = BTreeMap::new();
+    for i in &mut book.incidents {
+        i.receipt_state = Default::default();
+    }
     if !book.incidents.iter().any(|i| i.ticket.is_some()) {
         return;
     }
@@ -492,23 +582,38 @@ pub(super) fn refresh(profile: &Profile, state: &mut State) {
         return;
     };
     let pin = LeadPin::of(&lead);
+    let tickets = book
+        .incidents
+        .iter()
+        .filter(|i| i.lead == Some(pin) && !i.id.is_nil())
+        .filter_map(|i| i.ticket)
+        .collect::<BTreeSet<_>>();
+    if tickets.is_empty() {
+        return;
+    }
+    let Ok(cache) = escalation_io::projected_receipts(profile, &state.target, &lead, tickets)
+    else {
+        return;
+    };
     for i in &mut book.incidents {
-        let Some(ticket) = i.ticket.filter(|_| i.lead == Some(pin)) else {
+        let Some(ticket) = i.ticket.filter(|_| i.lead == Some(pin) && !i.id.is_nil()) else {
             continue;
         };
-        let receipt = cache.entry(ticket).or_insert_with(|| {
-            escalation_io::lookup(profile, &state.target, &lead, &ticket.to_string())
-                .ok()
-                .flatten()
-        });
-        if let Some(r) = receipt.as_ref()
+        if let Some((r, read)) = cache.get(&ticket)
             && let Ok(id) = Uuid::parse_str(&r.message_id)
             && i.message.is_none_or(|m| m == id)
         {
+            // A closed sibling may share an old ticket but have been
+            // resolved before the alert was issued for the remaining item.
+            if i.message == Some(id) {
+                i.receipt_state = *read;
+            }
             i.route = Some(status::code(&r.route).into());
             i.message = Some(id);
-            if i.state != Stage::Closed {
+            if i.state != Stage::Closed && i.blocked_reason != Some(Block::TargetInvalid) {
                 i.state = Stage::Escalated;
+                i.blocked_reason = None;
+                i.retry_at_ms = None;
             }
         }
     }
@@ -525,7 +630,10 @@ pub(super) fn view(book: Option<&Book>, local: bool) -> Value {
                 "id":i.id,"code":i.code,"count":i.count,"rounds":i.rounds,"state":i.state,
                 "reason":i.reason,"route":i.route.as_deref().map(status::code),
                 "delivery_state":i.route.as_deref().map(|s|status::get(s).phase.as_str()),
+                "receipt_state":i.receipt_state,
                 "target_pinned":i.lead.is_some(),
+                "blocked_reason":i.blocked_reason,
+                "retry_at_ms":i.retry_at_ms,"retry_count":i.retry_count,
                 "first_ms":i.first_ms,"last_ms":i.last_ms,"closed_ms":i.closed_ms
             });
             if local {

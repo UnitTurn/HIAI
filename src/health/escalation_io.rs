@@ -2,6 +2,10 @@
 //! The caller durably records both targets and its event UUID before calling.
 use super::*;
 
+mod failure;
+use failure::Reason;
+pub(super) use failure::cause;
+
 #[cfg(test)]
 pub(super) mod fixture;
 #[cfg(test)]
@@ -16,12 +20,41 @@ fn valid_id(s: &str) -> bool {
 }
 
 fn key(id: &str) -> Result<String> {
-    ensure!(valid_id(id), INVALID);
+    if !valid_id(id) {
+        return Err(Reason::Conflict.wrap(anyhow::anyhow!(INVALID)));
+    }
     Ok(format!("{PREFIX}{id}"))
 }
 
+// Library::resolve deliberately hides the difference between an absent
+// grant and one that cannot be decoded. Only a verified absence indicates
+// revocation. Do not use an unreadable grant to choose a different target.
+fn target_error(profile: &Profile, ops: &Target, e: anyhow::Error) -> anyhow::Error {
+    if let Ok(id) = Uuid::parse_str(&ops.project)
+        && !id.is_nil()
+        && id.to_string() == ops.project
+        && profile.grant(id).is_none()
+        && profile
+            .grants()
+            .join(format!("{id}.json"))
+            .try_exists()
+            .ok()
+            != Some(false)
+    {
+        return Reason::Unavailable.wrap(e);
+    }
+    Reason::Invalid.wrap(e)
+}
+
+fn registered(profile: &Profile, root: &Path, ops: &Target) -> Result<()> {
+    if profile.registered_id(root).as_ref() != Some(&ops.project) {
+        return Err(target_error(profile, ops, anyhow::anyhow!(BLOCKED)));
+    }
+    Ok(())
+}
+
 fn checked(profile: &Profile, ops: &Target) -> Result<(Store, Target)> {
-    let db = target_store(profile, ops)?;
+    let db = target_store(profile, ops).map_err(|e| target_error(profile, ops, e))?;
     let lead = resolve_target(profile, &db.root, "@lead")?;
     ensure!(
         lead.role == "lead"
@@ -61,18 +94,24 @@ fn checked(profile: &Profile, ops: &Target) -> Result<(Store, Target)> {
 pub(super) fn recipient(profile: &Profile, ops: &Target) -> Result<Target> {
     checked(profile, ops)
         .map(|(_, lead)| lead)
-        .map_err(|_| anyhow::anyhow!(BLOCKED))
+        .map_err(|e| Reason::Invalid.wrap(e))
 }
 
 fn fixed(profile: &Profile, ops: &Target, lead: &Target) -> Result<Store> {
-    let (db, current) = checked(profile, ops).map_err(|_| anyhow::anyhow!(BLOCKED))?;
-    ensure!(current == *lead, BLOCKED);
+    let (db, current) = checked(profile, ops).map_err(|e| Reason::Invalid.wrap(e))?;
+    if current != *lead {
+        return Err(Reason::Invalid.wrap(anyhow::anyhow!(BLOCKED)));
+    }
     Ok(db)
 }
 
 // An existing key with an inconsistent target is an error, never absence.
 // Do not load the body or infer acceptance from a read or a later reply.
 fn existing(db: &Store, lead: &Target, key: &str) -> Result<Option<Receipt>> {
+    inspect_ticket(db, lead, key).map_err(|e| Reason::Conflict.wrap(e))
+}
+
+fn inspect_ticket(db: &Store, lead: &Target, key: &str) -> Result<Option<Receipt>> {
     let _snapshot = db
         .conn
         .is_autocommit()
@@ -140,7 +179,60 @@ pub(super) fn lookup(
 ) -> Result<Option<Receipt>> {
     let key = key(id)?;
     let db = fixed(profile, ops, lead)?;
-    existing(&db, lead, &key).map_err(|_| anyhow::anyhow!(INVALID))
+    existing(&db, lead, &key)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ReceiptState {
+    #[default]
+    Unknown,
+    Unread,
+    Read,
+    Replied,
+}
+
+// Status and the workbench share one read-only snapshot. A protocol route
+// describes the original transport and never proves a personal receipt.
+pub(super) fn projected_receipts(
+    profile: &Profile,
+    ops: &Target,
+    lead: &Target,
+    tickets: std::collections::BTreeSet<Uuid>,
+) -> Result<std::collections::BTreeMap<Uuid, (Receipt, ReceiptState)>> {
+    let db = fixed(profile, ops, lead)?;
+    let tx = db.conn.unchecked_transaction()?;
+    let mut result = std::collections::BTreeMap::new();
+    let mut query = tx.prepare(
+        "SELECT m.read_at IS NOT NULL, EXISTS(
+            SELECT 1 FROM messages r WHERE r.parent=m.id AND r.seq>m.seq
+             AND r.sender=m.dest AND r.dest=m.sender)
+         FROM messages m WHERE m.id=? AND m.request_key=? AND m.dest=?",
+    )?;
+    for ticket in tickets {
+        let Ok(k) = key(&ticket.to_string()) else {
+            continue;
+        };
+        // Reuse the original operator, grant, kind, role, epoch and ID
+        // checks. An invalid ticket cannot supply evidence to another row.
+        let Ok(Some(receipt)) = existing(&db, lead, &k) else {
+            continue;
+        };
+        let state = query
+            .query_row(params![receipt.message_id, k, lead.address], |row| {
+                Ok(match (row.get::<_, bool>(0)?, row.get::<_, bool>(1)?) {
+                    (_, true) => ReceiptState::Replied,
+                    (true, false) => ReceiptState::Read,
+                    (false, false) => ReceiptState::Unread,
+                })
+            })
+            .unwrap_or_default();
+        result.insert(ticket, (receipt, state));
+    }
+    drop(query);
+    tx.commit()?;
+    ensure!(recipient(profile, ops)? == *lead, BLOCKED);
+    Ok(result)
 }
 
 pub(super) fn send(
@@ -151,8 +243,33 @@ pub(super) fn send(
     text: &str,
     at: i64,
 ) -> Result<Receipt> {
-    submit(profile, ops, lead, id, text, at)
-        .map_err(|_| anyhow::anyhow!("升级告警投递或归属未确认"))
+    let root = Library::new(None)
+        .and_then(|lib| lib.resolve(&ops.project))
+        .map_err(|e| target_error(profile, ops, e))?;
+    match crate::global::enrollment_lock(&root) {
+        Ok(enrollment) => send_locked(profile, ops, lead, id, text, at, vec![enrollment]),
+        Err(error) => {
+            lookup(profile, ops, lead, id)?.ok_or_else(|| Reason::Unavailable.wrap(error))
+        }
+    }
+}
+
+/// Recheck the same ticket after the monitor verified the source evidence.
+/// The caller transfers the original operations-project lock first,
+/// followed by the other source enrollment locks.
+pub(super) fn send_locked(
+    profile: &Profile,
+    ops: &Target,
+    lead: &Target,
+    id: &str,
+    text: &str,
+    at: i64,
+    enrollment: Vec<std::fs::File>,
+) -> Result<Receipt> {
+    if enrollment.is_empty() {
+        return Err(Reason::Unavailable.wrap(anyhow::anyhow!(BLOCKED)));
+    }
+    submit(profile, ops, lead, id, text, at, enrollment).map_err(|e| Reason::Unavailable.wrap(e))
 }
 
 fn submit(
@@ -162,38 +279,64 @@ fn submit(
     id: &str,
     text: &str,
     at: i64,
+    enrollment: Vec<std::fs::File>,
 ) -> Result<Receipt> {
     let key = key(id)?;
-    let root = Library::new(None)?.resolve(&ops.project)?;
-    let enrollment = crate::global::enrollment_lock(&root)?;
-    let _gate = team::gate(&root, false)?;
+    let root = Library::new(None)?
+        .resolve(&ops.project)
+        .map_err(|e| target_error(profile, ops, e))?;
+    // Even when local admission is busy, an original ticket still takes
+    // precedence. Never retry a write just to obtain the missing receipt.
+    let _gate = match team::gate(&root, false) {
+        Ok(gate) => gate,
+        Err(e) => return lookup(profile, ops, lead, id)?.ok_or(e),
+    };
     let checked = fixed(profile, ops, lead)?;
-    ensure!(checked.root == root, BLOCKED);
+    if checked.root != root {
+        return Err(Reason::Invalid.wrap(anyhow::anyhow!(BLOCKED)));
+    }
     if let Some(receipt) = existing(&checked, lead, &key)? {
         return Ok(receipt);
     }
     // An event in a different, replaced, closed or disabled configuration
     // is not an instruction to enqueue anything, even with a valid seat.
-    let state = read(profile)?.context(BLOCKED)?;
-    ensure!(state.target == *ops && active(&state, lead, id), BLOCKED);
+    let state = read(profile)?.ok_or_else(|| Reason::Invalid.wrap(anyhow::anyhow!(BLOCKED)))?;
+    if state.target != *ops || !active(&state, lead, id) {
+        return Err(Reason::Invalid.wrap(anyhow::anyhow!(BLOCKED)));
+    }
     let mut db = Store::open_registered(&root)?;
-    let op = team::operator_id(&db)?.context(BLOCKED)?;
+    let op =
+        team::operator_id(&db)?.ok_or_else(|| Reason::Invalid.wrap(anyhow::anyhow!(BLOCKED)))?;
     let dest: Peer = lead.address.parse()?;
-    ensure!(
-        profile.registered_id(&root).as_ref() == Some(&lead.project),
-        BLOCKED
-    );
+    registered(profile, &root, ops)?;
     let result =
         mailbox::send_escalation(&mut db, op, dest, text.to_owned(), key.clone(), enrollment);
-    // A post-commit error still leaves the persistent ticket authoritative.
-    let mut receipt = existing(&db, lead, &key)?.context(INVALID)?;
-    if let Ok(v) = result {
-        ensure!(v["id"] == receipt.message_id, INVALID);
-        if v["duplicate"] == false {
-            receipt.at_ms = at;
+    reconcile(result, existing(&db, lead, &key), at)
+}
+
+// Positive evidence of the original wins over a lost or ambiguous result.
+// Only a failed pre-commit call plus a successful empty lookup can retain
+// a retryable local error. Failed reconciliation is never proof of absence.
+fn reconcile(result: Result<Value>, original: Result<Option<Receipt>>, at: i64) -> Result<Receipt> {
+    match original {
+        Ok(Some(mut receipt)) => {
+            if let Ok(v) = result {
+                if v["id"] != receipt.message_id {
+                    return Err(Reason::Conflict.wrap(anyhow::anyhow!(INVALID)));
+                }
+                if v["duplicate"] == false {
+                    receipt.at_ms = at;
+                }
+            }
+            Ok(receipt)
         }
+        Ok(None) => match result {
+            Ok(_) => Err(Reason::Unknown.wrap(anyhow::anyhow!(INVALID))),
+            Err(e) => Err(Reason::Unavailable.wrap(e)),
+        },
+        Err(e) if cause(&e) == "ticket_conflict" => Err(e),
+        Err(e) => Err(Reason::Unknown.wrap(e)),
     }
-    Ok(receipt)
 }
 
 fn active(state: &State, lead: &Target, batch: &str) -> bool {
@@ -228,17 +371,16 @@ pub(crate) fn retry_allowed(db: &Store, dest: Peer, id: &str) -> Result<bool> {
     let Some(state) = read(&profile)? else {
         return Ok(false);
     };
-    if profile.registered_id(&db.root).as_ref() != Some(&state.target.project) {
+    if failure::recheck(registered(&profile, &db.root, &state.target))?.is_none() {
         return Ok(false);
     }
-    let Ok(lead) = recipient(&profile, &state.target) else {
+    let Some(lead) = failure::recheck(recipient(&profile, &state.target))? else {
         return Ok(false);
     };
     if lead.address != dest.to_string() || !active(&state, &lead, batch) {
         return Ok(false);
     }
-    Ok(existing(db, &lead, &request)
-        .ok()
+    Ok(failure::recheck(existing(db, &lead, &request))?
         .flatten()
         .is_some_and(|r| r.message_id == id && status::get(&r.route).phase != "unknown"))
 }

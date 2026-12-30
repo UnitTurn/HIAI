@@ -60,13 +60,24 @@ hiai daemon start
 - 首次观察时固定升级目标。每个事件只保存由项目登记、角色、原会话和绑定代次计算的指纹。发送和恢复前复核运维与负责人两处绑定，并用当前核实的身份比对指纹。缺少有效目标时记录缺失，之后出现的绑定不会接收旧事件。只有新事件可以选择新的有效负责人。
 - 先持久化升级编号，再按同一编号查找已入库的通知。重启时即使尚未到达下次小时检查，也会核对待确认票据，把已入库通知的原编号和路由写回本机状态。查不到原通知时，须重新核实异常仍在才允许写入。只有能确认未提交的投递可进入原有恢复流程。投递结果未知时不重投。
 
+### 升级受阻时如何恢复
+
+从 0.9.4-pre.3 起，启动时会检查上一版本留下的受阻升级。只处理有固定负责人、原事件证据和原票据的 `blocked` 记录。只有 `pending` 意图而找不到原通知时，启动本身不会发出通知。
+
+1. 在原运维项目登记锁内核对原运维角色、负责人和绑定代次，按原操作员与原票据查找通知。已有记录只核对原消息编号和路由。曾记录提交结果、同键归属冲突或结果不明确时，即使查不到原件也不会再投。
+2. 确认未入库后，只检查该票据涉及的来源项目。原项目和原证据仍满足条件，才以同一票据提交一次。多项异常共用一张票据时，已解决项关闭，仍有效的项合成一条提醒。暂时读不到来源时保留待核状态，不推断已恢复。
+3. 本机短暂争用或读取受阻时，依次在约 2、5、15、45、120 秒后重核。次数和下次时间写入用户状态，重启不重置。定向核验不推进小时轮次，不依赖下一条业务消息。五次用尽后停止额外计时，后续正常小时巡检仍可复核持续的临时故障。
+
+登记文件仍在但暂时无法读取时，巡检保留此前的异常计数和记录序号。恢复读取后，同一未解异常不会再次触发运维告警。确认登记已撤销时，原项目未结事件显示为 `blocked` 和 `target_invalid`，停止定向核验并保留原事件号。撤销只说明失去核验权限，不能据此认定业务问题已经解决。
+
 ### 查看升级结果
 
 运行以下命令查看当前用户的事件。工作台仅在已获授权的运维项目管理页展示脱敏概要，匿名看板不提供此信息。
 
 ```powershell
 $health = hiai health status | ConvertFrom-Json
-$health.escalation.incidents | Format-Table id,code,count,rounds,state,reason,route,delivery_state
+$health.escalation.incidents | Format-Table id,code,count,rounds,state,receipt_state,route,delivery_state
+$health.escalation.incidents | Where-Object state -eq 'blocked' | Format-Table id,blocked_reason,retry_count,retry_at_ms
 ```
 
 | 字段 | 含义 |
@@ -75,8 +86,13 @@ $health.escalation.incidents | Format-Table id,code,count,rounds,state,reason,ro
 | `state` | `watching` 观察中，`pending` 等待确认，`blocked` 无法确认目标或投递，`escalated` 已发起升级，`closed` 原问题已关闭 |
 | `reason` | `persistent` 连续两轮，`worsened` 数量增加，`new_failure` 新确认的投递异常，`critical` 关键阻断 |
 | `target_pinned` | 首次观察时是否固定有效负责人，不保证当前仍可投递 |
+| `blocked_reason` | `missing_target` 未固定原目标，`target_invalid` 身份或授权失效，`local_busy` 本机资源正忙，`local_unavailable` 本机暂不可用，`evidence_unavailable` 无法核实待办证据，`ticket_conflict` 原票据冲突，`outcome_unknown` 不能确认是否提交。旧记录缺少原因时无法据此确定故障来源 |
+| `retry_count`、`retry_at_ms` | 已执行的定向重试次数和下次核验时间。首次接管计 0 次，空时间表示没有额外计时 |
 | `route`、`delivery_state` | 升级通知本身的原路由与投递阶段。待重试、明确失败、离线和结果未知均不能认定已收到 |
+| `receipt_state` | 原通知的实际处理情况。`unread` 尚未签收，`read` 已签收，`replied` 已原路答复，`unknown` 无法核实 |
 | `message_id` | 仅本机 CLI 显示的升级通知编号，便于用 `hiai status <ID>` 核对。入库不代表签收 |
+
+判断负责人是否已签收，请看 `receipt_state`。例如 `route=hook_signal` 和 `receipt_state=read` 表示原通知走本地钩子，负责人随后已签收。多项事件共用一条通知时，只核对同一条原件。当前登记、收件人绑定代次、票据或消息编号无法核实时显示未知。查询不会改写消息、告警状态或投递路径，也不会触发补投。
 
 状态保留最近 32 个关闭事件。列表优先显示未关闭事件，最多 96 项，超出部分计入 `omitted`。当某类记录超过 512 条时，连续性判断保留最早和最新各 256 条作为依据，异常总数仍按全部记录统计。
 

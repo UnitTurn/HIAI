@@ -13,7 +13,7 @@ use anyhow::{Result, ensure};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddrV4, TcpStream},
     time::{Duration, Instant},
@@ -98,12 +98,71 @@ pub(super) struct Snapshot {
     #[serde(skip)]
     pub(super) unobserved: Vec<String>,
     #[serde(skip)]
+    pub(super) registered: Option<BTreeSet<String>>,
+    #[serde(skip)]
+    pub(super) revoked: BTreeSet<String>,
+    #[serde(skip)]
     pub(super) unverified_blockers: Vec<String>,
+    #[serde(skip)]
+    pub(super) verified_sources: std::collections::BTreeSet<String>,
     #[serde(skip)]
     pub(super) registry_failed: bool,
 }
 
 impl Snapshot {
+    // An omitted project has no negative observations. Distinguish an
+    // absent grant from an unreadable one before advancing the ledger or
+    // replacing the ops baseline. A manual check has no prior state.
+    pub(super) fn retain_unobserved(
+        &mut self,
+        profile: &Profile,
+        previous: &[Issue],
+        book: Option<&super::escalation::Book>,
+    ) {
+        if let Some(registered) = &self.registered {
+            let ids = book
+                .into_iter()
+                .flat_map(|b| b.projects())
+                .chain(previous.iter().filter_map(|i| i.project.as_deref()))
+                .filter(|id| !registered.contains(*id))
+                .collect::<BTreeSet<_>>();
+            for id in ids {
+                if uuid::Uuid::parse_str(id).is_ok_and(|u| !u.is_nil() && u.to_string() == id)
+                    && profile
+                        .grants()
+                        .join(format!("{id}.json"))
+                        .try_exists()
+                        .ok()
+                        == Some(false)
+                {
+                    self.revoked.insert(id.to_owned());
+                } else {
+                    self.unobserved.push(id.to_owned());
+                }
+            }
+        }
+        for issue in previous {
+            let Some(id) = &issue.project else { continue };
+            if !self.registry_failed && !self.unobserved.contains(id) {
+                continue;
+            }
+            let same = |i: &Issue| i.project == issue.project && i.code == issue.code;
+            if matches!(issue.code, Code::Delivery | Code::Blocker)
+                && let Some(live) = &mut self.live
+                && !live.issues.iter().any(same)
+            {
+                live.issues.push(issue.clone());
+            }
+            if !self.issues.iter().any(same) {
+                self.issues.push(issue.clone());
+            }
+        }
+        if let Some(live) = &mut self.live {
+            live.issues
+                .sort_by(|a, b| (&a.project, a.code).cmp(&(&b.project, b.code)));
+        }
+    }
+
     pub(super) fn deliveries(&self) -> &[Issue] {
         self.live
             .as_ref()
@@ -267,7 +326,14 @@ fn completed_notices(db: &Store, profile: &Profile, from: i64, until: i64) -> Re
     )?)
 }
 
-fn project(db: &Store, profile: &Profile, from: i64, at: i64, live: bool) -> Result<Project> {
+fn project(
+    db: &Store,
+    profile: &Profile,
+    from: i64,
+    at: i64,
+    live: bool,
+    verifying: bool,
+) -> Result<Project> {
     let mut issues = Vec::new();
     let info = team::status(db);
     let (mut ready, mut sleeping, mut offline, mut is_team) = (0, 0, 0, false);
@@ -314,7 +380,11 @@ fn project(db: &Store, profile: &Profile, from: i64, at: i64, live: bool) -> Res
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let closed = completed_notices(db, profile, from, at - HOUR).unwrap_or_else(|_| "[]".into());
+    let closed = match completed_notices(db, profile, from, at - HOUR) {
+        Ok(ids) => ids,
+        Err(e) if verifying => return Err(e),
+        Err(_) => "[]".into(),
+    };
     let mut incidents = db.conn.prepare(
         "WITH open AS (
            SELECT seq,route,created,CASE
@@ -399,6 +469,9 @@ pub(super) enum Mode<'a> {
     Standard,
     Hourly(Option<&'a Snapshot>),
     Activity(Option<&'a Snapshot>),
+    // Re-evaluate only the source projects in a saved ticket. This report
+    // must never replace the last hourly sample or produce ordinary alerts.
+    Verify(&'a Snapshot, &'a std::collections::BTreeSet<String>),
 }
 
 pub(super) fn collect(
@@ -412,12 +485,14 @@ pub(super) fn collect(
     let library = Library::new(None)?;
     let previous = match mode {
         Mode::Standard => None,
+        Mode::Verify(old, _) => Some(old.deliveries()),
         Mode::Hourly(old) | Mode::Activity(old) => {
             Some(old.map(Snapshot::deliveries).unwrap_or_default())
         }
     };
     let book = match mode {
         Mode::Standard => None,
+        Mode::Verify(old, _) => old.escalation.as_ref(),
         Mode::Hourly(old) | Mode::Activity(old) => old.and_then(|s| s.escalation.as_ref()),
     };
     let mut summary = Snapshot {
@@ -454,8 +529,14 @@ pub(super) fn collect(
     };
     summary.issue(None, Code::Registry, bad as u64);
     summary.projects = entries.len();
+    summary.registered = Some(entries.iter().map(|g| g.id.clone()).collect());
     for entry in entries {
         let id = &entry.id;
+        if let Mode::Verify(_, selected) = mode
+            && !selected.contains(id)
+        {
+            continue;
+        }
         let prior_blocker = previous.and_then(|old| {
             old.iter()
                 .find(|i| i.code == Code::Blocker && i.project.as_ref() == Some(id))
@@ -472,7 +553,14 @@ pub(super) fn collect(
             let mut view = if matches!(mode, Mode::Activity(_)) {
                 Project::default()
             } else {
-                project(&db, profile, from, at, previous.is_some())?
+                project(
+                    &db,
+                    profile,
+                    from,
+                    at,
+                    previous.is_some(),
+                    matches!(mode, Mode::Verify(..)),
+                )?
             };
             let mut counts = previous
                 .map(|_| {
@@ -493,7 +581,7 @@ pub(super) fn collect(
                 view.evidence
                     .insert(Code::Delivery, std::mem::take(&mut c.rows));
             }
-            if !matches!(mode, Mode::Activity(_))
+            if !matches!(mode, Mode::Activity(_) | Mode::Verify(..))
                 && (view.evidence.contains_key(&Code::Backlog)
                     || view.evidence.contains_key(&Code::Delivery))
             {
@@ -524,6 +612,9 @@ pub(super) fn collect(
         };
         match read() {
             Ok((p, counts, verified)) => {
+                if matches!(mode, Mode::Verify(..)) {
+                    summary.verified_sources.insert(id.clone());
+                }
                 // A stale task roster cannot hide delivery failures, nor
                 // can it prove that an earlier blocker was resolved.
                 if !verified {
