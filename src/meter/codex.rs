@@ -2,77 +2,45 @@
 //! Its per-response usage already includes cached input and reasoning output.
 use super::{Reading, Sample, utc_ms};
 use crate::{
-    codex_presence,
     identity::{Host, Peer},
+    routing::{local_root, unique_file as single_link},
 };
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use serde::{
     Deserialize, Deserializer,
     de::{MapAccess, Visitor, value::MapAccessDeserializer},
 };
-use std::{
-    fmt,
-    marker::PhantomData,
-    path::{Path, PathBuf},
-};
+use std::{fmt, marker::PhantomData, path::PathBuf};
 use uuid::Uuid;
 
-mod membership;
-
-use codex_presence::unique_file as single_link;
-
-#[derive(Debug)]
-enum Issue {
-    Membership,
-    Conflict,
-}
-
-impl fmt::Display for Issue {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str(match self {
-            Self::Membership => "桌面项目归属未核实",
-            Self::Conflict => "原会话存在其他项目登记",
-        })
-    }
-}
-
-impl std::error::Error for Issue {}
-
-pub(super) fn coverage(error: &anyhow::Error) -> &'static str {
-    match error.downcast_ref::<Issue>() {
-        Some(Issue::Membership) => "membership_unverified",
-        Some(Issue::Conflict) => "binding_conflict",
-        None => "unavailable",
-    }
-}
-
-pub(super) fn path(root: &Path, peer: Peer) -> Result<PathBuf> {
-    verified_source(root, peer).map(|s| s.0)
-}
-
-pub(super) fn verified_ancestor(root: &Path, peer: Peer) -> bool {
-    verified_source(root, peer).is_ok_and(|(_, proof)| proof.is_some())
-}
-
-/// An extra proof is deliberately private to metering. Never feed this
-/// back into desktop presence, project selection, delivery or wake.
-pub(super) fn verified_source(root: &Path, peer: Peer) -> Result<(PathBuf, Option<[u8; 32]>)> {
-    let (path, proof, _) = checked_source(root, peer)?;
-    Ok((path, proof))
-}
-
-pub(super) fn checked_source(
-    root: &Path,
-    peer: Peer,
-) -> Result<(PathBuf, Option<[u8; 32]>, String)> {
-    let source = codex_presence::meter_source(root, peer)?;
-    let id = single_link(&source.file)?;
-    let proof = source
-        .ancestor
-        .as_ref()
-        .map(|cwd| membership::verify(root, peer, &source, cwd, &id))
-        .transpose()?;
-    Ok((source.file, proof, id))
+/// Resolve only the named desktop thread. Never ask the desktop to open a session.
+pub(super) fn path(peer: Peer) -> Result<PathBuf> {
+    let base = std::env::var_os("CODEX_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or(super::profile()?.join(".codex"));
+    let base = local_root(&base).context("缺少 Codex 本地目录")?;
+    let state = base.join("state_5.sqlite");
+    single_link(&state)?;
+    let db =
+        rusqlite::Connection::open_with_flags(state, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let raw:String=db.query_row("SELECT rollout_path FROM threads WHERE id=?1 AND source='vscode' AND archived=0 AND attached_thread_parent_id IS NULL AND agent_path IS NULL",
+        [peer.id.to_string()],|r|r.get(0)).context("未找到该 Codex 桌面原会话")?;
+    let file = PathBuf::from(raw);
+    let folder = local_root(file.parent().context("无会话目录")?).context("无法确认会话目录")?;
+    let name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("无会话文件")?;
+    ensure!(
+        folder.starts_with(base.join("sessions"))
+            && name.starts_with("rollout-")
+            && name.ends_with(&format!("-{}.jsonl", peer.id)),
+        "Codex 记录与会话 ID 不符"
+    );
+    let path = folder.join(name);
+    single_link(&path)?;
+    Ok(path)
 }
 
 // A derived struct normally also accepts a positional JSON array. Require

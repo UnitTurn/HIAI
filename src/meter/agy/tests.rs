@@ -111,7 +111,8 @@ fn ambiguous_or_invalid_metering_evidence_is_rejected() {
     ] {
         assert!(matches!(parse(peer, line.as_bytes()), Reading::Invalid));
     }
-    for host in [Host::AgyCli, Host::Codex, Host::Operator] {
+    {
+        let host = Host::Codex;
         assert!(matches!(
             parse(Peer { host, ..peer }, ROW.as_bytes()),
             Reading::Invalid
@@ -144,7 +145,7 @@ fn locator_requires_the_exact_desktop_file_and_a_single_link() -> Result<()> {
             root,
             &home,
             Peer {
-                host: Host::AgyCli,
+                host: Host::Codex,
                 ..peer
             }
         )

@@ -1,6 +1,6 @@
 //! Reference rates only. No subscription inference, conversion of credits
 //! to currency, or mixing of units. All rates are per million tokens.
-use super::{Host, Result, global, model_ok};
+use super::{Host, Result, model_ok};
 use anyhow::{Context, ensure};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -32,7 +32,6 @@ pub(super) struct Rate {
     pub cached: f64,
     pub output: f64,
 }
-#[cfg(test)]
 impl Rate {
     pub fn cost(self, input: u64, cached: u64, output: u64) -> f64 {
         (input as f64 * self.input + cached as f64 * self.cached + output as f64 * self.output)
@@ -74,21 +73,14 @@ impl Default for Rates {
     }
 }
 impl Rates {
-    pub fn unpriced() -> Self {
-        Self {
-            codex_standard: false,
-            custom: BTreeMap::new(),
-        }
-    }
-    pub fn load() -> Result<Self> {
-        let profile = global::Profile::discover()?;
-        let file = profile.user_files().join("usage-rates.toml");
-        global::check_existing(&file, false)?;
+    pub fn load(home: &std::path::Path) -> Result<Self> {
+        let file = home.join("usage-rates.toml");
         if !file.try_exists()? {
             return Ok(Self::default());
         }
-        let raw = global::small(&file, 128 * 1024).context("本机用量费率表无法读取或过大")?;
-        Self::parse(&raw)
+        crate::routing::unique_file(&file)?;
+        ensure!(file.metadata()?.len() <= 128 * 1024, "本机费率表过大");
+        Self::parse(&std::fs::read(file)?)
     }
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let config: Config = std::str::from_utf8(bytes)
@@ -102,8 +94,7 @@ impl Rates {
         ensure!(config.rates.len() <= 512, "费率配置项目过多");
         for item in config.rates {
             ensure!(
-                matches!(item.host, Host::Codex | Host::Agy)
-                    && model_ok(&item.model)
+                model_ok(&item.model)
                     && [item.input, item.cached, item.output]
                         .iter()
                         .all(|v| v.is_finite() && (0.0..=1_000_000_000.).contains(v)),

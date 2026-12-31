@@ -4,7 +4,7 @@
 // thread identity and absolute paths never enter the layout.
 const Relations=(()=>{
   const key=(a,b)=>JSON.stringify(a<b?[a,b]:[b,a]);
-  // Match the history snapshot in src/traffic.rs. Direction does not matter.
+  // Edges are symmetric. Operator activity fades faster than peer exchanges.
   const operatorHalfLife=10*60_000,roleHalfLife=60*60_000;
   const halfLife=(a,b)=>a==='operator'||b==='operator'?operatorHalfLife:roleHalfLife;
   const decay=(ms,period)=>.5**(Math.max(0,ms)/period);

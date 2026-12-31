@@ -6,7 +6,7 @@
 *.tmp
 /.local/
 /dist/
-# Project rosters can contain private instructions. Public examples live in templates/.
+# Never reintroduce private legacy rosters.
 /team.toml
 /.hiai-user/
 /.env

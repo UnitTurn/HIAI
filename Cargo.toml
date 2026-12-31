@@ -1,9 +1,9 @@
 [package]
 name = "hiai"
-version = "0.9.4-pre.3"
+version = "0.10.0-alpha.2"
 edition = "2024"
 rust-version = "1.89"
-description = "Project-local Codex and Antigravity teams, role routing and messaging"
+description = "Local desktop relay and isolated one-shot Codex and Antigravity jobs"
 repository = "https://github.com/UnitTurn/HIAI"
 readme = "README.md"
 license-file = "LICENSE"
@@ -12,8 +12,6 @@ publish = false
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-memchr = "2"
-sha2 = "0.10"
 clap = { version = "4", features = ["derive"] }
 notify = { version = "8", default-features = false }
 rusqlite = { version = "0.40", features = ["bundled"] }
@@ -24,12 +22,11 @@ wait-timeout = "0.2"
 tempfile = "3"
 toml = "0.9"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
 async-stream = "0.3"
-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 strip = true

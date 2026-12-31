@@ -1,36 +1,56 @@
-CREATE TABLE IF NOT EXISTS peers(
-  address TEXT PRIMARY KEY,
-  host TEXT NOT NULL,
-  lifecycle TEXT NOT NULL,
-  touched INTEGER NOT NULL,
-  source TEXT NOT NULL
+-- Local routing, a flat journal and measured usage. No dispatch loop consumes this database.
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    root TEXT NOT NULL UNIQUE
 );
-CREATE TABLE IF NOT EXISTS messages(
-  seq INTEGER PRIMARY KEY,
-  id TEXT NOT NULL UNIQUE,
-  sender TEXT NOT NULL REFERENCES peers(address),
-  dest TEXT NOT NULL REFERENCES peers(address),
-  body TEXT NOT NULL,
-  parent TEXT UNIQUE REFERENCES messages(id),
-  request_key TEXT,
-  created INTEGER NOT NULL,
-  route TEXT NOT NULL DEFAULT 'stored',
-  notice_at INTEGER,
-  read_at INTEGER,
-  UNIQUE(sender,request_key),
-  CHECK(sender <> dest)
+CREATE TABLE IF NOT EXISTS contacts (
+    project INTEGER NOT NULL REFERENCES projects,
+    name TEXT NOT NULL COLLATE NOCASE,
+    host TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    bound INTEGER NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    source TEXT,
+    PRIMARY KEY(project,name),
+    UNIQUE(host,thread)
 );
-CREATE INDEX IF NOT EXISTS pending ON messages(dest,read_at,notice_at,seq);
-CREATE INDEX IF NOT EXISTS sent ON messages(sender,seq);
-CREATE TABLE IF NOT EXISTS receivers(
-  address TEXT NOT NULL REFERENCES peers(address),
-  role TEXT NOT NULL,
-  nonce TEXT NOT NULL UNIQUE,
-  expires INTEGER NOT NULL,
-  PRIMARY KEY(address,role)
+CREATE TABLE IF NOT EXISTS journal (
+    seq INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    project INTEGER NOT NULL REFERENCES projects,
+    kind TEXT NOT NULL CHECK(kind IN ('send','run','review')),
+    host TEXT NOT NULL,
+    peer TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    target TEXT NOT NULL,
+    requested_model TEXT,
+    cargo_cache TEXT,
+    workdir TEXT,
+    body TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('running','ok','failed','uncertain')),
+    finished INTEGER,
+    result TEXT,
+    error TEXT,
+    base TEXT,
+    patch BLOB,
+    applied INTEGER
 );
-CREATE TABLE IF NOT EXISTS closed_turn(
-  address TEXT PRIMARY KEY REFERENCES peers(address),
-  turn TEXT NOT NULL
+CREATE INDEX IF NOT EXISTS by_project ON journal(project,seq);
+CREATE TABLE IF NOT EXISTS samples (
+    project INTEGER NOT NULL REFERENCES projects,
+    host TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    source TEXT NOT NULL,
+    sample TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    model TEXT NOT NULL,
+    calls INTEGER,
+    input INTEGER NOT NULL,
+    cached INTEGER,
+    output INTEGER NOT NULL,
+    reasoning INTEGER,
+    PRIMARY KEY(kind,host,source,sample)
 );
-PRAGMA user_version=2;

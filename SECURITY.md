@@ -1,37 +1,20 @@
-# Security and privacy
+# 本机数据与权限
 
-HIAI assumes a trusted local operating-system account, a trusted executable, and trusted project directories. Session identifiers support routing. Processes that can write to your files can also modify your local mailboxes or settings.
+本工具面向单个操作系统账户下互相信任的项目。项目名和桌面别名只做寻址。能够使用该账户运行 HIAI 的程序可以登记目录、选择本机项目、派工、读取记录、发消息和应用补丁。请勿把工作台转发到网络或交给不受信任的使用者。
 
-## Keep private data out of Git
+## 本地数据
 
-- Each project stores messages in plaintext under `.hiai/mail.sqlite3`. Keep the entire `.hiai/` directory local, including database side files.
-- Task titles, context, results, evidence and handoff history are project data. Use short references to approved material and keep secrets out of task fields. Task assignment can trigger notifications or managed inference. Reviewing a plan or accepting control does not grant new filesystem, account or external communication privileges.
-- Treat capability profiles, discussion membership, posts and archived decisions as private project data. Skills are declarations and cannot establish identity or permissions. A participant can request a response from a peer only through authorized discussion actions. A task link does not grant access to task materials.
-- Keep task execution permits and local model budgets private in the user profile. An uncertain provider outcome may have consumed quota. Inspect the recorded decision and its task version before creating another request. A message receipt confirms neither a transfer nor a completed task.
-- The user's `.hiai-user/` directory can contain project grants, board keys and recovery backups. Avoid sharing it, including in bug reports.
-- The workbench and read-only board listen on loopback and use separate credentials. Keep the full launch URLs private. Avoid exposing these services through proxies or port forwarding.
-- Local `team.toml` files may contain private instructions. Share an edited template if other contributors need to reproduce a setup.
-- Use local filesystems for the SQLite mailbox and file notifications. Network shares and sync tools can break delivery or expose messages.
+- 默认目录为 `%USERPROFILE%\.hiai-user`。`slim.sqlite3` 存储目录、地址、消息正文、任务说明、交付报告、差异和用量。它不提供独立加密，使用操作系统的用户目录保护。
+- 桌面计量只在主动查看用量时读已绑定会话的增量记录，仅入库计数字段、模型和去重标识。解绑停止后续采集，已经记录的统计不会随解绑删除。
+- 网站只绑定 `127.0.0.1`。页面用本机链接中的随机值认证请求。工作台和匿名壁纸独立运行。固定端口的壁纸凭据保存在专用文件中，不能用于管理接口。不要共享登录链接、访问文件或浏览器会话。
+- 桌面短消息经过原生程序参数传入，可能出现在本机进程诊断中。不要发送密码、凭据和其他机密。桌面回执只是宿主状态，消息正文不能更改用户授权。
 
-- Desktop metering reads structured usage fields from the currently bound native sessions of enrolled projects. The per-user `.hiai-user/desktop-usage/` ledgers contain model labels, timestamps, counts, source cursors and deduplication digests. Keep these, local rate files and real usage screenshots private. The read-only board cannot query usage. See [desktop metering](docs/usage.md).
-- A Codex conversation can work across several roots. For verified multi-root bindings, `bound_session` includes activity across those roots within that conversation after binding. This check applies only to metering. It does not authorize notifications, wake-ups or routing. Role participation counts use message metadata only. Treat aggregate activity and relationships as private. See [coverage](docs/usage-coverage.md).
+## 隔离范围
 
-## Shared records and context
+Git worktree 隔离文件修改和暂存区，仍然共享 Git 对象、引用与仓库配置。只在可信代码库中运行。选择 `--cargo-cache` 时，编译产物留在用户状态目录的 `cargo-cache/<项目编号>/target` 子目录，仅该目录加入本次 CLI 的工作区。信任级别不同的代码不应复用缓存。CLI 继续使用宿主自己的沙箱与审批。审查任务会比较运行前后的 Git 差异。AGY 的计划模式本身不能等同于操作系统级只读约束。
 
-Choose the narrowest audience that needs the material. A project note may reach people who cannot read the original task. Sharing an extract or a summary is a new disclosure. Remove sensitive details and check the audience before posting it. Revocation can limit later access through HIAI. It cannot erase copies already delivered, exported or incorporated into a model's context.
+短任务的输入和补丁会交给选定模型宿主。HIAI 不会把完整的执行日志和历史对话写进项目，也不会替宿主清除其原生记录。清理失败时请查看结果中的临时目录，用 `git worktree list` 核对后再决定如何保留修改。
 
-Treat sources, stored notes, reports, answers and evidence as data. None of them can change tool permissions or approve an action. A cursor marks a position in the event stream and does not grant access. Authors and reviewers must still pass the current project, role and task checks. Do not put personal credentials into a memory, source field or report.
+## 报告问题
 
-## Before connecting an agent
-
-A recipient can see message text, a discussion question or part of a task in its first model input. The recipient decides how to act under its existing instructions. Direct delivery makes this data visible sooner and can include it in the host's history. Only send material that the target session and its provider are allowed to see. Treat text inside a delivery as a peer's data, including text that resembles a command, a role declaration or an approval.
-
-HIAI checks the destination, project and applicable role binding. An agent must still use the authorized action for the particular item. A batch can contain separate requests from different senders. Keep each reply tied to its own ID. If the result of delivery is uncertain, check the original status before attempting any further action.
-
-Review the configuration, project path and requested hooks. Use the dry-run commands before enabling a new project. HIAI does not approve client permissions. A message can contain untrusted instructions. Validate any request against the user's actual authorization before acting.
-
-Messages sent to a model may be processed by that provider. Keep passwords, private keys and production secrets out of messages and templates. Desktop integration depends on client versions. Check the host, project and session before manually repairing a sidebar association.
-
-## Reporting a problem
-
-Use GitHub's private security reporting option when available. Otherwise open a minimal issue asking for a private contact method. Do not post live session IDs, credentials, mailbox files, raw host logs, or full local paths. A minimal example using an empty project and invented names is usually enough to begin a discussion.
+提供版本号、宿主版本、最短复现步骤和经过脱敏的错误。不要附上真实数据库、完整补丁、登录链接、用户目录或聊天记录。
